@@ -170,6 +170,8 @@ struct FgFrame {
 // a HUD-less composite in the profile, its buffer allocated).
 bool FgHudlessWanted();
 bool FgHudlessShaderMatch(uint64_t shader);
+// keep_taa_shader_hashes: note a full-screen draw's pixel shader (nativePm4); a listed one keeps the title's TAA running.
+void NoteKeepTaaShader(uint64_t shader);
 // The translator, at a draw into a display buffer on the graphics ring, with the pixel shader's address and user data:
 // when it is the profile's UI composite, the dispatch saving this frame's HUD-less scene into `ib` (it writes the
 // compute SH registers kTouchedSh; the caller puts the title's back, after a barrier that writes GL2 back). True when

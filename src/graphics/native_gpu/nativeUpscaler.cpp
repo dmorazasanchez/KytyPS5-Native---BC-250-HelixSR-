@@ -3937,12 +3937,21 @@ std::atomic<bool>         g_composite_kept_taa {false}; // true when the armed T
 uint64_t                  g_deferred_taa_sequence = 0;
 // KYTY_UPSCALER_COMPOSITE_KEEP_TAA=1 (table_bicubic_v1): the title's TAA keeps running and cleans its own noise (dithered
 // transparency, screen-space effects); HLX upscales its resolved, post-processed image at the composite with no jitter.
+// keep_taa_shader_hashes (title profile): a post pass seen only in a state whose chain needs a resolved scene (GTA VI's
+// focus view) switches the route to "keep the title's TAA" for the frames that follow, until none has been drawn for
+// kKeepTaaHoldSec. The decision for a frame is taken at its TAA (before its post chain runs), so the first frame of the
+// state is still reconstructed the usual way; every later one keeps the TAA. Hold time covers short gaps in the state.
+constexpr double kKeepTaaHoldSec = 0.12; // ~3-4 frames at 30 fps: the state persists while its passes keep coming
+std::atomic<double> g_keep_taa_until {0};
 bool CompositeKeepsTaa() {
 	static const bool v = [] {
 		const char* e = std::getenv("KYTY_UPSCALER_COMPOSITE_KEEP_TAA");
 		return e != nullptr && e[0] == '1';
 	}();
-	return v && Prof().taa_composite_table;
+	if (!Prof().taa_composite_table) return false;
+	if (v) return true;
+	const double until = g_keep_taa_until.load(std::memory_order_relaxed);
+	return until != 0 && MonoSec() < until;
 }
 // KYTY_HLX_DESPECKLE=0: the composite route copies the title's scene into HLX's colour input as it is. By default the
 // copy clamps each pixel to its 8 neighbours (despeckle4.s): the route skips the title's TAA, which would have averaged
@@ -4145,6 +4154,50 @@ bool FgHudlessShaderMatch(uint64_t ps) {
 }
 bool FgHudlessWanted() {
 	return g_fg.hl_bytes != 0 && g_fg.state.load(std::memory_order_relaxed) == 2 && FgWanted();
+}
+// keep_taa_shader_hashes: a full-screen draw with one of the profile's post shaders (GTA VI's focus-view blur pyramid)
+// extends the keep-TAA state (CompositeKeepsTaa) by kKeepTaaHoldSec from now. Cheap per draw: a per-thread cache in
+// front of one code hash per pixel shader address.
+namespace {
+std::mutex               g_kt_mutex;
+std::map<uint64_t, bool> g_kt_shaders; // pixel shader address -> is a keep-TAA post shader
+std::atomic<uint32_t>    g_kt_cache_gen {0};
+} // namespace
+void NoteKeepTaaShader(uint64_t ps) {
+	const auto& list = Prof().taa_keep_taa_hashes;
+	if (list.empty() || ps == 0 || !Prof().taa_composite_table) return;
+	thread_local FastShaderCache tl_cache;
+	const uint32_t gen = g_kt_cache_gen.load(std::memory_order_acquire);
+	int hit = tl_cache.Lookup(ps, gen);
+	if (hit < 0) {
+		std::lock_guard lock(g_kt_mutex);
+		auto it = g_kt_shaders.find(ps);
+		if (it == g_kt_shaders.end()) {
+			const uint64_t hash = CodeHash64(ps);
+			if (hash == 0) return;
+			if (g_kt_shaders.size() > 4096) {
+				g_kt_shaders.clear();
+				g_kt_cache_gen.fetch_add(1, std::memory_order_release);
+			}
+			it = g_kt_shaders.emplace(ps, std::find(list.begin(), list.end(), hash) != list.end()).first;
+		}
+		hit = it->second ? 1 : 0;
+		tl_cache.Store(ps, hit != 0);
+	}
+	if (hit == 0) return;
+	const double now = MonoSec(), until = now + kKeepTaaHoldSec;
+	const double before = g_keep_taa_until.exchange(until, std::memory_order_relaxed);
+	if (before == 0 || now > before) { // a new activation (the state ended at least kKeepTaaHoldSec ago)
+		static std::atomic<unsigned> noted {0};
+		if (noted.fetch_add(1) < 64) {
+			uint64_t hash = 0;
+			{
+				std::lock_guard lock(g_kt_mutex);
+				if (auto it = g_kt_shaders.find(ps); it != g_kt_shaders.end()) hash = CodeHash64(ps);
+			}
+			LogJson("{\"event\":\"keep_taa\",\"why\":\"post shader\",\"ps\":\"0x%llx\",\"hash\":\"%016llx\"}", static_cast<unsigned long long>(ps), static_cast<unsigned long long>(hash));
+		}
+	}
 }
 namespace {
 bool EmitHudless(const ShaderTextureResource& t, uint64_t id, std::vector<uint32_t>& ib, bool mirror_x, bool encoded = false);
@@ -5489,7 +5542,10 @@ bool CompositeShaderMatch(uint64_t ps) {
             const uint64_t hash=CodeHash64(ps);
             if(!hash)return false;
             if(shaders.size()>4096){shaders.clear();g_comp_cache_gen.fetch_add(1,std::memory_order_release);}
-            it=shaders.emplace(ps,hash==P.taa_composite_hash?1:(P.taa_composite_hash_hdr && hash==P.taa_composite_hash_hdr?2:0)).first;
+            int m = hash==P.taa_composite_hash?1:(P.taa_composite_hash_hdr && hash==P.taa_composite_hash_hdr?2:0);
+            // alternate_shader_hashes: the title's other permutations of the same composite (GTA VI focus view)
+            if (!m && std::find(P.taa_composite_hash_alts.begin(), P.taa_composite_hash_alts.end(), hash) != P.taa_composite_hash_alts.end()) m = 1;
+            it=shaders.emplace(ps,m).first;
         }
         match=it->second;
         tl_cache.Store(ps,match);
@@ -5511,7 +5567,34 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
                    Boundary* out, uint64_t* replacement_ud) {
 	const TitleProfile& P  = Prof();
 	const uint32_t      cu = P.taa_composite_table ? P.taa_composite_ud : 0u; // the user data pair the composite reads through
-	if (!CompositeShaderMatch(ps) || cu + 1u >= 16u || ((ud_have >> cu) & 3u) != 3u) return false;
+	if (cu + 1u >= 16u || ((ud_have >> cu) & 3u) != 3u) return false;
+	if (!CompositeShaderMatch(ps)) {
+		// KYTY_UPSCALER_COMPOSITE_LOG=1: a draw that reads, through the composite's user-data pair, a render-sized scene of the
+		// composite's format with another pixel shader is a composite permutation the profile lacks (GTA VI's focus view).
+		// Logged once per shader so its hash can go into alternate_shader_hashes.
+		static const bool log_candidates = [] { const char* e = std::getenv("KYTY_UPSCALER_COMPOSITE_LOG"); return e != nullptr && e[0] == '1'; }();
+		if (log_candidates && P.taa_composite_table && g_dev.state.load() == 2) {
+			ShaderTextureResource cand {};
+			uint64_t cand_at = 0;
+			if (ResolvePath(ud, ud_have, P.taa_composite_scene, &cand_at) && TryRead(cand_at, cand.fields, 32) == 32 && Plain2D(cand) &&
+			    static_cast<uint32_t>(cand.Format()) == P.taa_composite_scene_format) {
+				const auto render = LevelSize(g_level.load());
+				const uint32_t w = cand.Width5() + 1u, h = cand.Height5() + 1u;
+				if (w == render.first && h == render.second) {
+					static std::mutex m;
+					static std::map<uint64_t, uint64_t> seen; // ps -> hash
+					std::lock_guard g(m);
+					if (seen.find(ps) == seen.end() && seen.size() < 64) {
+						const uint64_t hash = CodeHash64(ps);
+						seen.emplace(ps, hash);
+						LogJson("{\"event\":\"composite_candidate\",\"hash\":\"%016llx\",\"ps\":\"0x%llx\",\"scene\":[%u,%u]}",
+						        static_cast<unsigned long long>(hash), static_cast<unsigned long long>(ps), w, h);
+					}
+				}
+			}
+		}
+		return false;
+	}
 	auto reject = [](const char* why, float a, float b, uint32_t w, uint32_t h) {
 		static std::atomic<unsigned> noted {0};
 		if (noted.fetch_add(1) < 4) LogJson("{\"event\":\"composite_rejected\",\"why\":\"%s\",\"value\":[%.6g,%.6g],\"scene\":[%u,%u]}", why, a, b, w, h);
@@ -5649,7 +5732,7 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 				ff.output_h = frame.Field<uint32_t>(0x704);
 				ff.frame_ms = frame.Field<float>(0x710);
 				ff.reset    = frame.Field<uint8_t>(0x718) != 0;
-				if (CompositeKeepsTaa()) {
+				if (g_composite_kept_taa.load(std::memory_order_relaxed)) {
 					ff.jitter[0] = 0.0f;
 					ff.jitter[1] = 0.0f;
 				}
@@ -6256,6 +6339,7 @@ bool FgHudlessWanted() {
 	return false;
 }
 bool FgHudlessShaderMatch(uint64_t) { return false; }
+void NoteKeepTaaShader(uint64_t) {}
 bool FgHudlessReplayDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessReplayCopy(uint64_t, uint32_t, uint32_t, uint32_t, std::vector<uint32_t>&) { return false; }
 bool FgHudlessDraw(uint64_t, const uint32_t*, uint32_t, std::vector<uint32_t>&) {
