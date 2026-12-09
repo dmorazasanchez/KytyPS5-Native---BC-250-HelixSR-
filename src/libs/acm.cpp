@@ -399,24 +399,6 @@ static uint64_t g_acm_conv_jobs = 0, g_acm_conv_ns = 0, g_acm_conv_max_ns = 0, g
 static int64_t  g_acm_conv_report_ms = 0;
 static int64_t  g_acm_job_ms = 0; // when the job that runs now started: the stamp of every table entry it names
 
-// LRU eviction cap for g_acm_fft_slots (keeps freed-address tracking bounded).
-template <class Map>
-static void acm_evict_old_entries(Map& cache, size_t max_entries = 1024) {
-	if (cache.size() <= max_entries) {
-		return;
-	}
-	std::vector<std::pair<uint64_t, uintptr_t>> entries;
-	entries.reserve(cache.size());
-	for (const auto& [addr, val]: cache) {
-		entries.emplace_back(val.last_used, addr);
-	}
-	const size_t evict_count = entries.size() / 2;
-	std::nth_element(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(evict_count), entries.end());
-	for (size_t i = 0; i < evict_count; ++i) {
-		cache.erase(entries[i].second);
-	}
-}
-
 // A filter block's fingerprint: 24 of its words, spread over the block. Enough to see a block the title filled later.
 static uint64_t acm_block_tag(const float* block, uint32_t block_size) {
 	uint64_t       h    = 0x9e3779b97f4a7c15ull ^ block_size;
@@ -665,11 +647,9 @@ static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const A
 struct AcmFftSlot {
 	uint32_t block_size = 0;
 	uint64_t tag        = 0;
-	uint64_t last_used  = 0;
 };
 static std::mutex                                g_acm_fft_slots_mutex;
 static std::unordered_map<uintptr_t, AcmFftSlot> g_acm_fft_slots;
-static uint64_t                                  g_acm_fft_slot_seq = 0;
 static bool acm_fft_made(const void* slot, uint32_t block_size) {
 	std::lock_guard lock(g_acm_fft_slots_mutex);
 	const auto      it = g_acm_fft_slots.find(reinterpret_cast<uintptr_t>(slot));
@@ -677,7 +657,6 @@ static bool acm_fft_made(const void* slot, uint32_t block_size) {
 		return false;
 	}
 	if (it->second.block_size == block_size && acm_block_tag(static_cast<const float*>(slot), block_size) == it->second.tag) {
-		it->second.last_used = ++g_acm_fft_slot_seq;
 		return true;
 	}
 	g_acm_fft_slots.erase(it);
@@ -778,6 +757,9 @@ static const unsigned char* acm_title_filter(const unsigned char* base, const ui
 	return reinterpret_cast<const unsigned char*>(f.samples.data());
 }
 
+// FFT slot identities are required to distinguish samples from title spectra. Unlike
+// reconstructed spectra caches, live identities cannot be evicted without corrupting audio.
+// Follow MastaG 91774c7c: retain each identity until the address is overwritten.
 // sceAcm_FFT, real and forward: each input block's samples are kept in its output slot (see above).
 static void acm_fft_execute(int size, int count, int input_format, const void* const input[], int output_format, void* const output[],
                             uint32_t flags) {
@@ -791,15 +773,12 @@ static void acm_fft_execute(int size, int count, int input_format, const void* c
 	for (int i = 0; i < count; i++) {
 		if (acm_pointer(input[i]) && acm_pointer(output[i])) {
 			std::memmove(output[i], input[i], static_cast<size_t>(block_size) * sizeof(float));
-			// acm_conv_run only queries block 0 (tap_base == output[0]); recording non-zero blocks
-			// would bloat the LRU cap and prematurely evict live block-0 entries.
-			if (i == 0) {
-				g_acm_fft_slots[reinterpret_cast<uintptr_t>(output[i])] = {
-				    block_size, acm_block_tag(static_cast<const float*>(output[i]), block_size), ++g_acm_fft_slot_seq};
-			}
+			// Each batch may contain multiple independent filters. Every output can
+			// subsequently be the first block of a different convolution.
+			g_acm_fft_slots[reinterpret_cast<uintptr_t>(output[i])] = {
+				block_size, acm_block_tag(static_cast<const float*>(output[i]), block_size)};
 		}
 	}
-	acm_evict_old_entries(g_acm_fft_slots, 1024);
 }
 
 // A recorded job. The console's DSP runs it once its batch is started, so a title may fill the input or clear the

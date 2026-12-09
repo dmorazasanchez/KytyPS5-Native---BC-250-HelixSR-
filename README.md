@@ -8,7 +8,7 @@ Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural m
 
 [**Download the latest public release**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
 
-**Latest public release:** [v0.1.3](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.3) — available through the built-in updater on updater-enabled installations.
+**Latest public release:** [v0.1.4](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.4) — Hotfix — available through the built-in updater on updater-enabled installations.
 
 ## What's new in v0.1.3
 
@@ -19,7 +19,7 @@ Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural m
 - **Community patches:** expanded, version-checked patch support with original author attribution, shared-hook deduplication, conflict checks, and clear resolution ownership between game-native rendering and Helix. Restart to apply reconstruction changes and multi-byte patch hooks.
 - **Archive playback and conversion:** folders, ZAR, fast ZAR and KYL4/LZ4; fast and serial readers, verified archive conversion and per-game profiles.
 - **Recovery and diagnostics:** save backups, Safe Launch, crash diagnostics, Graphics Lab A/B comparisons, AutoTune, rendered/displayed FPS and frametime monitoring, optional per-game memory management and launcher Hardware Centre.
-- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. Existing updater-enabled installations can detect v0.1.3. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
+- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. Existing updater-enabled installations can detect v0.1.4. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
 
 ## Getting started
 

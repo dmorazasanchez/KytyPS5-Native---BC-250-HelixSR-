@@ -1,3 +1,7 @@
+# v0.1.4 hotfix
+
+The fast and serial consolidated cores are rebuilt from d910b180e8d91334cef3f2377730459879ed2ee2. Historical compatibility executables and helpers are unchanged from v0.1.3. Original dependency and license information follows.
+
 # 0.1.3 source provenance reconciliation
 
 The public source snapshot has exactly the packaged Git tree. Its public commit is `08b86013e07a2db140496ecc42521472880746fb`; local packaging commit `3cebecd200cab577ee6be4efd724725b7a48ba50`, tree `35667e9737163ce97bd7b2cfa97b7c5f3c029700`. Core and launcher compiled from `c034ab98a3c27dca5dfde60b439c3e346e8c46ee`. The public snapshot is a new commit with identical tree and previous public main as parent, avoiding unrelated private history.
