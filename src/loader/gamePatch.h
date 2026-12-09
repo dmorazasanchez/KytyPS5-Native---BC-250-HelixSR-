@@ -26,7 +26,14 @@ struct CheatToggleResult {
     bool live = false;
     std::string message;
 };
+struct AppliedRange {
+    uint64_t rva = 0;
+    size_t size = 0;
+    std::string mod_name;
+    bool enabled = false;
+};
 [[nodiscard]] std::vector<CheatInfo> ListCheats();
+[[nodiscard]] std::vector<AppliedRange> AppliedRanges();
 [[nodiscard]] std::string CheatStatus();
 [[nodiscard]] CheatToggleResult ToggleCheat(size_t index);
 

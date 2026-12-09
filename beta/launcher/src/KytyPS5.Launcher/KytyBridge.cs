@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Xml;
+using System.Xml.Linq;
 
 namespace KytyPS5;
 
@@ -24,11 +26,12 @@ internal static class KytyBridge
     private static string DirectoryRoot => Environment.GetEnvironmentVariable("KYTYPS5_PROFILE_ROOT") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "kyty-sharp-frontend");
     public static IReadOnlyList<Option> Options { get; } = new List<Option>
     {
-        new("resolution", "Rendering resolution", "Display", "2560x1440", ["1920x1080","2560x1440","3840x2160","1280x720"]),
+        new("resolution", "Display / window resolution", "Display", "2560x1440", ["1920x1080","2560x1440","3840x2160","1280x720"]),
         new("fullscreen", "Borderless fullscreen", "Display", "1", ["1","0"], Boolean:true),
         new("hdr", "HDR10 when available", "Display", "auto", ["auto","1","0"]),
         new("present", "Vulkan present mode", "Display", "Fifo", ["Fifo","Mailbox","Immediate"], "--present-mode"),
         new("vblank", "PS5 virtual refresh (Hz)", "Display", "60", ["30","60","120"], "--vblank-frequency"),
+        new("KYTY_FLIP_RATE", "Guest flip divider", "Developer", "auto", ["auto","0","1","2"]),
         new("gpu", "Host GPU index", "Display", "0", ["0","1","2"], "--gpu"),
         new("overlay", "Performance overlay (F2)", "Display", "1", ["1","0"], Boolean:true),
         new("nosplash", "Skip splash and notices", "Display", "1", ["1","0"], Boolean:true),
@@ -76,6 +79,8 @@ internal static class KytyBridge
 
         new("KYTY_BC250_CPU_AFFINITY", "Host CPU affinity", "CPU / Controller", "auto", ["auto","0-3","4-7","0-7"]),
         new("KYTY_BC250_CPU_NICE", "Host CPU nice", "CPU / Controller", "0", ["0","5","10"]),
+        new("KYTY_THREAD_LAYOUT", "PS5 CPU thread layout", "CPU / Controller", "1", ["1","host","0"]),
+        new("KYTY_THREAD_RT", "Guest real-time thread priorities", "CPU / Controller", "0", ["0","1"]),
         new("KYTY_BC250_AUDIO_TEST", "Demon's Souls audio mix (Original / Dialogue test)", "CPU / Controller", "off", ["off","dialogue"]),
         new("language", "Console language", "CPU / Controller", "1", ["0","1","2","3","4","5"], "--console-language"),
         new("user", "PS5 user name", "CPU / Controller", "Kyty", null, "--user-name"),
@@ -88,7 +93,20 @@ internal static class KytyBridge
         new("keymap", "Custom controller mapping (one Control=Input per line)", "CPU / Controller", ""),
         new("amd", "AMD CPU patches", "CPU / Controller", "0", ["0","1"], Boolean:true),
 
-        new("patch", "ETAHen patches JSON path (optional)", "Patches / Advanced", ""),
+        new("archive_reader", "Archive reader", "Patches / Advanced", "fast", ["fast","compatibility"]),
+        new("zswap_shrinker", "Zswap shrinker", "Performance", "auto", ["auto","enabled","disabled"]),
+        new("KYTY_AMM_VA_BATCH", "AMM deferred VA sync batching", "Performance", "1", ["1","0"]),
+        new("KYTY_AMM_U1", "AMM U1 map batching", "Performance", "0", ["0","1"]),
+        new("KYTY_AMM_DEMOTE", "AMM GTT unused block demotion", "Performance", "1", ["1","0"]),
+        new("KYTY_AMM_RESIDENT_PACK", "AMM resident packing", "Performance", "1", ["1","0"]),
+        new("KYTY_NATIVE_GPU_KEPT_REMAP", "Split 2 MiB kept-part remap", "Performance", "auto", ["auto","1","0"]),
+        new("KYTY_VBLANK_LEAD_MS", "Display vblank lead (ms, experimental)", "Performance", "0", ["0","1","2","4","6","8"]),
+        new("KYTY_NATIVE_GPU_STREAM_SLICE_DW", "Stream slice dwords (experimental)", "Performance", "0", ["0","10240","20480","40960"]),
+        new("KYTY_NATIVE_GPU_STREAM_SLICE_WORK", "Stream slice draw/dispatch work (experimental)", "Performance", "0", ["0","120","240","480"]),
+        new("KYTY_NATIVE_GPU_STREAM_SLICE_MS10", "Stream slice tenths of a millisecond (experimental)", "Performance", "0", ["0","20","40","80"]),
+        new("KYTY_NATIVE_GPU_STREAM_YIELD", "Yield native stream for presentation (experimental)", "Performance", "0", ["0","1"]),
+        new("KYTY_NATIVE_GPU_CTX_PRIORITY", "Native graphics context priority (experimental)", "Performance", "auto", ["auto","normal","low","very_low"]),
+        new("patch", "Game patch JSON or XML path (optional)", "Patches / Advanced", ""),
         new("addcont", "DLC directory (optional)", "Patches / Advanced", ""),
         new("shaderlog", "Shader log output", "Patches / Advanced", "Silent", ["Silent","Console","File"], "--shader-log-direction"),
         new("printf", "Guest printf output", "Patches / Advanced", "Silent", ["Silent","Console","File"], "--printf-direction"),
@@ -109,7 +127,7 @@ internal static class KytyBridge
         new("shaderFolder", "Shader dump folder", "Patches / Advanced", "", null, "--shader-log-folder"),
         new("bufferFolder", "Command-buffer dump folder", "Patches / Advanced", "", null, "--command-buffer-dump-folder"),
         new("printfFolder", "Guest printf output file", "Patches / Advanced", "", null, "--printf-output-file"),
-    };
+    }.Concat(ImplementationSettings.Options()).ToArray();
 
     public static List<string> ImportKytyGameFolders()
     {
@@ -152,16 +170,33 @@ internal static class KytyBridge
         var layers = new List<string> { ProfileFile(null, null) };
         var titleDefaults = TitleDefaultsFile(titleId);
         if (titleDefaults is not null && gamePath is not null) layers.Add(titleDefaults);
-        if (gamePath is not null) layers.Add(ProfileFile(titleId, gamePath));
+        var gameProfile = gamePath is null ? null : ProfileFile(titleId, gamePath);
+        if (gameProfile is not null) layers.Add(gameProfile);
         foreach (var file in layers.Distinct())
         {
             if (!File.Exists(file)) continue;
             try
             {
-                foreach (var (key, value) in JsonSerializer.Deserialize<Dictionary<string,string>>(File.ReadAllText(file)) ?? [])
-                    result[key] = value;
+                var layer = ParseProfileLayer(File.ReadAllText(file));
+                ImplementationSettings.NormalizeLayer(layer);
+                if (layer.GetValueOrDefault(ImplementationSettings.DefaultsOnly) == "1")
+                    ImplementationSettings.ClearOverrides(result);
+                foreach (var (key, value) in layer) result[key] = value;
             }
             catch (Exception error) { Console.Error.WriteLine($"[KytyBridge] Invalid options {file}: {error.Message}"); }
+        }
+        // A live menu writes only these two values to a per-game sidecar.
+        if (gamePath is not null)
+        {
+            var menu = ProfileFile(titleId, gamePath) + ".menu.json";
+            if (File.Exists(menu))
+                try
+                {
+                    var choices = JsonSerializer.Deserialize<Dictionary<string,string>>(File.ReadAllText(menu));
+                    if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_dlss_e") result["upscaler"] = up;
+                    if (choices?.TryGetValue("framegen", out var fg) == true && fg is "off" or "fsr3" or "fsr3_dynamic") result["framegen"] = fg;
+                }
+                catch (Exception error) { Console.Error.WriteLine("[KytyBridge] Invalid menu settings: " + error.Message); }
         }
         // Beta ships opt-in, exact-version cheat plans in a writable per-user directory.
         var bundledPatches = Environment.GetEnvironmentVariable("KYTYPS5_PATCH_ROOT");
@@ -173,6 +208,27 @@ internal static class KytyBridge
             if (match is not null) result["patch"] = match;
         }
         return result;
+    }
+
+    private static Dictionary<string, string> ParseProfileLayer(string json)
+    {
+        var layer = new Dictionary<string, string>(StringComparer.Ordinal);
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object) return layer;
+        foreach (var prop in doc.RootElement.EnumerateObject())
+        {
+            if (prop.Value.ValueKind == JsonValueKind.String)
+            {
+                layer[prop.Name] = prop.Value.GetString() ?? "";
+            }
+            else if (prop.Name == "env" && prop.Value.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var envProp in prop.Value.EnumerateObject())
+                    if (envProp.Value.ValueKind == JsonValueKind.String)
+                        layer[envProp.Name] = envProp.Value.GetString() ?? "";
+            }
+        }
+        return layer;
     }
 
     // Read-only compatibility import. The user's Qt profiles and saves are NEVER rewritten.
@@ -284,13 +340,86 @@ internal static class KytyBridge
         return File.Exists(file) ? file : null;
     }
 
-    public static void Save(string? titleId, string? gamePath, IReadOnlyDictionary<string, string> values)
+    public static void Save(string? titleId, string? gamePath, IReadOnlyDictionary<string, string> values, bool clearMenuPreferences = true)
     {
         var file = ProfileFile(titleId, gamePath);
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         var temp = file + ".new";
         File.WriteAllText(temp, JsonSerializer.Serialize(values, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(temp, file, overwrite: true);
+        if (gamePath is not null && clearMenuPreferences) File.Delete(file + ".menu.json");
+    }
+
+    public static Dictionary<string, string> LoadMenuOverrides(string? titleId, string? gamePath)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (gamePath is null) return result;
+        var menu = ProfileFile(titleId, gamePath) + ".menu.json";
+        if (!File.Exists(menu)) return result;
+        try
+        {
+            var choices = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(menu));
+            if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_dlss_e")
+                result["upscaler"] = up;
+            if (choices?.TryGetValue("framegen", out var fg) == true && fg is "off" or "fsr3" or "fsr3_dynamic")
+                result["framegen"] = fg;
+        }
+        catch (Exception) { /* Malformed sidecar ignored by Load. */ }
+        return result;
+    }
+
+    public static bool ClearMenuOverrides(string? titleId, string? gamePath, params string[] keys)
+    {
+        if (gamePath is null) return false;
+        var menu = ProfileFile(titleId, gamePath) + ".menu.json";
+        if (!File.Exists(menu)) return false;
+        if (keys.Length == 0)
+        {
+            File.Delete(menu);
+            return true;
+        }
+        try
+        {
+            var menuValues = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(menu));
+            if (menuValues is null) { File.Delete(menu); return true; }
+            var removed = false;
+            foreach (var k in keys)
+                if (menuValues.Remove(k)) removed = true;
+            if (!removed) return false;
+            if (menuValues.Count == 0)
+            {
+                File.Delete(menu);
+                return true;
+            }
+            var temp = menu + ".launcher-new";
+            File.WriteAllText(temp, JsonSerializer.Serialize(menuValues));
+            File.Move(temp, menu, overwrite: true);
+            return true;
+        }
+        catch (JsonException)
+        {
+            File.Delete(menu);
+            return true;
+        }
+    }
+
+    public static void UpdateProfile(string? titleId, string? gamePath, Action<Dictionary<string, string>> update,
+        bool clearMenuPreferences = true, string? menuSetting = null)
+    {
+        var file = ProfileFile(titleId, gamePath);
+        var values = File.Exists(file) ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(file)) ?? [] : [];
+        ImplementationSettings.NormalizeLayer(values);
+        update(values);
+        Save(titleId, gamePath, values, clearMenuPreferences);
+        if (gamePath is not null && menuSetting is not null)
+            ClearMenuOverrides(titleId, gamePath, menuSetting);
+    }
+
+    internal static XDocument ReadXmlPatch(string path)
+    {
+        using var reader = XmlReader.Create(path, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null, MaxCharactersInDocument = 8*1024*1024 });
+        return XDocument.Load(reader);
     }
 
     public static bool PatchMatchesGame(string patchPath, string gamePath, string? titleId)
@@ -301,10 +430,18 @@ internal static class KytyBridge
             if (folder is null) return false;
             var paramPath = Path.Combine(folder, "sce_sys", "param.json");
             if (!File.Exists(paramPath)) return false;
-            using var patch = JsonDocument.Parse(File.ReadAllText(patchPath));
             using var param = JsonDocument.Parse(File.ReadAllText(paramPath));
             var actualId = param.RootElement.GetProperty("titleId").GetString();
             var actualVersion = param.RootElement.GetProperty("contentVersion").GetString();
+            if (Path.GetExtension(patchPath).Equals(".xml", StringComparison.OrdinalIgnoreCase))
+            {
+                var xml = ReadXmlPatch(patchPath);
+                return titleId is not null && titleId == actualId &&
+                    xml.Descendants("ID").Any(x => x.Value.Trim() == actualId) &&
+                    xml.Descendants("Metadata").Any(x => (string?)x.Attribute("AppVer") == actualVersion ||
+                        (string?)x.Attribute("AppVer") == "mask");
+            }
+            using var patch = JsonDocument.Parse(File.ReadAllText(patchPath));
             var patchId = patch.RootElement.GetProperty("id").GetString();
             var patchVersion = patch.RootElement.GetProperty("version").GetString();
             return !string.IsNullOrEmpty(titleId) && titleId == actualId &&
@@ -328,6 +465,48 @@ internal static class KytyBridge
         if (process.ExitCode != 0)
             throw new IOException("The native emulator could not read the game's activities.");
         return output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    public static (int OutputW, int OutputH, int? RenderW, int? RenderH, string Summary) ResolveUpscalingDimensions(
+        IReadOnlyDictionary<string, string> values)
+    {
+        var upOut = values.GetValueOrDefault("upscale_output", "display");
+        var disp = values.GetValueOrDefault("resolution", "2560x1440");
+        var effectiveOut = upOut == "display" ? disp : upOut;
+        var (outW, outH) = effectiveOut switch
+        {
+            "3840x2160" => (3840, 2160),
+            "3200x1800" => (3200, 1800),
+            "2560x1440" => (2560, 1440),
+            "1920x1080" => (1920, 1080),
+            _ => (3840, 2160),
+        };
+        var preset = values.GetValueOrDefault("upscale_preset", "dynamic");
+        double? ratio = preset switch
+        {
+            "dlaa" => 1.0,
+            "ultra_quality" => 1.3,
+            "quality" => 1.5,
+            "balanced" => 1.7,
+            "performance" => 2.0,
+            "ultra_performance" => 3.0,
+            _ => null,
+        };
+        if (ratio is null)
+            return (outW, outH, null, null, $"Dynamic render  →  {outW} × {outH}");
+        // Exact same 128x72 log-scale grid as nativeUpscaler.cpp PresetLevelFor(preset, outH) (levels 0..24)
+        var top = (2160 - outH) / 72;
+        var best = top;
+        var err = 1e9;
+        for (var level = top; level <= 24; level++)
+        {
+            var h = 2160 - 72 * level;
+            var e = Math.Abs(Math.Log(((double)outH / h) / ratio.Value));
+            if (e < err - 1e-9) { err = e; best = level; }
+        }
+        var rw = 3840 - 128 * best;
+        var rh = 2160 - 72 * best;
+        return (outW, outH, rw, rh, $"{rw} × {rh}  →  {outW} × {outH}");
     }
 
     public static Command Build(string ebootPath, string? titleId, string? activity = null)
@@ -358,6 +537,7 @@ internal static class KytyBridge
         foreach (var option in Options)
         {
             var value = Value(option.Id);
+            if (option.Id == "KYTY_FLIP_RATE") continue; // Validated below with the opt-in overrides.
             if (option.IsEnvironment)
             {
                 // Imported Qt profiles use "auto" and "0" as sentinels. Do not erase
@@ -455,21 +635,19 @@ internal static class KytyBridge
 
         var root = GameArchive.MetadataFolder(ebootPath);
         var paramFile = root is null ? "" : Path.Combine(root, "sce_sys", "param.json");
-        // Pixel-shader addresses are tied to the *exact* installed game build.
-        // 1.004's 320x180 HDR-pass PS (0x208a7ca00) moved in 1.007 to
-        // 0x208a8e100. A stale skip silently does nothing, and blindly skipping
-        // that address for another version can corrupt unrelated draws.
         string gameContentVersion = "";
-        if (titleId == "PPSA01341" && File.Exists(paramFile))
+        if ((titleId is "PPSA01341" or GameRuntimeTuning.TitleId) && File.Exists(paramFile))
         {
             try
             {
                 using var param = JsonDocument.Parse(File.ReadAllText(paramFile));
-                if (param.RootElement.TryGetProperty("contentVersion", out var version))
+                if (param.RootElement.TryGetProperty("contentVersion", out var version) && version.ValueKind == JsonValueKind.String)
                     gameContentVersion = version.GetString() ?? "";
             }
-            catch (JsonException) { /* Invalid game metadata: reject the shader skip. */ }
+            catch (JsonException) { /* Invalid metadata cannot supply a supported version. */ }
         }
+        // Pixel-shader addresses are tied to the exact build. Demon's Souls 1.004's
+        // HDR-pass PS (0x208a7ca00) moved in 1.007 to 0x208a8e100.
         if (env.TryGetValue("KYTY_NATIVE_GPU_SKIP_PS", out var skipShader) &&
             !((gameContentVersion == "01.004.000" && skipShader == "0x208a7ca00") ||
               (gameContentVersion == "01.007.000" && skipShader == "0x208a8e100")))
@@ -497,24 +675,83 @@ internal static class KytyBridge
         // Set this AFTER stripping upstream renderer overrides. It is consumed
         // and removed by kyty-conditional-emu.sh before the native ELF starts.
         env["KYTY_SHARP_FG_MODE"] = fgMode;
-
-        // Upscaling (after the upstream strip, like the FG mode). The output resolution is the game's own: Kyty
-        // reports 4K or, for titles that allow resolution detection, 1080p from the window size. A choice here
-        // replaces the display resolution above. The selector runs the native-upscaler build only when asked.
-        // 3200x1800 and 2560x1440 are HLX's own output (the game still outputs 4K): HLX upscales to that size, the
-        // preset is relative to it, and the native upscaler scales the result into the game's 4K image.
-        var upscaleOutput = Value("upscale_output");
-        var hlxOutput = upscaleOutput switch { "3200x1800" => "1800", "2560x1440" => "1440", _ => "" };
-        if (upscaleOutput is "3840x2160" or "1920x1080" || hlxOutput.Length > 0)
+        env["KYTYPS5_ARCHIVE_READER"] = Value("archive_reader") == "compatibility" ? "compatibility" : "fast";
+        env["KYTYPS5_ZSWAP_SHRINKER"] = ZswapShrinker.Normalize(Value("zswap_shrinker"));
+        // Explicit Developer overrides for CPU scheduling, VA batching, and memory management survive cleanUpstream.
+        var threadLayout = Value("KYTY_THREAD_LAYOUT");
+        if (threadLayout is "host" or "0") env["KYTY_THREAD_LAYOUT"] = threadLayout;
+        if (Value("KYTY_THREAD_RT") == "1") env["KYTY_THREAD_RT"] = "1";
+        if (Value("KYTY_AMM_VA_BATCH") == "0") env["KYTY_AMM_VA_BATCH"] = "0";
+        if (Value("KYTY_AMM_U1") == "1") env["KYTY_AMM_U1"] = "1";
+        if (Value("KYTY_AMM_DEMOTE") == "0") env["KYTY_AMM_DEMOTE"] = "0";
+        if (Value("KYTY_AMM_RESIDENT_PACK") == "0") env["KYTY_AMM_RESIDENT_PACK"] = "0";
+        var keptRemap = Value("KYTY_NATIVE_GPU_KEPT_REMAP");
+        if (keptRemap is "0" or "1") env["KYTY_NATIVE_GPU_KEPT_REMAP"] = keptRemap;
+        var vblankLead = Value("KYTY_VBLANK_LEAD_MS");
+        if (vblankLead is "1" or "2" or "4" or "6" or "8") env["KYTY_VBLANK_LEAD_MS"] = vblankLead;
+        var flipRate = Value("KYTY_FLIP_RATE");
+        if (flipRate is "0" or "1" or "2") env["KYTY_FLIP_RATE"] = flipRate;
+        var sliceDwords = Value("KYTY_NATIVE_GPU_STREAM_SLICE_DW");
+        if (sliceDwords is "10240" or "20480" or "40960") env["KYTY_NATIVE_GPU_STREAM_SLICE_DW"] = sliceDwords;
+        var sliceWork = Value("KYTY_NATIVE_GPU_STREAM_SLICE_WORK");
+        if (sliceWork is "120" or "240" or "480") env["KYTY_NATIVE_GPU_STREAM_SLICE_WORK"] = sliceWork;
+        var sliceTime = Value("KYTY_NATIVE_GPU_STREAM_SLICE_MS10");
+        if (sliceTime is "20" or "40" or "80") env["KYTY_NATIVE_GPU_STREAM_SLICE_MS10"] = sliceTime;
+        if (Value("KYTY_NATIVE_GPU_STREAM_YIELD") == "1") env["KYTY_NATIVE_GPU_STREAM_YIELD"] = "1";
+        var contextPriority = Value("KYTY_NATIVE_GPU_CTX_PRIORITY");
+        if (contextPriority is "normal" or "low" or "very_low") env["KYTY_NATIVE_GPU_CTX_PRIORITY"] = contextPriority;
+        var kfdFlushOnMap = Value("KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP");
+        if (kfdFlushOnMap is "0" or "1" or "2" or "3") env["KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP"] = kfdFlushOnMap;
+        var atomicAlign = Value("KYTY_NATIVE_GPU_ATOMIC_ALIGN");
+        if (atomicAlign is "0" or "1" or "auto") env["KYTY_NATIVE_GPU_ATOMIC_ALIGN"] = atomicAlign;
+        if (Value("KYTY_NATIVE_GPU_MLOCK_EXTERNAL") == "0") env["KYTY_NATIVE_GPU_MLOCK_EXTERNAL"] = "0";
+        if (titleId == "PPSA38500" && Value("basic_menu") == "true")
+            env["KYTYPS5_BASIC_MENU"] = "1";
+        env["KYTYPS5_MENU_SETTINGS"] = ProfileFile(titleId, ebootPath) + ".menu.json";
+        env["KYTYPS5_GRAPHICS_SETTINGS"] = ProfileFile(titleId, ebootPath) + ".graphics.json";
+        var hwPrefs = Preferences.Load().Hardware;
+        if (hwPrefs.AllowGovernorControl) env["KYTYPS5_GOVERNOR_CONTROL"] = "1";
+        if (hwPrefs.FrameGenGpuTiming) env["KYTY_FRAMEGEN_TIMING"] = "1";
+        if (hwPrefs.TelemetryLogEnabled)
         {
-            var index = args.IndexOf("--screen-width");
-            if (index >= 0 && index + 3 < args.Count) args.RemoveRange(index, 4);
-            var size = (hlxOutput.Length > 0 ? "3840x2160" : upscaleOutput).Split('x');
-            args.AddRange(["--screen-width", size[0], "--screen-height", size[1]]);
+            var stateRoot = Environment.GetEnvironmentVariable("KYTYPS5_STATE_ROOT")
+                ?? System.IO.Path.Combine(
+                    Environment.GetEnvironmentVariable("XDG_STATE_HOME")
+                        ?? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "state"),
+                    "KytyPS5-Beta");
+            env["KYTY_TELEMETRY_LOG"] = System.IO.Path.Combine(stateRoot, "logs",
+                $"telemetry-{(string.IsNullOrEmpty(titleId) ? "game" : titleId)}-{DateTime.Now:yyyyMMdd-HHmmss}.csv");
         }
+
+        // Upscaling (after the upstream strip, like the FG mode). One unified Render -> Output model:
+        // - Effective target output resolution comes from upscale_output (or Display resolution when "display").
+        // - Render preset (Native/DLAA, Ultra Quality, Quality, Balanced, Performance, Ultra Performance) is computed
+        //   relative to that chosen output resolution, then upscaled directly to it in one HLX pass.
+        // - When HLX is active with 3200x1800 or 2560x1440, the PS5 window stays 4K while KYTY_UPSCALE_OUTPUT=1800|1440
+        //   runs HLX at the chosen output resolution; for 1920x1080, both window and KYTY_UPSCALE_OUTPUT=1080 are set.
+        // - When Upscaler = Game default, the chosen output resolution is applied directly to --screen-width/--screen-height.
         var upscaler = Value("upscaler");
         var preset = Value("upscale_preset");
         var kind = upscaler is "hlx_fsr4" or "hlx_dlss_e" or "auto" ? upscaler : "game";
+        var upscaleOutput = Value("upscale_output");
+        var effectiveOutput = upscaleOutput == "display" ? Value("resolution") : upscaleOutput;
+        var hlxOutput = kind != "game"
+            ? effectiveOutput switch { "3200x1800" => "1800", "2560x1440" => "1440", "1920x1080" => "1080", _ => "" }
+            : "";
+        if (upscaleOutput is "3840x2160" or "3200x1800" or "2560x1440" or "1920x1080")
+        {
+            var index = args.IndexOf("--screen-width");
+            if (index >= 0 && index + 3 < args.Count) args.RemoveRange(index, 4);
+            var keep4kWindow = kind != "game" && upscaleOutput is "3200x1800" or "2560x1440";
+            var size = (keep4kWindow ? "3840x2160" : upscaleOutput).Split('x');
+            args.AddRange(["--screen-width", size[0], "--screen-height", size[1]]);
+        }
+        else if (kind != "game" && effectiveOutput is "3200x1800" or "2560x1440")
+        {
+            var index = args.IndexOf("--screen-width");
+            if (index >= 0 && index + 3 < args.Count) args.RemoveRange(index, 4);
+            args.AddRange(["--screen-width", "3840", "--screen-height", "2160"]);
+        }
         if (upscaler is "hlx_fsr4" or "hlx_dlss_e" or "auto" || hlxOutput.Length > 0 ||
             preset is "dlaa" or "ultra_quality" or "quality" or "balanced" or "performance" or "ultra_performance")
         {
@@ -535,6 +772,9 @@ internal static class KytyBridge
         {
             env["KYTY_FRAMEGEN"] = "off";
         }
+
+        ImplementationSettings.Apply(values, env, titleId,
+            cleanUpstream && GameRuntimeTuning.SupportsVersion(titleId, gameContentVersion));
 
         var exe = EmulatorPath;
         if (!File.Exists(exe)) throw new FileNotFoundException("BC-250 Kyty emulator executable not found", exe);

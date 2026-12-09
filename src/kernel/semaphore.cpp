@@ -1,5 +1,8 @@
 #include "kernel/semaphore.h"
+
+#include "diagnostics/criticalPath.h"
 #include "kernel/longWait.h"
+#include "kernel/waitSlot.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -11,19 +14,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
 namespace Libs::LibKernel {
-void KernelDispatchPendingSignalForCurrentThread();
+void KernelPollPendingSignalsForCurrentThread();
 } // namespace Libs::LibKernel
 
 namespace Libs::LibKernel::Semaphore {
 
 LIB_NAME("libkernel", "libkernel");
-
-constexpr uint32_t SIGNAL_APC_POLL_MICROS = 10000;
 
 class KernelSemaPrivate {
 public:
@@ -50,58 +53,64 @@ public:
 private:
 	enum class Status { Set, Deleted };
 
-	// Each waiter sleeps on its own condition variable, so a signal wakes only the waiters it
-	// gives counts to.
+	// A thread in Wait, on its own stack, in m_waiting_threads while it sleeps. A signal releases only the waiters it
+	// gives counts to and hands each its result there; a released waiter returns without the lock (WaitSlot).
 	struct WaitingThread {
-		int             priority   = 700;
-		int             need_count = 0;
-		Result          result     = Result::TimedOut;
-		bool            ready      = false;
-		Common::CondVar cond_var;
+		int      priority   = 700;
+		int      need_count = 0;
+		Result   result     = Result::TimedOut;
+		WaitSlot slot;
 	};
 
 	void AddWaiter(WaitingThread* waiter);
 	void RemoveWaiter(WaitingThread* waiter);
 	void WakeWaiters();
+	void ReleaseAll(Result result);
 
-	Common::Mutex               m_mutex;
+	std::mutex                  m_mutex;
 	std::string                 m_name;
 	Status                      m_status = Status::Set;
 	std::vector<WaitingThread*> m_waiting_threads;
-	bool                        m_fifo_order;
-	int                         m_count;
-	int                         m_init_count;
-	int                         m_max_count;
+	// Threads in Wait that may still touch the object; the destructor waits for them.
+	std::atomic<int>  m_inside {0};
+	// Threads in Wait from before they inspect m_count until they leave m_waiting_threads; also incremented
+	// by the destructor so lockless fast paths fall back to m_mutex during teardown.
+	std::atomic<int>  m_num_waiters {0};
+	std::atomic<bool> m_deleted {false};
+	bool              m_fifo_order;
+	std::atomic<int>  m_count;
+	int               m_init_count;
+	int               m_max_count;
 };
 
 KernelSemaPrivate::~KernelSemaPrivate() {
-	Common::LockGuard lock(m_mutex);
-
-	while (m_status != Status::Set) {
-		m_mutex.Unlock();
-		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
+	{
+		std::lock_guard lock(m_mutex);
+		m_status = Status::Deleted;
+		m_deleted.store(true, std::memory_order_release);
+		m_num_waiters.fetch_add(1, std::memory_order_seq_cst);
+		ReleaseAll(Result::Deleted);
 	}
-
-	m_status = Status::Deleted;
-
-	for (auto* waiter: m_waiting_threads) {
-		if (!waiter->ready) {
-			waiter->result = Result::Deleted;
-			waiter->ready  = true;
-			waiter->cond_var.Signal();
-		}
-	}
-
-	while (!m_waiting_threads.empty()) {
-		m_mutex.Unlock();
+	while (m_inside.load(std::memory_order_acquire) > 0) {
 		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
+	}
+}
+
+// Under m_mutex: every waiter leaves with `result` (a cancel, a delete).
+void KernelSemaPrivate::ReleaseAll(Result result) {
+	auto waiters = std::move(m_waiting_threads);
+	m_waiting_threads.clear();
+	if (!waiters.empty()) {
+		m_num_waiters.fetch_sub(static_cast<int>(waiters.size()), std::memory_order_seq_cst);
+	}
+	for (auto* waiter: waiters) {
+		waiter->result = result;
+		waiter->slot.Release();
 	}
 }
 
 KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_waiting_threads) {
-	Common::LockGuard lock(m_mutex);
+	std::lock_guard lock(m_mutex);
 
 	if (set_count > m_max_count) {
 		return Result::InvalCount;
@@ -112,36 +121,60 @@ KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_wait
 	}
 
 	if (num_waiting_threads != nullptr) {
-		*num_waiting_threads = static_cast<int>(
-		    std::count_if(m_waiting_threads.begin(), m_waiting_threads.end(),
-		                  [](const WaitingThread* waiter) { return !waiter->ready; }));
+		*num_waiting_threads = static_cast<int>(m_waiting_threads.size());
 	}
 
-	m_count = (set_count < 0 ? m_init_count : set_count);
+	m_count.store(set_count < 0 ? m_init_count : set_count, std::memory_order_seq_cst);
 
-	for (auto* waiter: m_waiting_threads) {
-		if (!waiter->ready) {
-			waiter->result = Result::Canceled;
-			waiter->ready  = true;
-			waiter->cond_var.Signal();
-		}
-	}
+	ReleaseAll(Result::Canceled);
 
 	return Result::Ok;
 }
 
 KernelSemaPrivate::Result KernelSemaPrivate::Signal(int signal_count) {
-	Common::LockGuard lock(m_mutex);
+	// Lockless fast path when no waiter is registered: Dekker-ordered with Wait's m_num_waiters increment.
+	if (signal_count > 0 && signal_count <= m_max_count &&
+	    m_num_waiters.load(std::memory_order_seq_cst) == 0 && !m_deleted.load(std::memory_order_acquire)) {
+		int cur = m_count.load(std::memory_order_seq_cst);
+		for (;;) {
+			if (cur > m_max_count - signal_count) {
+				return Result::InvalCount;
+			}
+			if (m_count.compare_exchange_weak(cur, cur + signal_count, std::memory_order_seq_cst,
+			                                  std::memory_order_seq_cst)) {
+				if (m_num_waiters.load(std::memory_order_seq_cst) == 0) {
+					return Result::Ok;
+				}
+				// A waiter arrived concurrently: wake it under the lock without double-adding signal_count.
+				std::lock_guard lock(m_mutex);
+				if (m_status == Status::Deleted) {
+					return Result::Deleted;
+				}
+				WakeWaiters();
+				return Result::Ok;
+			}
+			if (m_num_waiters.load(std::memory_order_seq_cst) != 0 || m_deleted.load(std::memory_order_acquire)) {
+				break;
+			}
+		}
+	}
+
+	std::lock_guard lock(m_mutex);
 
 	if (m_status == Status::Deleted) {
 		return Result::Deleted;
 	}
 
-	if (m_count + signal_count > m_max_count) {
-		return Result::InvalCount;
+	int cur = m_count.load(std::memory_order_seq_cst);
+	for (;;) {
+		if (cur + signal_count > m_max_count) {
+			return Result::InvalCount;
+		}
+		if (m_count.compare_exchange_weak(cur, cur + signal_count, std::memory_order_seq_cst,
+		                                  std::memory_order_seq_cst)) {
+			break;
+		}
 	}
-
-	m_count += signal_count;
 
 	WakeWaiters();
 
@@ -165,81 +198,105 @@ void KernelSemaPrivate::RemoveWaiter(WaitingThread* waiter) {
 	auto it = std::find(m_waiting_threads.begin(), m_waiting_threads.end(), waiter);
 	if (it != m_waiting_threads.end()) {
 		m_waiting_threads.erase(it);
+		m_num_waiters.fetch_sub(1, std::memory_order_seq_cst);
 	}
 }
 
 void KernelSemaPrivate::WakeWaiters() {
-	for (auto* waiter: m_waiting_threads) {
-		if (!waiter->ready && waiter->need_count <= m_count) {
-			m_count -= waiter->need_count;
-			waiter->result = Result::Ok;
-			waiter->ready  = true;
-			waiter->cond_var.Signal();
+	for (auto it = m_waiting_threads.begin(); it != m_waiting_threads.end();) {
+		int cur = m_count.load(std::memory_order_seq_cst);
+		if (cur <= 0) {
+			break;
 		}
+		WaitingThread* waiter = *it;
+		if (waiter->need_count > cur) {
+			++it;
+			continue;
+		}
+		if (!m_count.compare_exchange_weak(cur, cur - waiter->need_count, std::memory_order_seq_cst,
+		                                   std::memory_order_seq_cst)) {
+			continue;
+		}
+		waiter->result = Result::Ok;
+		it             = m_waiting_threads.erase(it);
+		m_num_waiters.fetch_sub(1, std::memory_order_seq_cst);
+		waiter->slot.Release();
 	}
 }
 
 KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_micros) {
-	Common::LockGuard lock(m_mutex);
-
 	if (need_count < 1 || need_count > m_max_count) {
 		return Result::InvalCount;
 	}
 
-	if (m_status == Status::Deleted) {
-		return Result::Deleted;
-	}
-
-	uint32_t micros     = 0;
-	bool     infinitely = true;
-	if (ptr_micros != nullptr) {
-		micros     = *ptr_micros;
-		infinitely = false;
-	}
-
-	if (m_count >= need_count) {
-		m_count -= need_count;
-		if (ptr_micros != nullptr) {
-			*ptr_micros = micros;
+	// Lockless fast path when no waiter is queued and sufficient count is already available.
+	if (m_num_waiters.load(std::memory_order_acquire) == 0 && !m_deleted.load(std::memory_order_acquire)) {
+		int cur = m_count.load(std::memory_order_acquire);
+		while (cur >= need_count) {
+			if (m_num_waiters.load(std::memory_order_acquire) != 0 || m_deleted.load(std::memory_order_acquire)) {
+				break;
+			}
+			if (m_count.compare_exchange_weak(cur, cur - need_count, std::memory_order_acq_rel,
+			                                  std::memory_order_acquire)) {
+				return Result::Ok;
+			}
 		}
-		return Result::Ok;
 	}
 
-	if (!infinitely && micros == 0) {
-		return Result::TimedOut;
-	}
-
-	uint32_t      elapsed = 0;
-	Common::Timer t;
+	const bool     infinitely = (ptr_micros == nullptr);
+	const uint32_t micros     = (infinitely ? 0 : *ptr_micros);
+	const auto     start      = infinitely ? std::chrono::steady_clock::time_point {} : std::chrono::steady_clock::now();
 
 	WaitingThread waiter {};
-	waiter.priority   = (m_fifo_order ? 0 : Libs::LibKernel::PthreadGetCurrentPriorityForKernel());
-	waiter.need_count = need_count;
-	AddWaiter(&waiter);
 
-	while (!waiter.ready) {
-		if ((elapsed >= micros && !infinitely)) {
-			RemoveWaiter(&waiter);
-			*ptr_micros = 0;
+	{
+		std::lock_guard lock(m_mutex);
+
+		if (m_status == Status::Deleted) {
+			return Result::Deleted;
+		}
+
+		// Register in m_num_waiters before inspecting m_count (Dekker-ordered with lockless Signal).
+		m_num_waiters.fetch_add(1, std::memory_order_seq_cst);
+		WakeWaiters();
+
+		int cur = m_count.load(std::memory_order_seq_cst);
+		while (cur >= need_count) {
+			if (m_count.compare_exchange_weak(cur, cur - need_count, std::memory_order_seq_cst,
+			                                  std::memory_order_seq_cst)) {
+				m_num_waiters.fetch_sub(1, std::memory_order_seq_cst);
+				return Result::Ok;
+			}
+		}
+
+		if (!infinitely && micros == 0) {
+			m_num_waiters.fetch_sub(1, std::memory_order_seq_cst);
 			return Result::TimedOut;
 		}
 
-		waiter.cond_var.WaitFor(&m_mutex, infinitely ? SIGNAL_APC_POLL_MICROS : micros - elapsed);
-
-		m_mutex.Unlock();
-		LibKernel::KernelDispatchPendingSignalForCurrentThread();
-		m_mutex.Lock();
-
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		waiter.priority   = (m_fifo_order ? 0 : Libs::LibKernel::PthreadGetCurrentPriorityForKernel());
+		waiter.need_count = need_count;
+		AddWaiter(&waiter);
+		m_inside.fetch_add(1, std::memory_order_relaxed);
 	}
 
-	RemoveWaiter(&waiter);
+	if (!WaitForRelease(&waiter.slot, infinitely, micros, start)) {
+		std::lock_guard lock(m_mutex);
+		// A signal may have released it since, or added counts that do.
+		WakeWaiters();
+		if (!waiter.slot.Released()) {
+			RemoveWaiter(&waiter);
+			waiter.result = Result::TimedOut;
+		}
+	}
 
 	if (ptr_micros != nullptr) {
-		*ptr_micros = (elapsed >= micros ? 0 : micros - elapsed);
+		const uint32_t elapsed = WaitElapsedMicros(start);
+		*ptr_micros            = (waiter.result == Result::TimedOut || elapsed >= micros ? 0 : micros - elapsed);
 	}
-
-	return waiter.result;
+	const Result ret = waiter.result;
+	m_inside.fetch_sub(1, std::memory_order_release);
+	return ret;
 }
 
 int KYTY_SYSV_ABI KernelCreateSema(KernelSema* sem, const char* name, uint32_t attr, int init,
@@ -278,6 +335,7 @@ int KYTY_SYSV_ABI KernelDeleteSema(KernelSema sem) {
 }
 
 int KYTY_SYSV_ABI KernelWaitSema(KernelSema sem, int need, KernelUseconds* time) {
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Semaphore);
 	LongWait long_wait("sema", sem, __builtin_return_address(0), static_cast<uint64_t>(need));
 	if (sem == nullptr) {
 		return KERNEL_ERROR_ESRCH;
@@ -372,7 +430,9 @@ namespace {
 
 constexpr uint16_t POSIX_SEM_MAGIC        = 0x09fa;
 constexpr int      POSIX_SEM_VALUE_MAX    = 0x7fffffff;
-constexpr uint32_t SIGNAL_APC_POLL_MICROS = 10000;
+inline uint32_t SignalApcPollMicros() { // a wait's slice, Common::GuestWaitSliceMicros (read at first use)
+	return Common::GuestWaitSliceMicros();
+}
 
 struct PosixSemGuest {
 	uint16_t          magic;
@@ -392,6 +452,7 @@ public:
 	}
 
 	int Wait(uint32_t* micros) {
+		Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Semaphore);
 		Common::LockGuard lock(m_mutex);
 
 		uint32_t      elapsed    = 0;
@@ -410,11 +471,11 @@ public:
 			if (timed_wait) {
 				m_cond_var.WaitFor(&m_mutex, *micros - elapsed);
 			} else {
-				m_cond_var.WaitFor(&m_mutex, SIGNAL_APC_POLL_MICROS);
+				m_cond_var.WaitFor(&m_mutex, SignalApcPollMicros());
 			}
 
 			m_mutex.Unlock();
-			LibKernel::KernelDispatchPendingSignalForCurrentThread();
+			LibKernel::KernelPollPendingSignalsForCurrentThread();
 			m_mutex.Lock();
 
 			m_waiters--;
@@ -625,6 +686,7 @@ int KYTY_SYSV_ABI sem_trywait(void* sem) {
 		return SetErrnoReturn(POSIX_EINVAL);
 	}
 
+	Kyty::CriticalPath::NotePoll(Kyty::CriticalPath::Wait::Semaphore);
 	const int result = obj->TryWait();
 	return (result == OK ? 0 : SetErrnoReturn(result));
 }
@@ -698,6 +760,7 @@ int KYTY_SYSV_ABI PthreadSemTrywait(void* sem) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
+	Kyty::CriticalPath::NotePoll(Kyty::CriticalPath::Wait::Semaphore);
 	const int result = obj->TryWait();
 	return (result == OK ? OK : Posix::PosixToKernel(result));
 }

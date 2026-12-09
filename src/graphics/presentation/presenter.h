@@ -29,6 +29,9 @@ public:
 
 	[[nodiscard]] Frame&         PrepareFrame(CommandBuffer& command, const ImageInfo& info,
 	                                          uint64_t video_out_format, bool headset);
+	[[nodiscard]] Frame*         TryPrepareFrameAhead(CommandBuffer& command, const ImageInfo& info,
+	                                                   uint64_t video_out_format);
+
 	[[nodiscard]] Frame&         PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
 	                                               CommandBuffer* producer = nullptr);
 	[[nodiscard]] bool           PresentLastFrame();
@@ -65,6 +68,8 @@ public:
 	[[nodiscard]] bool HdrSwapchainEverUsed() const noexcept;
 
 private:
+	Frame* PrepareFrameImpl(CommandBuffer& command, const ImageInfo& info,
+	                        uint64_t video_out_format, bool headset, bool ahead);
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 };

@@ -1,7 +1,10 @@
 #include "graphics/native_gpu/nativePm4.h"
+
+#include "diagnostics/criticalPath.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 
+#include <ctime>
 #include <algorithm>
 #include <functional>
 #include <cstring>
@@ -212,6 +215,19 @@ static constexpr unsigned IndirectWords(uint32_t op) {
 uint32_t Pkt3(uint32_t op, uint32_t body_dw, bool compute) {
 	return (3u << 30u) | (((body_dw - 1u) & 0x3fffu) << 16u) | ((op & 0xffu) << 8u) |
 	       (compute ? (1u << 1u) : 0u);
+}
+
+// Inline bulk append of dwords (avoids out-of-line std::vector<uint32_t>::_M_range_insert).
+inline void AppendDwords(std::vector<uint32_t>& dst, const uint32_t* src, size_t count) {
+	if (count == 0) {
+		return;
+	}
+	const size_t at = dst.size();
+	if (at + count > dst.capacity()) {
+		dst.reserve(std::max(at + count, dst.capacity() * 2u));
+	}
+	dst.resize(at + count);
+	std::memcpy(dst.data() + at, src, count * sizeof(uint32_t));
 }
 
 void EmitSet(std::vector<uint32_t>& ib, uint32_t op, uint32_t offset, uint32_t value, bool compute) {
@@ -562,16 +578,16 @@ void EmitTimestampRelease(std::vector<uint32_t>& ib, uint64_t addr, bool compute
 // no cache actions). Both only on a busy GPU: an idle gfx ring stopped on a clock read (probe clock).
 constexpr uint32_t kClockCopyCntl = 9u | (5u << 8u) | (1u << 16u) | (1u << 20u);
 constexpr uint32_t kClockEopCntl  = 0x28u | (5u << 8u);
-void EmitClockCopy(std::vector<uint32_t>& ib, uint64_t addr) {
-	ib.push_back(Pkt3(IT_COPY_DATA, 5, false));
+void EmitClockCopy(std::vector<uint32_t>& ib, uint64_t addr, bool compute) {
+	ib.push_back(Pkt3(IT_COPY_DATA, 5, compute));
 	ib.push_back(kClockCopyCntl);
 	ib.push_back(0u);
 	ib.push_back(0u);
 	ib.push_back(static_cast<uint32_t>(addr));
 	ib.push_back(static_cast<uint32_t>(addr >> 32u));
 }
-void EmitClockEop(std::vector<uint32_t>& ib, uint64_t addr) {
-	ib.push_back(Pkt3(IT_RELEASE_MEM, 7, false));
+void EmitClockEop(std::vector<uint32_t>& ib, uint64_t addr, bool compute) {
+	ib.push_back(Pkt3(IT_RELEASE_MEM, 7, compute));
 	ib.push_back(kClockEopCntl);
 	ib.push_back(kDataTimestampCntl);
 	ib.push_back(static_cast<uint32_t>(addr));
@@ -2054,6 +2070,10 @@ RingWaitRelease PlanRingWait(int cover, bool value_satisfies, bool gpu_write, bo
 	return RingWaitRelease::Hold;
 }
 
+std::atomic<uint64_t> g_flatten_rewind_waits {0}, g_flatten_rewind_us {0}, g_flatten_rewind_max_us {0};
+std::atomic<double>   g_flatten_rewind_seen {0.0};
+static thread_local const uint32_t* t_flatten_stop = nullptr; // SetFlattenStop
+
 namespace {
 // SetFlattenBranchLog / KYTY_NATIVE_GPU_LOG_BRANCHES=1: where LogBranch writes (nullptr: off), and the branches it has
 // written, each once (a title runs the same ones every frame).
@@ -2130,6 +2150,18 @@ static bool WaitRewindValid(const uint32_t* control) {
 	if (valid()) {
 		return true;
 	}
+	struct Count {
+		std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+		~Count() {
+			const auto us = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			g_flatten_rewind_waits.fetch_add(1, std::memory_order_relaxed);
+			g_flatten_rewind_us.fetch_add(us, std::memory_order_relaxed);
+			uint64_t m = g_flatten_rewind_max_us.load(std::memory_order_relaxed);
+			while (us > m && !g_flatten_rewind_max_us.compare_exchange_weak(m, us, std::memory_order_relaxed)) {
+			}
+		}
+	} count;
 	static const int64_t limit_us = [] {
 		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_WAIT_MS");
 		return (v != nullptr && v[0] != '\0' ? std::strtoll(v, nullptr, 10) : 10000) * 1000;
@@ -2152,6 +2184,11 @@ static bool WaitRewindValid(const uint32_t* control) {
 			return false;
 		}
 		std::this_thread::sleep_for(std::chrono::microseconds(50));
+	}
+	{
+		struct timespec ts {};
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		g_flatten_rewind_seen.store(static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9, std::memory_order_relaxed);
 	}
 	if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
 		std::fprintf(stderr, "native flatten: REWIND at %p became valid after %.3f ms\n", static_cast<const void*>(control - 1),
@@ -2222,18 +2259,33 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 				pieces->push_back({at, len, va});
 			}
 		}
-		out->insert(out->end(), in.begin() + static_cast<std::ptrdiff_t>(run), in.begin() + static_cast<std::ptrdiff_t>(to));
+		if (out->empty() && out->capacity() < in.size() + (in.size() >> 2u)) {
+			out->reserve(std::min<size_t>(kMaxDwords, std::max<size_t>(in.size() + (in.size() >> 2u), 4096u)));
+		}
+		AppendDwords(*out, in.data() + run, len);
 		run = to;
 		return true;
 	};
 	for (size_t dw = 0; dw < in.size();) {
+		if (depth == 0 && hops != 0 && t_flatten_stop != nullptr && &in[dw] == t_flatten_stop) {
+			// RewindStop::deep: the rest is a job of its own.
+			if (!conds.empty()) {
+				return stop("stop inside a COND_EXEC", dw);
+			}
+			if (!flush(dw)) {
+				return stop("too large", dw);
+			}
+			return changed;
+		}
 		const uint32_t header = in[dw];
 		const uint32_t len    = (header >> 30u) == 3u ? PacketSizeDw(header) : 1u;
 		if (dw + len > in.size()) {
 			return stop("packet past the end", dw);
 		}
 		const uint32_t op = (header >> 8u) & 0xffu;
-		conds.erase(std::remove_if(conds.begin(), conds.end(), [&](const CondRange& c) { return dw >= c.end; }), conds.end());
+		if (!conds.empty()) {
+			conds.erase(std::remove_if(conds.begin(), conds.end(), [&](const CondRange& c) { return dw >= c.end; }), conds.end());
+		}
 		if ((header >> 30u) == 3u && op == IT_COND_EXEC && len == 5) {
 			conds.push_back({out->size() + (dw - run) + 4u, dw + len + (in[dw + 4] & 0x3fffu)});
 		}
@@ -2258,7 +2310,7 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 			// The CP takes the branch but does not come back from it (probe --danger condib), and the PS5's does
 			// the same (its PFP COND_INDIRECT_BUFFER path is the stock one, microcode): inlining it as a call is
 			// the translator's choice, which KYTY_NATIVE_GPU_LOG_BRANCHES=1 logs for each branch (LogBranch). A
-			// branch on memory still refuses the buffer.
+			// branch on memory still refuses the buffer. One that ends its buffer is followed as a jump (below).
 			const bool always_branch = len == 14 && ((in[dw + 1] >> 8u) & 0x7u) == 0u && (in[dw + 1] & 0x3u) != 0u;
 			if (len != 4 && !always_branch) {
 				return stop("INDIRECT_BUFFER of another form", dw);
@@ -2292,7 +2344,21 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 			if (target == nullptr || out->size() + size > kMaxDwords) {
 				return stop("IB target null or too large", dw);
 			}
-			if (chain) {
+			// An always-taken branch with nothing after it in its buffer is a jump, as on the PS5, whose CP does not come
+			// back from a branch: followed like a chain (the target replaces the buffer, nothing nests). A title that
+			// links its buffers end to end with such branches was refused as "calls nested too deep" at the 17th, and
+			// the frame, sent without that branch, never finished on the GPU (SAROS, opening its upgrade screen: a gfx
+			// stall every time). Type 2 fillers after the branch count as nothing; inside a COND_EXEC it stays a call.
+			bool jump = always_branch && conds.empty();
+			for (size_t at = dw + len; jump && at < in.size(); at++) {
+				jump = (in[at] >> 30u) == 2u;
+			}
+			if (jump) {
+				if (std::FILE* f = BranchLog(); f != nullptr) {
+					LogBranch(f, in, dw, len, target, size, depth);
+				}
+			}
+			if (chain || jump) {
 				if (++hops > 65536u) {
 					return stop("chain too long", dw);
 				}
@@ -2391,8 +2457,82 @@ static bool StopsAtRewind(std::span<const uint32_t> in, RewindStop* out, int hop
 	return false;
 }
 
+void SetFlattenStop(const uint32_t* at) {
+	t_flatten_stop = at;
+}
+
+// The first REWIND the title has not set valid on the top level of `in` and along its chain, however long the chain is
+// (a frame's DCB chains a few hundred times): a stop in the top buffer as StopsAtRewind gives it, one further down the
+// chain as RewindStop::deep, so what the title has written so far runs while it writes the rest, as the CP runs it.
+// KYTY_NATIVE_GPU_REWIND_HOPS=N: follow N chains at most (64: the old search, each chain hop its own job).
 bool FindRewindStop(std::span<const uint32_t> in, RewindStop* out) {
-	return StopsAtRewind(in, out, 64);
+	static const uint32_t max_hops = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_HOPS");
+		return v != nullptr && v[0] != '\0' ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 65536u;
+	}();
+	if (max_hops <= 64) {
+		return StopsAtRewind(in, out, static_cast<int>(max_hops));
+	}
+	constexpr uint32_t        kRewind = 0x59, kIndirect = 0x3f;
+	std::span<const uint32_t> cur     = in;
+	for (uint32_t hop = 0; hop <= max_hops; hop++) {
+		const bool top      = hop == 0;
+		size_t     cond_end = 0;
+		bool       chained  = false;
+		for (size_t dw = 0; dw < cur.size();) {
+			const uint32_t header = cur[dw];
+			const uint32_t len    = (header >> 30u) == 3u ? PacketSizeDw(header) : 1u;
+			if (dw + len > cur.size()) {
+				return false;
+			}
+			const uint32_t op = (header >> 8u) & 0xffu;
+			if ((header >> 30u) == 3u && op == IT_COND_EXEC && len == 5) {
+				cond_end = std::max(cond_end, dw + len + (cur[dw + 4] & 0x3fffu));
+			}
+			if ((header >> 30u) == 3u && op == kRewind && len == 2 && (__atomic_load_n(&cur[dw + 1], __ATOMIC_ACQUIRE) & 0x80000000u) == 0) {
+				if (dw < cond_end) {
+					return false;
+				}
+				*out = top ? RewindStop {static_cast<uint32_t>(dw), nullptr, 0}
+				           : RewindStop {0, nullptr, 0, false, &cur[dw], static_cast<uint32_t>(cur.size() - dw)};
+				return true;
+			}
+			if ((header >> 30u) == 3u && op == kIndirect && len == 4) {
+				const bool     chain  = (cur[dw + 3] & (1u << 20u)) != 0;
+				const auto*    target = reinterpret_cast<const uint32_t*>((static_cast<uint64_t>(cur[dw + 2]) << 32u) | (cur[dw + 1] & ~3u));
+				const uint32_t size   = cur[dw + 3] & 0xfffffu;
+				if (target == nullptr || size == 0) {
+					if (chain) {
+						return false;
+					}
+					dw += len;
+					continue;
+				}
+				if (chain) {
+					if (dw < cond_end) {
+						return false;
+					}
+					cur     = {target, size};
+					chained = true;
+					break;
+				}
+				RewindStop inner;
+				if (StopsAtRewind({target, size}, &inner, 64)) {
+					if (dw < cond_end) {
+						return false;
+					}
+					*out = top ? RewindStop {static_cast<uint32_t>(dw), target, size, true}
+					           : RewindStop {0, nullptr, 0, false, &cur[dw], static_cast<uint32_t>(cur.size() - dw)};
+					return true;
+				}
+			}
+			dw += len;
+		}
+		if (!chained) {
+			return false;
+		}
+	}
+	return false;
 }
 
 namespace {
@@ -2871,8 +3011,26 @@ void Pm4Translator::EmitPreamble(std::vector<uint32_t>& ib, Pm4TranslateStats& s
 		// tables have no handler in its microcode, stock or the PS5's. SET_UCONFIG_REG has one, but the UCONFIG keys
 		// are geometry state, which a compute ring has no use for, but TA_CS_BC_BASE_ADDR. SH state is replayed: other jobs
 		// share the ring, and the UCONFIG one with it, since it is the GPU's only copy.
+		// BC5 contiguous-register restore runs: preserve per-register CU patching, order, and holes,
+		// emitting one packet per contiguous run when KYTY_NATIVE_GPU_PACK_RESTORE is enabled.
+		static const bool pack_cs = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_PACK_RESTORE");
+			return v == nullptr || v[0] != '0';
+		}();
+		size_t   header = 0;
+		uint32_t prev   = 0;
+		uint32_t count  = 0;
 		for (const auto& [offset, value]: sh) {
-			EmitSet(ib, IT_SET_SH_REG, offset, PatchSh(offset, value), true);
+			if (!pack_cs || count == 0 || offset != prev + 1u || count == 0x3ffeu || (offset >> 16u) != 0 || (prev >> 16u) != 0) {
+				header = ib.size();
+				EmitSet(ib, IT_SET_SH_REG, offset, PatchSh(offset, value), true);
+				count = 1;
+			} else {
+				ib.push_back(PatchSh(offset, value));
+				++count;
+				ib[header] = Pkt3(IT_SET_SH_REG, count + 1, true);
+			}
+			prev = offset;
 			stats.preamble_sh++;
 		}
 		for (const auto& [offset, value]: uc) {
@@ -3116,19 +3274,60 @@ void Pm4Translator::EmitPreambleState(std::vector<uint32_t>& ib, const RegFile& 
 	}
 }
 
+namespace {
+struct RestoreRun {
+	std::vector<uint32_t>& ib;
+	bool                   enabled     = false;
+	size_t                 header      = 0;
+	uint32_t               previous    = 0;
+	uint32_t               count       = 0;
+	uint32_t               opcode      = 0;
+	bool                   shader_type = false;
+
+	void Add(uint32_t op, uint32_t offset, uint32_t value, bool compute) {
+		if (enabled && count != 0 && count < 0x3ffeu && offset < RegFile::kDense && previous < RegFile::kDense &&
+		    offset == previous + 1u && op == opcode && compute == shader_type) {
+			ib.push_back(value);
+			++count;
+			ib[header] = Pkt3(op, count + 1, compute);
+		} else {
+			header = ib.size();
+			EmitSet(ib, op, offset, value, compute);
+			count = 1;
+		}
+		previous    = offset;
+		opcode      = op;
+		shader_type = compute;
+	}
+	void Break() { count = 0; }
+};
+
+bool PackRestoreRuns() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_PACK_RESTORE");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+} // namespace
+
 void Pm4Translator::EmitRegisterSets(std::vector<uint32_t>& ib, Pm4TranslateStats& stats, const RegFile& cx, const RegFile& sh,
                                      const RegFile& uc, uint32_t replay) const {
+	RestoreRun run {ib, PackRestoreRuns()};
 	ForEachNotLoaded(cx, PredicateBits<CpShadowLoadsContext>(), (replay & kCpShadowContext) != 0, [&](uint32_t offset, uint32_t value) {
-		EmitSet(ib, IT_SET_CONTEXT_REG, offset, PatchContext(offset, value), false);
+		run.Add(IT_SET_CONTEXT_REG, offset, PatchContext(offset, value), false);
 		stats.preamble_cx++;
 	});
 	if (m_ps5_reg_overrides && cx.count(kPaScShaderControl) == 0) {
+		run.Break();
 		EmitSet(ib, IT_SET_CONTEXT_REG, kPaScShaderControl, PatchContext(kPaScShaderControl, 0), false);
 	}
 	if (m_depth_mode == DepthDebugMode::HizOff && cx.count(kDbRenderOverride) == 0) {
+		run.Break();
 		EmitSet(ib, IT_SET_CONTEXT_REG, kDbRenderOverride, PatchContext(kDbRenderOverride, 0), false);
 	}
 	// SH: graphics below kShComputeBase, compute from there (the overflow included), each class replayed whole or not.
+	run.Break();
 	static_assert(kShComputeBase % 64 == 0);
 	RegBits sh_skip = PredicateBits<CpShadowLoadsSh>();
 	for (uint32_t w = 0; w < RegFile::kDense / 64; w++) {
@@ -3137,11 +3336,17 @@ void Pm4Translator::EmitRegisterSets(std::vector<uint32_t>& ib, Pm4TranslateStat
 		}
 	}
 	ForEachNotLoaded(sh, sh_skip, false, [&](uint32_t offset, uint32_t value) {
-		EmitSet(ib, IT_SET_SH_REG, offset, PatchSh(offset, value), offset >= kShComputeBase);
+		run.Add(IT_SET_SH_REG, offset, PatchSh(offset, value), offset >= kShComputeBase);
 		stats.preamble_sh++;
 	});
+	run.Break();
 	ForEachNotLoaded(uc, PredicateBits<CpShadowLoadsUconfig>(), (replay & kCpShadowUconfig) != 0, [&](uint32_t offset, uint32_t value) {
-		EmitSetUconfig(ib, offset, value);
+		if (offset == 0x242 || offset == 0x243) {
+			run.Break();
+			EmitSetUconfig(ib, offset, value);
+		} else {
+			run.Add(IT_SET_UCONFIG_REG, offset, value, false);
+		}
 		stats.preamble_uc++;
 	});
 }
@@ -3403,6 +3608,33 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	Pm4TranslateResult             r;
 	const std::vector<SourcePiece> source = std::move(m_source); // SetSource is for this buffer only
 	m_source.clear();
+	// Single-pass identity proof for ordinary register ranges + coalesced bulk copy on the copied path.
+	// Enabled by default; KYTY_NATIVE_GPU_REGISTER_ONCE=0 reverts to per-register patch scans and memcmp.
+	static const bool register_once = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_REGISTER_ONCE");
+		return v == nullptr || v[0] != '0';
+	}();
+	auto contains = [](uint32_t base, uint32_t count, uint32_t off) {
+		return (off - base) < count; // unsigned modular range, including wrap
+	};
+	auto cx_identity = [&](uint32_t base, uint32_t count) {
+		if (count == 0) {
+			return true;
+		}
+		if (m_no_dcc) {
+			return false;
+		}
+		return (m_target_mask == 0xffffffffu || !contains(base, count, kCbTargetMask)) &&
+		       (!m_ps5_reg_overrides || !contains(base, count, kPaScShaderControl)) &&
+		       (m_depth_mode != DepthDebugMode::HizOff || !contains(base, count, kDbRenderOverride)) &&
+		       (m_depth_mode != DepthDebugMode::NoHtile || (!contains(base, count, kDbZInfo) && !contains(base, count, kDbStencilInfo)));
+	};
+	auto sh_identity = [&](uint32_t base, uint32_t count) {
+		return (m_cu_clamp[0] == 0 || !contains(base, count, 0x216u)) &&
+		       (m_cu_clamp[1] == 0 || !contains(base, count, 0x217u)) &&
+		       (m_cu_clamp[2] == 0 || !contains(base, count, 0x219u)) &&
+		       (m_cu_clamp[3] == 0 || !contains(base, count, 0x21au));
+	};
 
 	// The register tables of SET_*_REG_INDIRECT sit in guest memory the title has just written, usually
 	// from another core: read one by one in the walk, each is a chain of cache misses (in GT7 the walk
@@ -3439,10 +3671,12 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	// SetGpuTimes: the GPU clock when the micro engine starts the buffer (its end at the last segment's
 	// end). A first segment that does nothing is dropped with this clock: that pair stays without its
 	// begin.
-	const bool     span_timed = m_time_pairs != 0 && !m_compute_ring;
+	const uint64_t p0_pair    = Kyty::CriticalPath::gpu_pair;
+	const bool     span_timed = m_time_pairs != 0;
 	const uint64_t span_pair  = m_time_span_va + 16ull * (m_time_spans % (m_time_pairs != 0 ? m_time_pairs : 1u));
-	if (span_timed) {
-		EmitClockCopy(body, span_pair);
+	const uint64_t span_waits = m_time_waits; // GpuSpanInfo: this buffer's timed waits start here
+	if (span_timed || p0_pair != 0) {
+		EmitClockCopy(body, p0_pair != 0 ? p0_pair : span_pair, m_compute_ring);
 	}
 	Pm4TranslateStats stats;
 
@@ -4414,17 +4648,21 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		// Frame generation: a draw into a video-out buffer marks whose frame's image that buffer holds; the title's UI
 		// composite also gets the HUD-less frame saved ahead of it (FgHudlessDraw).
 		if (!m_compute_ring && NativeUpscaler::FgWatchDisplay()) {
-			bool display = false;
-			for (uint32_t i = 0; i < 8; i++) {
-				const uint32_t step = i * kCbColorStride;
-				const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base + step)) << 8u) |
-				                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
-				if (base != 0 && ((reg(cx, kCbColor0Info + step) >> 2u) & 0x1fu) != 0) {
-					display = NativeUpscaler::FgNoteDisplayWrite(base) || display;
+			const uint32_t tmask = reg(cx, kCbTargetMask);
+			if (tmask != 0) {
+				bool display = false;
+				for (uint32_t i = 0; i < 8; i++) {
+					if (((tmask >> (i * 4u)) & 0xfu) == 0) continue;
+					const uint32_t step = i * kCbColorStride;
+					const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base + step)) << 8u) |
+					                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
+					if (base != 0 && ((reg(cx, kCbColor0Info + step) >> 2u) & 0x1fu) != 0) {
+						display = NativeUpscaler::FgNoteDisplayWrite(base) || display;
+					}
 				}
-			}
-			if (display && hudless_hook) {
-				hudless_hook();
+				if (display && hudless_hook) {
+					hudless_hook();
+				}
 			}
 		}
 #endif
@@ -4466,17 +4704,15 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		const char* e = std::getenv("KYTY_NATIVE_GPU_TYPED_BASES");
 		return e == nullptr || e[0] != '0';
 	}();
-	auto set_typed_base = [&](bool compute) {
-		const uint64_t base = compute ? cp.dispatch_base : cp.draw_base;
-		if (!typed_bases || m_compute_ring || (compute ? !cp.dispatch_set : base == 0)) {
-			return;
-		}
-		body.push_back(Pkt3(IT_SET_BASE, 3, compute));
-		body.push_back(1u);
-		body.push_back(static_cast<uint32_t>(base));
-		body.push_back(static_cast<uint32_t>(base >> 32u));
-		stats.set_base_typed++;
-	};
+	// Local physical CP base proof (N20): valid only within the current gfx segment, invalidated on
+	// predication, context resets, segment cuts, or any non-provably-harmless packet.
+	bool     physical_base_valid   = false;
+	bool     physical_base_compute = false;
+	bool     proof_allowed         = false;
+	bool     proof_touched         = false;
+	uint64_t physical_base         = 0;
+	size_t   proof_seg             = 0;
+	size_t   proof_body            = 0;
 	// The argument base a draw (or a gfx-ring dispatch) reads, for logs and references.
 	auto args_base = [&](bool compute) -> uint64_t {
 		if (!typed_bases || m_compute_ring) {
@@ -4606,6 +4842,30 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	// does anything (an empty first segment is left out), plus every label write so far in order.
 	const bool                         labels = m_labels != nullptr;
 	std::vector<Pm4Segment>            segs(1);
+	auto set_typed_base = [&](bool compute) {
+		const uint64_t base = compute ? cp.dispatch_base : cp.draw_base;
+		if (!typed_bases || m_compute_ring || (compute ? !cp.dispatch_set : base == 0)) {
+			return;
+		}
+		const bool prove     = proof_allowed && proof_seg == segs.size() && proof_body == body.size();
+		const bool redundant = prove && physical_base_valid && physical_base_compute == compute && physical_base == base;
+		proof_touched         = prove;
+		physical_base_valid   = prove;
+		physical_base_compute = compute;
+		physical_base         = base;
+		if (redundant) {
+			++stats.set_base_proven;
+			if (m_typed_base_elision) {
+				++stats.set_base_elided;
+				return;
+			}
+		}
+		body.push_back(Pkt3(IT_SET_BASE, 3, compute));
+		body.push_back(1u);
+		body.push_back(static_cast<uint32_t>(base));
+		body.push_back(static_cast<uint32_t>(base >> 32u));
+		stats.set_base_typed++;
+	};
 	std::vector<uint32_t>              seg_body(1, 0);
 	std::vector<std::vector<uint32_t>> seg_pre(1);
 	std::vector<bool>                  seg_keep(1, true);
@@ -4785,7 +5045,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		// (EmitNativeWait), so what it reads, 4 or 8 bytes, has to be resident. Built aside: a form that fails
 		// halfway leaves nothing behind.
 		std::vector<uint32_t> native;
-		const bool            has_native = label_gpu(w.addr, w.wide ? 8u : 4u) && EmitNativeWait(native, w, m_compute_ring);
+		const bool            has_native = w.ReadsMemory() && label_gpu(w.addr, w.wide ? 8u : 4u) &&
+		                                   EmitNativeWait(native, w, m_compute_ring);
 		// SetCpShadowWaitOff: the wrap's "off" before the barrier and its "on" after the guard, so neither patch range
 		// (barrier_dw/len, wait_dw/len) holds them: whichever of the two LabelPipeline NOPs, the pair stays.
 		const bool wrap = wait_wrap && (m_fence_va != 0 || has_native);
@@ -4817,8 +5078,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
         static const bool on=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_CAPTURE");return v&&v[0]=='1';}();
         static const uint64_t filter=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_PS");return v?std::strtoull(v,nullptr,0):0ull;}();
         static const unsigned every=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_SDK11_INDIRECT_EVERY");return unsigned(std::clamp<unsigned long>(v?std::strtoul(v,nullptr,0):64,1,65536));}();
-        const char* trace = std::getenv("KYTY_NATIVE_GPU_FLIP_TRACE");
-        if(!on || (trace && std::strcmp(trace,"gpu")==0) || m_compute_ring || (m_tracker_va&0xfffu)!=1040u) return;
+        // Read once: this runs per indirect draw (~170k calls/sec in busy GTA VI scenes).
+        static const bool trace_gpu=[] {const char* v=std::getenv("KYTY_NATIVE_GPU_FLIP_TRACE");return v&&std::strcmp(v,"gpu")==0;}();
+        if(!on || trace_gpu || m_compute_ring || (m_tracker_va&0xfffu)!=1040u) return;
         const unsigned words=IndirectWords(op);
         if(!words || !args || (args&3u))return;
         const uint64_t ps=(uint64_t(reg(sh,0x008u))<<8u)|(uint64_t(reg(sh,0x009u)&255u)<<40u);
@@ -4934,45 +5196,70 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	};
 	std::vector<DirectRun>         direct_runs;
 	DirectRun                      direct_cur;
-	const bool direct_base = m_direct_min_dw != 0 && !m_compute_ring && !source.empty();
+	const bool direct_base = m_direct_min_dw != 0 && !m_compute_ring && std::any_of(source.begin(), source.end(), [](const auto& piece) {
+		return piece.direct;
+	});
 	bool       direct      = direct_base; // off inside a title's COND_EXEC range (SetCondExec): its count is over our dwords
-	// The GPU VA of buffer dword `at`, and how many dwords from there sit contiguously; 0 when unknown.
-	auto source_va = [&](uint32_t at, uint32_t* left) -> uint64_t {
+	// Retain the guest packet address for hooks even when the GPU must run a copy of the command.
+	auto source_va = [&](uint32_t at, uint32_t* left, bool direct_only = false) -> uint64_t {
 		auto it = std::upper_bound(source.begin(), source.end(), at,
 		                           [](uint32_t v, const SourcePiece& piece) { return v < piece.dw; });
 		if (it == source.begin()) {
 			return 0;
 		}
 		--it;
-		if (at >= it->dw + it->len) {
+		if (it->va == 0 || at - it->dw >= it->len || (direct_only && !it->direct)) {
 			return 0;
 		}
-		*left = it->dw + it->len - at;
-		return it->va + 4ull * (at - it->dw);
+		const uint64_t offset = 4ull * (at - it->dw);
+		if (offset > UINT64_MAX - it->va) {
+			return 0;
+		}
+		*left = it->len - (at - it->dw);
+		return it->va + offset;
 	};
-	// Whether every dword of buffer [dw, dw + len) has a known guest address.
+	constexpr uint32_t max_ib2_dw = 0xfffffu;
+	// Every dword must have a GPU address, and every source-piece or IB_SIZE split must land on a packet boundary.
 	auto source_covers = [&](uint32_t dw, uint32_t len) {
 		for (uint32_t done = 0; done < len;) {
-			uint32_t left = 0;
-			if (source_va(dw + done, &left) == 0) {
+			uint32_t       left = 0;
+			const uint64_t va   = source_va(dw + done, &left, true);
+			const uint32_t take = std::min({left, len - done, max_ib2_dw});
+			if (va == 0 || (va & 3u) != 0 || take == 0 || 4ull * take > UINT64_MAX - va) {
 				return false;
 			}
-			done += std::min(left, len - done);
+			const uint32_t end = done + take;
+			if (end < len) {
+				for (uint32_t packet = done; packet < end;) {
+					const uint32_t header = dcb[dw + packet];
+					const uint32_t size   = (header >> 30u) == 3u ? PacketSizeDw(header) : 1u;
+					if (size == 0 || size > end - packet) {
+						return false;
+					}
+					packet += size;
+				}
+			}
+			done = end;
 		}
 		return true;
 	};
 	auto end_direct = [&]() {
-		if (direct_cur.len >= m_direct_min_dw && source_covers(direct_cur.dw, direct_cur.len)) {
+		if (direct_cur.len < m_direct_min_dw) {
+			stats.direct_short_dw += direct_cur.len;
+		} else if (!source_covers(direct_cur.dw, direct_cur.len)) {
+			stats.direct_source_dw += direct_cur.len;
+		} else {
 			for (uint32_t done = 0; done < direct_cur.len;) {
 				uint32_t       left = 0;
-				const uint64_t va   = source_va(direct_cur.dw + done, &left);
+				const uint64_t va   = source_va(direct_cur.dw + done, &left, true);
 				const uint32_t take = std::min(left, direct_cur.len - done);
 				add_ref(va, 4ull * take, false);
 				done += take;
 			}
 			direct_cur.ib2 = true;
-			direct_runs.push_back(direct_cur);
-		} else if (direct_cur.in_place) {
+			stats.direct_chosen_dw += direct_cur.len;
+		}
+		if (direct_cur.ib2 || direct_cur.in_place) {
 			direct_runs.push_back(direct_cur);
 		}
 		direct_cur = {};
@@ -5365,27 +5652,29 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			ref |= static_cast<uint64_t>(bptr[4]) << 32u;
 			mask |= static_cast<uint64_t>(bptr[6]) << 32u;
 		}
-		bool     met   = false;
+		const bool pfp = (bptr[0] & (1u << 8u)) != 0;
+		const WaitCond w {addr, ref, mask, bptr[0] & 0x7u, wide, pfp};
+		const bool reads_memory = w.ReadsMemory();
+		bool     met   = !reads_memory && w.Met(0);
 		uint64_t value = 0;
-		if (addr != 0) {
+		if (reads_memory && addr != 0) {
 			value = wide ? *reinterpret_cast<const volatile uint64_t*>(addr)
 			             : *reinterpret_cast<const volatile uint32_t*>(addr);
-			met   = WaitConditionMet(bptr[0] & 0x7u, value & mask, ref);
+			met   = w.Met(value);
 		}
 		stats.waits_dropped++;
 		if (!met) {
 			stats.waits_unmet++;
-			r.unmet_waits.push_back({addr, ref, value, bptr[0] & 0x7u, at, stats.draws, stats.dispatches});
+			// A constant mismatch has no memory producer for the legacy deferred ACB queue to poll.
+			r.unmet_waits.push_back({reads_memory ? addr : 0, ref, value, w.function, at, stats.draws, stats.dispatches});
 		}
-		const bool pfp = (bptr[0] & (1u << 8u)) != 0;
 		if (labels) {
 			// The latest label write of this buffer decides; otherwise the backend does, from what is
 			// ahead in the ring and from guest memory.
-			WaitCond w {addr, ref, mask, bptr[0] & 0x7u, wide, pfp};
-			LabelOracle::Plan plan    = LabelOracle::Plan::Split;
+			LabelOracle::Plan plan    = !reads_memory && met ? LabelOracle::Plan::Met : LabelOracle::Plan::Split;
 			bool              decided = false;
 			size_t            decider = 0; // the local write that decides the wait
-			for (auto it = local_writes.rbegin(); it != local_writes.rend() && !decided; ++it) {
+			for (auto it = local_writes.rbegin(); reads_memory && it != local_writes.rend() && !decided; ++it) {
 				uint64_t  v = 0;
 				const int c = it->Covers(addr, wide, &v, mask);
 				if (c != 0) {
@@ -5395,8 +5684,11 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				}
 			}
 			const bool own_label = decided && plan == LabelOracle::Plan::Native;
-			if (!decided) {
+			if (!decided && (reads_memory || w.function == 0)) {
 				plan = m_labels->PlanWait(w);
+			}
+			if (!reads_memory && plan == LabelOracle::Plan::Native) {
+				plan = met ? LabelOracle::Plan::Met : LabelOracle::Plan::Split;
 			}
 			if (plan == LabelOracle::Plan::Native && !m_native_waits) {
 				plan = LabelOracle::Plan::Met;
@@ -5410,7 +5702,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			if (plan == LabelOracle::Plan::Native) {
 				flush_points();
 			}
-			const bool timed = plan == LabelOracle::Plan::Native && m_time_pairs != 0 && !m_compute_ring;
+			const bool timed = plan == LabelOracle::Plan::Native && m_time_pairs != 0;
 			const uint64_t wait_pair = timed ? m_time_wait_va + 16ull * (m_time_waits % m_time_pairs) : 0u;
 			// The guest's packet as written where the gfx CP runs it (SetWaitsVerbatim), else our form; built aside, so
 			// a form that fails halfway leaves nothing behind and the wrap goes only around a wait that is there.
@@ -5434,20 +5726,31 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				wait_off();
 			}
 			if (timed) {
-				EmitClockCopy(body, wait_pair);
+				EmitClockCopy(body, wait_pair, m_compute_ring);
 			}
+			// SetGpuTimes' `after_va`: a clock right after the wait itself and one past what Kyty adds behind it (the
+			// exit guard, its PFP_SYNC_ME, the wrap's "on"), to tell the title's wait from ours.
+			const uint64_t after_pair = timed && m_time_after_va != 0 ? m_time_after_va + 16ull * (m_time_waits % m_time_pairs) : 0u;
 			if (emitted) {
 				body.insert(body.end(), wait_pk.begin(), wait_pk.end());
+				if (after_pair != 0) {
+					EmitClockCopy(body, after_pair, m_compute_ring);
+				}
 				segs.back().gpu_waits.push_back(w);
 				guard_after_wait(!pfp);
 			}
 			if (timed) {
-				EmitClockCopy(body, wait_pair + 8);
+				EmitClockCopy(body, wait_pair + 8, m_compute_ring);
 				m_time_wait_info[m_time_waits % m_time_pairs] = {addr, ref, stats.draws, met};
-				m_time_waits++;
 			}
 			if (wrap) {
 				wait_on(!pfp && !gfx_guards); // an ME wait's guard has PFP_SYNC_ME before it
+			}
+			if (timed) {
+				if (after_pair != 0) {
+					EmitClockCopy(body, after_pair + 8, m_compute_ring);
+				}
+				m_time_waits++;
 			}
 			if (plan == LabelOracle::Plan::Native && !emitted) {
 				plan = LabelOracle::Plan::Split;
@@ -5599,13 +5902,26 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		seg_effects = true;
 		NoteOnce(45, "video-out buffer copied to its plain buffer before a flip");
 	};
+	uint32_t copy_start = 0;
+	uint32_t copy_len   = 0;
+	auto     flush_copy = [&]() {
+		if (copy_len != 0) {
+			body.insert(body.end(), dcb.begin() + copy_start, dcb.begin() + copy_start + copy_len);
+			copy_len = 0;
+		}
+	};
 	while (dw < dcb.size()) {
+		if (cond.active && dw >= cond.end) {
+			flush_copy();
+		}
 		if (cond.active && (!cond_clean() || (dw >= cond.end && (dw != cond.end || !cond_close())))) {
+			flush_copy();
 			cond_detail(!cond_clean() ? kCondLeftStream : dw != cond.end ? kCondEndsInPacket : cond.why, dw);
 			return fail(IT_COND_EXEC, cond.dw, RefuseWhy::CondExecForm);
 		}
 		// A compute ring's guards skip a few thousand dwords at most: one more before the next packet.
-		if (cs_guards && body.size() - guard_from > 3000u) {
+		if (cs_guards && body.size() + copy_len - guard_from > 3000u) {
+			flush_copy();
 			body_guards.push_back(EmitComputeExitGuard(body, m_exit_run_va));
 			guard_from = body.size();
 		}
@@ -5613,6 +5929,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		// label with a kernel interrupt context, bit 27). Its plain copy is filled first, in packets of their own.
 		if ((dcb[dw] >> 30u) == 3u && ((dcb[dw] >> 8u) & 0xffu) == IT_RELEASE_MEM && ((dcb[dw] >> 16u) & 0x3fffu) >= 6u && dw + 8u <= dcb.size() &&
 		    (dcb[dw + 7u] & (1u << 27u)) != 0) {
+			flush_copy();
 			if (!display_copies.empty()) {
 				emit_display_copy(static_cast<uint64_t>(dcb[dw + 3u]) | (static_cast<uint64_t>(dcb[dw + 4u]) << 32u), dcb[dw + 7u] & 0x0fffffffu);
 			}
@@ -5620,23 +5937,39 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				r.flip_marks.emplace_back(dcb[dw + 7u] & 0x0fffffffu, static_cast<uint32_t>(r.draw_log.size()));
 			}
 		}
-		const size_t   body_before = body.size();
-		const size_t   segs_before = segs.size();
-		bool           in_place    = false; // passed on as written without a copy in body (direct runs)
-		bool           reg_write   = false; // it writes registers: with CP shadowing its segment is not dropped
 		const uint32_t header = dcb[dw];
 		if ((header >> 30u) != 3u) {
+			flush_copy();
 			return fail(0xffffffffu, dw, RefuseWhy::NotType3); // not a type-3 packet
 		}
 		const uint32_t size = PacketSizeDw(header);
 		if (size == 0 || dw + size > dcb.size()) {
+			flush_copy();
 			return fail((header >> 8u) & 0xffu, dw, RefuseWhy::Truncated);
 		}
-		const uint32_t op          = (header >> 8u) & 0xffu;
+		const uint32_t op = (header >> 8u) & 0xffu;
+		if (copy_len != 0 && (op != IT_SET_CONTEXT_REG && op != IT_SET_SH_REG)) {
+			flush_copy();
+		}
+		size_t         body_before = body.size();
+		const size_t   segs_before = segs.size();
+		if (physical_base_valid && proof_seg != segs_before) {
+			physical_base_valid = false;
+		}
+		bool           in_place    = false; // passed on as written without a copy in body (direct runs)
+		bool           known_same  = false; // provably identical without memcmp (register-once / coalesced copy)
+		bool           reg_write   = false; // it writes registers: with CP shadowing its segment is not dropped
 		cur_op                     = op;
 		const uint32_t body_count  = size - 1u;
 		const uint32_t* const bptr = dcb.data() + dw + 1;
 		stats.packets++;
+		proof_allowed = !m_compute_ring && !m_compute_queue && !cond.active && !held_open && (header & 1u) == 0;
+		proof_touched = false;
+		proof_seg     = segs_before;
+		proof_body    = body_before;
+		if (!proof_allowed) {
+			physical_base_valid = false;
+		}
 		// KYTY_NATIVE_GPU_WATCH_ADDR=0xADDR: log every packet whose body holds that 64-bit address
 		// (any 8-aligned split into a low and a high dword), to find who writes or waits on a label.
 		static const uint64_t watch_addr = [] {
@@ -5660,11 +5993,15 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		}
 
 		if (m_skip_ops.count(op) != 0) {
+			flush_copy();
+			physical_base_valid = false;
 			stats.packets_skipped++;
 			dw += size;
 			continue;
 		}
 		if (!m_force_refuse.empty() && m_force_refuse.count(op) != 0) {
+			flush_copy();
+			physical_base_valid = false;
 			soft_unknown(op, dw);
 			dw += size;
 			continue;
@@ -6072,22 +6409,42 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				// With direct runs a packet no value of which is patched runs in place, without a copy.
 				bool           unchanged = true;
 				const uint32_t base      = body_count >= 1 ? Normalize(bptr[0]) : 0u;
+				const bool     identity  = register_once && cx_identity(base, body_count >= 1 ? body_count - 1 : 0);
 				for (uint32_t i = 1; i < body_count; i++) {
 					uint32_t&  slot    = cx[base + (i - 1)];
 					const bool changed = slot != bptr[i];
 					slot               = bptr[i];
 					mark_cx(base + (i - 1), changed);
 					writer(wcx, base + (i - 1), RegWriter::Set);
-					unchanged = unchanged && PatchContext(base + (i - 1), bptr[i]) == bptr[i];
+					if (!register_once || (direct && !identity)) {
+						unchanged = unchanged && PatchContext(base + (i - 1), bptr[i]) == bptr[i];
+					}
 				}
 				reg_write = body_count >= 2;
 				if (direct && unchanged) {
-					in_place = true;
+					flush_copy();
+					body_before = body.size();
+					in_place    = true;
+				} else if (identity && !direct && !m_compute_ring) {
+					if (copy_len == 0) {
+						copy_start = dw;
+					} else if (copy_start + copy_len != dw) {
+						flush_copy();
+						copy_start = dw;
+					}
+					copy_len += size;
+					known_same = true;
 				} else {
+					flush_copy();
+					body_before     = body.size();
 					const size_t at = body.size();
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
-					for (uint32_t i = 1; i < body_count; i++) {
-						body[at + 1 + i] = PatchContext(base + (i - 1), bptr[i]);
+					if (!identity) {
+						for (uint32_t i = 1; i < body_count; i++) {
+							body[at + 1 + i] = PatchContext(base + (i - 1), bptr[i]);
+						}
+					} else {
+						known_same = true;
 					}
 				}
 				stats.set_context++;
@@ -6098,7 +6455,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				// With direct runs a packet no value of which is patched runs in place, without a copy. On MEC too: its
 				// SET_SH_REG handler is the PS5's (microcode), and there the copy of such a packet is the title's, header
 				// included (MecPlainOp), as long as direct runs stay on the gfx ring.
-				bool unchanged = true;
+				bool       unchanged = true;
+				const bool identity  = register_once && sh_identity(body_count >= 1 ? bptr[0] : 0u, body_count >= 1 ? body_count - 1 : 0u);
 				if (body_count >= 1) {
 					const uint32_t base = bptr[0];
 					const uint32_t last = base + body_count - 2;
@@ -6106,7 +6464,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						sh[base + (i - 1)] = bptr[i];
 						mark_sh(base + (i - 1), bptr[i]);
 						writer(wsh, base + (i - 1), RegWriter::Set);
-						unchanged = unchanged && PatchSh(base + (i - 1), bptr[i]) == bptr[i];
+						if (!register_once || (direct && !identity)) {
+							unchanged = unchanged && PatchSh(base + (i - 1), bptr[i]) == bptr[i];
+						}
 					}
 					reg_write = body_count >= 2;
 					// A shader address needs its PGM_LO and PGM_HI: once per range that touches either (most ranges are user
@@ -6120,17 +6480,32 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					}
 				}
 				if (direct && unchanged) {
-					in_place = true;
+					flush_copy();
+					body_before = body.size();
+					in_place    = true;
+				} else if (identity && !direct && !m_compute_ring) {
+					if (copy_len == 0) {
+						copy_start = dw;
+					} else if (copy_start + copy_len != dw) {
+						flush_copy();
+						copy_start = dw;
+					}
+					copy_len += size;
+					known_same = true;
 				} else {
+					flush_copy();
+					body_before = body.size();
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 					if (m_compute_ring) {
 						body[body.size() - size] |= 2u;
 					}
-					if (body_count >= 1) {
+					if (body_count >= 1 && !identity) {
 						const size_t at = body.size() - size;
 						for (uint32_t i = 1; i < body_count; i++) {
 							body[at + 1 + i] = PatchSh(bptr[0] + (i - 1), bptr[i]);
 						}
+					} else if (identity && !m_compute_ring) {
+						known_same = true;
 					}
 				}
 				stats.set_sh++;
@@ -6759,12 +7134,16 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					static std::map<uint64_t, uint8_t>           waiters;
 					const uint8_t                                ring = m_compute_ring ? 2u : 1u;
 					std::lock_guard<std::mutex>                  lock(waiters_mutex);
-					uint8_t&                                     seen = waiters[addr];
-					if ((seen | ring) == 3u && seen != 3u) {
-						std::fprintf(stderr, "native shadow: both rings wait on the MEM_SEMAPHORE counter 0x%llx: one signal may pass both\n",
-						             static_cast<unsigned long long>(addr));
+					auto                                         it = waiters.find(addr);
+					if (it != waiters.end() || waiters.size() < 4096) {
+						uint8_t& seen = it != waiters.end() ? it->second : waiters[addr];
+						if ((seen | ring) == 3u && seen != 3u) {
+							std::fprintf(stderr,
+							             "native shadow: both rings wait on the MEM_SEMAPHORE counter 0x%llx: one signal may pass both\n",
+							             static_cast<unsigned long long>(addr));
+						}
+						seen |= ring;
 					}
-					seen |= ring;
 				}
 				// ENGINE_SEL the PFP on the gfx ring, so nothing behind the wait is fetched before the counter is seen; MEC
 				// has only the micro engine. The poll interval is the translator's own waits'.
@@ -7187,15 +7566,14 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				}
 
 				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
-				    NativeUpscaler::CompositeDrawCount(bptr[0])) {
+				    NativeUpscaler::CompositeDrawCount(bptr[0]) && NativeUpscaler::CompositeShaderMatch(raster_ps)) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
 						if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
 					}
-					const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
 					uint32_t left = 0;
 					NativeUpscaler::Boundary composite;
-					if (NativeUpscaler::TakeComposite(source_va(static_cast<uint32_t>(dw), &left), ps, ud, have, &composite, &composite_ud)) {
+					if (NativeUpscaler::TakeComposite(source_va(static_cast<uint32_t>(dw), &left), raster_ps, ud, have, &composite, &composite_ud)) {
 						for (uint32_t i = 0; i < 8; ++i) {
 							const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base + i * kCbColorStride)) << 8u) |
 							                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
@@ -7350,10 +7728,12 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				NativeUpscaler::Boundary upscaler;
 				bool                     upscaler_hit = false;
 				if (labels && !cond.active && (NativeUpscaler::Enabled() || NativeUpscaler::TaaWanted())) {
+					const uint64_t cs_va =
+					    (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u);
 					uint32_t left = 0;
 					// A TAA title (taa_paths_v1 / taa_static_v1): its TAA pass is recognised here and queued for TakeBoundary,
 					// on whichever ring the title runs it (ASTRO BOT resolves on its asynchronous compute queues).
-					if (NativeUpscaler::TaaWanted()) {
+					if (NativeUpscaler::TaaDispatchInterested(cs_va, m_compute_ring)) {
 						uint32_t ud[16] = {};
 						uint32_t have   = 0;
 						for (uint32_t i = 0; i < 16; i++) {
@@ -7362,9 +7742,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 								have |= 1u << i;
 							}
 						}
-						NativeUpscaler::TaaCapture(source_va(static_cast<uint32_t>(dw), &left),
-						                           (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u),
-						                           ud, have, m_compute_ring);
+						NativeUpscaler::TaaCapture(source_va(static_cast<uint32_t>(dw), &left), cs_va, ud, have, m_compute_ring);
 					}
 					// The title's other FSR3 jobs of an invocation HLX replaces: dropped (a packet that emits nothing
 					// ends the direct run before it). Their register writes stay; the boundary below still comes.
@@ -7372,10 +7750,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						stats.dispatches++;
 						break;
 					}
-					upscaler_hit  = NativeUpscaler::TakeBoundary(
-                        source_va(static_cast<uint32_t>(dw), &left),
-                        (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u),
-                        m_compute_ring, &upscaler);
+					upscaler_hit = NativeUpscaler::TakeBoundary(source_va(static_cast<uint32_t>(dw), &left), cs_va, m_compute_ring, &upscaler);
 				}
 #endif
 				cap_grid[0] = body_count >= 1 ? bptr[0] : 0;
@@ -7679,18 +8054,59 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		const bool same_seg = segs.size() == segs_before;
 		if (!same_seg && segs.back().held) {
 			held_open = true;
-		} else if (in_place || body.size() != body_before) {
+		} else if (in_place || known_same || body.size() != body_before) {
 			held_open = false;
 		}
 		if (in_place && (!same_seg || body.size() != body_before)) {
 			return fail(op, dw, RefuseWhy::InPlace); // a packet run in place has nothing of ours around it
 		}
-		const bool same = in_place || (same_seg && body.size() - body_before == size &&
-		                               std::memcmp(body.data() + body_before, dcb.data() + dw, size * 4u) == 0);
+		const bool same = in_place || known_same ||
+		                  (same_seg && body.size() - body_before == size &&
+		                   std::memcmp(body.data() + body_before, dcb.data() + dw, size * 4u) == 0);
+		// The emitted stream is the proof authority for local physical CP base elision.
+		if (!proof_allowed || !same_seg || cond.active || held_open) {
+			physical_base_valid = false;
+		} else if (op == IT_SET_BASE && same && body_count == 3 && bptr[0] == 1u && bptr[2] <= 0xffffu) {
+			physical_base_valid   = true;
+			physical_base_compute = (header & 2u) != 0;
+			physical_base         = static_cast<uint64_t>(bptr[1]) | (static_cast<uint64_t>(bptr[2]) << 32u);
+		} else if (op == IT_DRAW_INDIRECT || op == IT_DRAW_INDEX_INDIRECT || op == IT_DRAW_INDIRECT_MULTI ||
+		           op == IT_DRAW_INDEX_INDIRECT_MULTI || op == IT_DISPATCH_INDIRECT) {
+			physical_base_valid = physical_base_valid && proof_touched;
+		} else {
+			switch (op) {
+				case IT_SET_SH_REG:
+				case IT_SET_CONTEXT_REG:
+				case IT_SET_UCONFIG_REG:
+				case IT_SET_UCONFIG_REG_INDEX:
+				case IT_SET_SH_REG_INDIRECT:
+				case IT_SET_CONTEXT_REG_INDIRECT:
+				case IT_SET_UCONFIG_REG_INDIRECT:
+				case IT_NUM_INSTANCES:
+				case IT_INDEX_BASE:
+				case IT_INDEX_BUFFER_SIZE:
+				case IT_PFP_SYNC_ME:
+					physical_base_valid = physical_base_valid && same;
+					break;
+				case IT_NOP:
+					physical_base_valid = physical_base_valid && same && ((header >> 2u) & 0x3fu) == R_ZERO;
+					break;
+				default:
+					physical_base_valid = false;
+					break;
+			}
+		}
 		stats.ops[op]++;
 		if (same) {
 			stats.verbatim_dw += size;
 			verbatim_run += size;
+			if (!direct && !m_compute_ring && m_direct_min_dw != 0) {
+				if (direct_base) {
+					stats.direct_cond_dw += size;
+				} else {
+					stats.direct_source_dw += size;
+				}
+			}
 		} else {
 			end_run();
 			stats.changed_ops[op]++;
@@ -7725,6 +8141,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 
 		dw += size;
 	}
+	flush_copy();
 	if (cond.active && (!cond_clean() || dw != cond.end || !cond_close())) {
 		cond_detail(!cond_clean() ? kCondLeftStream : dw != cond.end ? kCondPastBuffer : cond.why, dw);
 		return fail(IT_COND_EXEC, cond.dw, RefuseWhy::CondExecForm); // the range runs past the buffer
@@ -7826,8 +8243,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			}
 			for (uint32_t done = 0; run.ib2 && done < run.len;) {
 				uint32_t       left = 0;
-				const uint64_t va   = source_va(run.dw + done, &left);
-				const uint32_t take = std::min({left, run.len - done, 0xfffffu});
+				const uint64_t va   = source_va(run.dw + done, &left, true);
+				const uint32_t take = std::min({left, run.len - done, max_ib2_dw});
 				r.ib.push_back(Pkt3(IT_INDIRECT_BUFFER, 3, false));
 				r.ib.push_back(static_cast<uint32_t>(va));
 				r.ib.push_back(static_cast<uint32_t>(va >> 32u));
@@ -7847,8 +8264,12 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	};
 
 	if (labels) {
+		if (p0_pair != 0) {
+			EmitClockEop(body, p0_pair + 8, m_compute_ring);
+		}
 		if (span_timed) {
-			EmitClockEop(body, span_pair + 8);
+			EmitClockEop(body, span_pair + 8, m_compute_ring);
+			m_time_span_info[m_time_spans % m_time_pairs] = {span_waits, m_time_waits};
 			m_time_spans++;
 		}
 		close_segment(true);

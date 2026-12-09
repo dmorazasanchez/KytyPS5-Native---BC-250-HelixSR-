@@ -24,6 +24,8 @@ struct HostStats {
 
 	// Processing.
 	std::optional<double>    process_cpu_percent; // Share of all logical cores, 0-100.
+	std::vector<double>      core_percent;        // Each logical core, 0-100 (Linux).
+	std::optional<double>    cpu_temp_c;          // Linux.
 	std::optional<double>    system_cpu_percent;  // Whole machine, 0-100.
 	std::optional<uint32_t>  thread_count;
 	std::vector<ThreadUsage> busiest_threads; // Busiest first.
@@ -49,6 +51,7 @@ struct HostStats {
 	std::optional<uint64_t> swap_used;
 	std::optional<uint64_t> swap_total;
 	MemoryPressure          memory_pressure = MemoryPressure::Unknown;
+	std::optional<double>   memory_stall_percent; // Share of the last 10 s a task waited on memory (Linux).
 
 	// Disk I/O of the emulator process.
 	std::optional<double> disk_read_per_s;
@@ -63,7 +66,59 @@ struct HostStats {
 	std::optional<uint64_t> gpu_memory_in_use; // System memory the GPU driver has in use.
 	std::optional<uint64_t> gpu_memory_allocated;
 	std::optional<uint64_t> gpu_recoveries; // GPU resets since boot.
+	std::optional<double>   gpu_temp_c;     // amdgpu / bc250_vrm on Linux (sanitized).
+	std::optional<double>   gpu_clock_mhz;  // Only set when reliable (rejects Cyan Skillfish raw SMU glitches).
+	std::optional<double>   gpu_power_w;
+	// Extended BC-250 truthful hardware telemetry (missing/unreliable sensors remain std::nullopt).
+	std::optional<double>   cpu_clock_avg_mhz;
+	std::optional<double>   cpu_clock_min_mhz;
+	std::optional<double>   cpu_clock_max_mhz;
+	std::optional<double>   cpu_limit_min_mhz;
+	std::optional<double>   cpu_limit_max_mhz;
+	std::optional<double>   cpu_bios_limit_mhz;
+	std::string             cpu_governor;
+	std::optional<uint64_t> cpu_throttle_events;
+	bool                    gpu_clock_unreliable = false;
+	std::optional<uint32_t> gpu_od_min_mhz;
+	std::optional<uint32_t> gpu_od_max_mhz;
+	std::optional<double>   gpu_voltage_mv;
+	std::optional<double>   cpu_voltage_mv;
+	std::optional<double>   cpu_power_w;
+	std::optional<double>   gpu_vrm_temp_c;
+	std::optional<double>   cpu_vrm_temp_c;
+	std::string             fan_name;
+	std::optional<uint32_t> fan_rpm;
+	std::optional<uint64_t> vram_used;
+	std::optional<uint64_t> vram_total;
+	std::optional<uint64_t> gtt_used;
+	std::optional<uint64_t> gtt_total;
+	std::string             zswap_enabled;
+	std::string             zswap_shrinker;
+	bool                    throttling_active = false;
+	std::string             throttling_note;
 };
+
+struct Bc250GovernorState {
+	bool                    available        = false;
+	bool                    can_control      = false;
+	std::string             source           = "Unavailable";
+	std::optional<bool>     perf_mode;
+	std::optional<uint32_t> allowed_min_mhz;
+	std::optional<uint32_t> allowed_max_mhz;
+	std::optional<uint32_t> initial_min_mhz;
+	std::optional<uint32_t> initial_max_mhz;
+	std::optional<uint32_t> current_min_mhz;
+	std::optional<uint32_t> current_max_mhz;
+	std::optional<uint32_t> temp_throttling_c;
+	std::optional<uint32_t> temp_recovery_c;
+	std::string             note;
+};
+
+// Read-only D-Bus query (falls back to config.toml if daemon is unreachable).
+[[nodiscard]] Bc250GovernorState QueryBc250GovernorState();
+// Bounded controls: refused unless KYTYPS5_GOVERNOR_CONTROL=1 and within Allowed bounds.
+[[nodiscard]] bool SetBc250GovernorPerfMode(bool enabled, std::string* message = nullptr);
+[[nodiscard]] bool RestoreBc250GovernorInitial(std::string* message = nullptr);
 
 // May block for a few milliseconds (thread enumeration, OS registry reads), so call it off the
 // render thread. The first sample has no rates.
@@ -75,6 +130,9 @@ public:
 	HostStatsSampler& operator=(const HostStatsSampler&) = delete;
 
 	[[nodiscard]] HostStats Sample();
+
+	// The GPU's busy share (Linux, AMD) is sampled by a thread of its own only while it is wanted.
+	void SetGpuLoadWanted(bool wanted);
 
 private:
 	struct Impl;

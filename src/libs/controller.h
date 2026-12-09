@@ -82,12 +82,38 @@ void SetAxis(int id, Axis axis, int value);
 void SetRightStick(int id, int x, int y);
 // A host input controller touch also presses the touch pad button unless click is false.
 void SetTouchPad(int id, int finger, bool down, float x, float y, bool click = true);
+// A touch on touchpad `touchpad` (SDL numbering) of a pad with `touchpads` touchpads, as the game's touch pad sees
+// it (KYTY_PAD_TRACKPADS).
+void SetGamepadTouchPad(int id, int touchpads, int touchpad, int finger, bool down, float x, float y);
+// Whether a pad with `touchpads` touchpads has its two trackpads split over the touch pad (both click it).
+bool SplitTrackpads(int touchpads);
 void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
 void ToggleGyroEmulation(int id);
 void ResetInputState();
 int  GetActiveControllerId();
+// The active pad of the player a PS5 user id belongs to; player 1's for an id no player has (-1 when none).
+int  GetActiveControllerIdForUser(int user_id);
 // True when the player has a keyboard or gamepad assigned.
 bool IsPlayerConnected(int player);
+
+// The Home menu's Controllers page. A connected host gamepad and the player it feeds (-1: waiting for a free player).
+struct PadEntry {
+	int  id;      // SDL joystick instance id
+	int  player;  // 0-based, -1 when none
+	bool pinned;  // put there from the menu; KYTY_PAD_FOLLOW leaves it alone until it disconnects
+	bool wireless;
+	int  battery; // percent, -1 when unknown
+	char name[48];
+};
+// Fills at most `max` entries in connection order; returns how many. With `out` null: the number of pads.
+int PadList(PadEntry* out, int max);
+// Puts pad `id` on `player` (0-based), swapping with the pad that has it; the pad stays there (pinned) until it
+// disconnects. False when the pad is unknown or the player is the keyboard's own.
+bool PadAssign(int id, int player);
+// 0: keyboard shared with player 1; 1-4: the keyboard's own player.
+int KeyboardPlayerSetting();
+// Changes whenever a pad connects, disconnects or changes player.
+uint64_t PadRouterRevision();
 
 enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity };
 

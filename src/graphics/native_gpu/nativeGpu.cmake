@@ -47,6 +47,7 @@ if(LINUX)
 	target_link_options(native_gpu_mapping_sync_tests PRIVATE "-Wl,--wrap=ioctl")
 	if(BUILD_TESTING)
 		add_test(NAME native_gpu_mapping_sync COMMAND $<TARGET_FILE:native_gpu_mapping_sync_tests>)
+		add_test(NAME native_gpu_mapping_flush_mode3 COMMAND $<TARGET_FILE:native_gpu_mapping_sync_tests> --mode3)
 		add_dependencies(kyty_tests native_gpu_mapping_sync_tests)
 	endif()
 endif()
@@ -108,6 +109,25 @@ if(BUILD_TESTING)
 	add_dependencies(kyty_tests native_gpu_acb_null_gate_tests)
 endif()
 
+add_executable(native_gpu_completion_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeGpuCompletionTests.cpp"
+)
+target_include_directories(native_gpu_completion_tests PRIVATE ${inc_headers})
+if(BUILD_TESTING)
+	add_test(NAME native_gpu_completion COMMAND $<TARGET_FILE:native_gpu_completion_tests>)
+	add_dependencies(kyty_tests native_gpu_completion_tests)
+endif()
+
+add_executable(guest_gpu_submission_lifetime_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GuestGpuSubmissionLifetimeTests.cpp"
+)
+target_include_directories(guest_gpu_submission_lifetime_tests PRIVATE ${inc_headers})
+target_link_libraries(guest_gpu_submission_lifetime_tests PRIVATE fmt::fmt)
+if(BUILD_TESTING)
+	add_test(NAME guest_gpu_submission_lifetime COMMAND $<TARGET_FILE:guest_gpu_submission_lifetime_tests>)
+	add_dependencies(kyty_tests guest_gpu_submission_lifetime_tests)
+endif()
+
 # The root helper (tools/bc250-lodhw): the privileged registers the native backend needs (LOD
 # statistics, KFD TLB flushes). Built with the emulator and shipped next to it with its service
 # and installer (sudo ./install-helper.sh).
@@ -120,6 +140,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/bc250-lodhw/kyty-lodhw.service" DESTINATION .)
 	# What the Steam shortcuts (the Decky plugin adds them) start: unloads Steam, boot and exit videos.
 	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/kytyps5-run.sh" DESTINATION .)
+	# Called by it: turns the Decky plugins off while the game runs and back on after.
+	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/kytyps5-native/kytyps5-decky.py" DESTINATION .)
 endif()
 
 add_executable(native_gpu_integer_patcher_tests EXCLUDE_FROM_ALL

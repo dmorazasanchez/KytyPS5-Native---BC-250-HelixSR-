@@ -21,6 +21,11 @@ inline std::optional<NativeVgprPlan> PlanNativeVgprs(uint32_t resource1, uint32_
 // Original shaders are untouched unless native primary mode needs a supported
 // replacement. Patched code is immutable, GPU-mapped, cached and process-lived.
 bool PrepareNativeShader(Shader* shader, uint32_t* patched_size);
+// Whether `address` is a patched copy PrepareNativeShader handed out (the arena, or a mapping of its own), and then in
+// *hash the code hash of the title's own code behind it: FNV-1a 64 over its first 64 dwords, the hash the upscaler's
+// profiles and the pass capture use (0: the original's first 256 bytes could not be read). The copy is not the title's
+// memory, so a hash read from it fails, and its code is not the title's either.
+bool NativePatchedShaderHash(uint64_t address, uint64_t* hash);
 } // namespace NativeGpu
 } // namespace Libs::Graphics
 #endif

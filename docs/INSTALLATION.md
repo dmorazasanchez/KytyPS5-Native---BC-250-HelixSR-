@@ -98,11 +98,13 @@ Existing conflicting values are reported for review; do not blindly copy module 
 
 The **0.1.1** optional session uses the host's **Gamescope DRM backend**, Xwayland, a private session bus and PipeWire audio instead of the previous standalone Labwc-based Minimal Mode installer. It is separate from Steam Game Mode and from the developer's personal Limine boot entries. The supported installation is through the release itself; no personal paths or existing developer boot configuration are required.
 
-Save all desktop work first: entering the dedicated session closes desktop applications and switches the system session. A compatible host needs Gamescope with DRM, `--expose-wayland`, `--xwayland-count` and `--adaptive-sync` support, Xwayland, D-Bus, PipeWire, pipewire-pulse, WirePlumber, polkit and systemd 256 or later with a supported PAM login policy. The installer performs host preflight checks. If these are missing, use ordinary desktop or Steam Game Mode instead.
+Save all desktop work first: entering the dedicated session closes desktop applications and switches the system session. A compatible host needs Gamescope with DRM, `--expose-wayland`, and `--xwayland-count` support, Xwayland, D-Bus, PipeWire, pipewire-pulse, WirePlumber, polkit and systemd 256 or later with a supported PAM login policy. The installer performs host preflight checks. If these are missing, use ordinary desktop or Steam Game Mode instead.
+
+In **0.1.2**, Dedicated PS5 Gaming Mode defaults to fixed-refresh DRM output (without forcing `--adaptive-sync`) so static launcher GUI input (mouse/keyboard) does not trigger display VRR/LFC re-sync blanking on sensitive HDMI/DP panels. Pass `--adaptive-sync`, `--force-composition`, or `--disable-layers` to `--install-gaming-mode` (or edit `/etc/ps5-minimal/compositor.conf` or `~/.config/KytyPS5-Beta/gaming-mode.conf`) if you want to opt into VRR or adjust Gamescope plane composition.
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --install-gaming-mode --dry-run
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --install-gaming-mode
+./KytyPS5-Native-BC-250-0.1.2-x86_64.AppImage --install-gaming-mode --dry-run
+./KytyPS5-Native-BC-250-0.1.2-x86_64.AppImage --install-gaming-mode
 ```
 
 The installer requires administrator access for system integration. Keep the release in its permanent location. Open the installed PS5 Minimal/Gaming Mode menu entry. During a normal game launch, the controller-first GUI can exit to free resources, a supervisor keeps the session alive, and the launcher reopens when the game exits. Closing the entire launcher or requesting Return to Desktop Mode leaves the session; the health mechanism attempts to restore the desktop on failure. Standalone Gamescope is not a full desktop window manager, and desktop-style Alt+Tab is not guaranteed.

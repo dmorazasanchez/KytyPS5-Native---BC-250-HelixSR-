@@ -1,0 +1,31 @@
+--- a/src/zarchivereader.cpp
++++ b/src/zarchivereader.cpp
+@@ -6,2 +6,3 @@
+ #include <zstd.h>
++#include <lz4.h>
+ #include <cassert>
+@@ -46,3 +47,3 @@
+ 		return nullptr;
+-	if (footer.version != _ZARCHIVE::Footer::kVersion1)
++	if (footer.version != _ZARCHIVE::Footer::kVersion1 && footer.version != 0x4b594c34u)
+ 		return nullptr;
+@@ -108,2 +109,3 @@
+ 	ZArchiveReader* cfs = new ZArchiveReader(std::move(file), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
++	cfs->m_lz4 = footer.version == 0x4b594c34u;
+ 	return cfs;
+@@ -367,2 +369,9 @@
+ 		return false;
++    if (m_lz4) {
++        const int result = LZ4_decompress_safe(
++            reinterpret_cast<const char*>(m_blockDecompressionBuffer.data()),
++            reinterpret_cast<char*>(block->data), static_cast<int>(compressedSize),
++            static_cast<int>(_ZARCHIVE::COMPRESSED_BLOCK_SIZE));
++        return result == static_cast<int>(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++    }
+ 	// decompress
+--- a/include/zarchive/zarchivereader.h
++++ b/include/zarchive/zarchivereader.h
+@@ -82,2 +82,3 @@
+ 
++	bool m_lz4 = false;
+ 	std::vector<uint8_t> m_blockDecompressionBuffer;

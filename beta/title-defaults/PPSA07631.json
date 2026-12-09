@@ -1,0 +1,6 @@
+{
+  "env": {
+    "KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP": "1",
+    "KYTY_NATIVE_GPU_ATOMIC_ALIGN": "auto"
+  }
+}

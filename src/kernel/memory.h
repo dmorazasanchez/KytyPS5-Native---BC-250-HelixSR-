@@ -5,6 +5,10 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+#include <vector>
+#endif
+
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
@@ -134,6 +138,10 @@ int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t size, 
                          int memory_type, int64_t* phys_addr_out, bool automatic = false);
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
+// U1 (KYTY_AMM_U1=1, AMM engine thread only): binds between the two calls defer their page-table fence wait to
+// AmmBindBatchEnd(), which waits once and publishes them. False: the fence did not land (fail closed).
+void AmmBindBatchBegin();
+bool AmmBindBatchEnd();
 int ReserveAmmMemory(uint64_t vaddr, size_t size);
 int CommitAmmMemory(uint64_t vaddr, size_t size, int type, int prot);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
@@ -237,6 +245,10 @@ uint64_t TestDirectMappingCount();
 uint64_t TestFlexibleMappingCount();
 uint64_t TestBackingBytesZeroed();
 bool     TestGuestFreeRangeBounds();
+void     TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(uint64_t));
+void     TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms,
+                                             size_t keep_spare, size_t max_demote,
+                                             std::vector<uint64_t>* out_blocks);
 #endif
 
 } // namespace Libs::LibKernel::Memory

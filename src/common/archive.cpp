@@ -1,13 +1,12 @@
 #include "common/archive.h"
-#include <ctime>
-#include <atomic>
 
+#include "common/debugCounters.h"
 #include "common/stringUtils.h"
 
 #include <algorithm>
 #include <condition_variable>
-#include <cstdlib>
 #include <cstring>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -24,32 +23,6 @@
 #endif
 
 namespace Common {
-static thread_local bool g_archive_host_worker = false;
-void SetArchiveHostWorker(bool enabled) { g_archive_host_worker = enabled; }
-
-// KYTY_LOG_STREAMING_TIMING=1: time in the reader (pread + decompress, on this thread or an archive worker) and in the
-// copy into the caller's (guest) buffer, summed over every ArchiveFile::Read; libAmpr reports them every 5 s.
-namespace {
-std::atomic<uint64_t> g_io_read_ns {0}, g_io_copy_ns {0}, g_io_calls {0}, g_io_bytes {0};
-bool                  IoTiming() {
-    static const bool on = [] {
-        const char* v = std::getenv("KYTY_LOG_STREAMING_TIMING");
-        return v != nullptr && v[0] == '1';
-    }();
-    return on;
-}
-uint64_t IoNowNs() {
-	struct timespec t {};
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + static_cast<uint64_t>(t.tv_nsec);
-}
-} // namespace
-void ArchiveIoStats(uint64_t out[4]) {
-	out[0] = g_io_read_ns.load(std::memory_order_relaxed);
-	out[1] = g_io_copy_ns.load(std::memory_order_relaxed);
-	out[2] = g_io_calls.load(std::memory_order_relaxed);
-	out[3] = g_io_bytes.load(std::memory_order_relaxed);
-}
 
 // Backends expose immutable metadata and offset-based reads. Cursor management, path routing,
 // reader lifetime and the host-stack worker are shared by every archive format.
@@ -103,7 +76,9 @@ public:
 	}
 
 	uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) override {
-		// ZArchiveReader (Kyty's patch) is thread-safe: blocks load in parallel, the cache has its own lock.
+		// Reader owns its I/O and cache synchronization.
+		Common::DebugCounters::ScopedTimer io_timer(Common::DebugCounters::Counter::ArchiveIoReads,
+		                                            Common::DebugCounters::Counter::ArchiveIoNs);
 		return m_reader->ReadFromFile(static_cast<ZArchiveNodeHandle>(id), offset, size, data);
 	}
 
@@ -121,7 +96,7 @@ struct ArchiveFormat {
 	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&);
 };
 
-constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}};
+constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}, {".lz4", OpenZArchive}};
 using NativeView                  = std::basic_string_view<std::filesystem::path::value_type>;
 
 const ArchiveFormat* FindFormat(NativeView path) {
@@ -194,10 +169,8 @@ std::mutex                                                              g_reader
 std::unordered_map<std::filesystem::path, std::weak_ptr<ArchiveReader>> g_readers;
 
 // Guest stacks can be only 64 KiB. Decompress on an ordinary host stack, then copy into guest
-// memory on the caller so GPU-tracked writes use its fault handler. A few workers (the reader loads
-// and decompresses blocks in parallel, sharing one block cache) so a streaming title's reads do not
-// queue behind each other one 64 KiB block at a time; KYTY_ARCHIVE_IO_THREADS sets how many (1: one
-// worker, as before). Requests live on waiting callers.
+// memory on the caller so GPU-tracked writes use its fault handler. A single worker bounds host
+// threads and avoids duplicating the archive's own block cache. Requests live on waiting callers.
 class ArchiveIoThread {
 public:
 	static ArchiveIoThread& Instance() {
@@ -237,14 +210,19 @@ private:
 	};
 
 	ArchiveIoThread() {
-		static const unsigned workers = [] {
-			const char* v = std::getenv("KYTY_ARCHIVE_IO_THREADS");
-			const int   n = v != nullptr ? std::atoi(v) : 4;
-			return static_cast<unsigned>(n < 1 ? 1 : n > 16 ? 16 : n);
-		}();
-		for (unsigned i = 0; i < workers; i++) {
-			std::thread([this] { Loop(); }).detach();
-		}
+        unsigned count = 1;
+#if defined(KYTY_ZARCHIVE_FAST_ENABLED)
+        // Keep CPU contention bounded on small APUs. One worker remains an explicit fallback.
+        const unsigned hw = std::thread::hardware_concurrency();
+        count = hw >= 8 ? 2 : 1;
+        if (const char* v = std::getenv("KYTY_ARCHIVE_IO_THREADS")) {
+            char* end = nullptr;
+            const long requested = std::strtol(v, &end, 10);
+            if (end != v && *end == '\0') count = static_cast<unsigned>(std::clamp(requested, 1L, 4L));
+        }
+#endif
+        for (unsigned i = 0; i < count; ++i)
+            std::thread([this] { Loop(); }).detach();
 	}
 
 	void Loop() {
@@ -318,25 +296,12 @@ void ArchiveFile::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 		}
 		while (read < requested) {
 			const auto step = std::min(chunk_size, requested - read);
-			const uint64_t io_t0 = IoTiming() ? IoNowNs() : 0;
-            // Keep decompression into host TLS staging, and keep the copy on the caller.
-            // Avoid a second worker queue only when the caller owns a host stack.
-            const auto got = g_archive_host_worker
-                ? m_p->reader->Read(m_p->entry.id, m_p->position, step, chunk.data())
-                : ArchiveIoThread::Instance().Read(*m_p->reader, m_p->entry.id,
-                                                   m_p->position, step, chunk.data());
+			const auto got  = ArchiveIoThread::Instance().Read(*m_p->reader, m_p->entry.id,
+			                                                   m_p->position, step, chunk.data());
 			if (got == 0 || got > step) {
 				break;
 			}
-			const uint64_t io_t1 = io_t0 != 0 ? IoNowNs() : 0;
 			std::memcpy(static_cast<uint8_t*>(data) + read, chunk.data(), got);
-			if (io_t0 != 0) {
-				const uint64_t io_t2 = IoNowNs();
-				g_io_read_ns.fetch_add(io_t1 - io_t0, std::memory_order_relaxed);
-				g_io_copy_ns.fetch_add(io_t2 - io_t1, std::memory_order_relaxed);
-				g_io_calls.fetch_add(1, std::memory_order_relaxed);
-				g_io_bytes.fetch_add(got, std::memory_order_relaxed);
-			}
 			read += static_cast<uint32_t>(got);
 			m_p->position += got;
 			if (got < step) {

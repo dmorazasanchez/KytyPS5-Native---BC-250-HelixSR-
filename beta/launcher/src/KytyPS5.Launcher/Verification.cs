@@ -14,6 +14,9 @@ internal static class Verification
         Directory.CreateDirectory(root);
         // The generic checks run without the package's per-title defaults; a dedicated check covers them below.
         var testBundle = Path.Combine(root, "bundle");
+        Directory.CreateDirectory(testBundle);
+        var registry = Path.Combine(previousBundle ?? AppContext.BaseDirectory, "runtime-settings.json");
+        File.Copy(registry, Path.Combine(testBundle, "runtime-settings.json"));
         Environment.SetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT", testBundle);
         Environment.SetEnvironmentVariable("KYTYPS5_PROFILE_ROOT", root);
         Environment.SetEnvironmentVariable("KYTYPS5_CONFIG_ROOT", Path.Combine(root, "config"));
@@ -36,7 +39,32 @@ internal static class Verification
             Check(Game.Scan(settings).Count == 1, "Nested library scan deduplicates installs");
             settings.ExcludedGames.Add(eboot); Check(Game.Scan(settings).Count == 0, "Excluded games remain excluded");
             Check(KytyBridge.Options.Select(o => o.Id).Distinct().Count() == KytyBridge.Options.Count, "All native setting IDs are unique");
-            Check(KytyBridge.Options.Count == 76 && KytyBridge.Options.Any(o => o.Id == "upscale_preset"), "Complete native settings manifest including upscaling");
+            string[] requiredNativeOptions =
+            [
+                "upscale_preset", "archive_reader", "zswap_shrinker", "KYTY_THREAD_LAYOUT",
+                "KYTY_AMM_VA_BATCH", "KYTY_NATIVE_GPU_KEPT_REMAP", "KYTY_VBLANK_LEAD_MS", "KYTY_FLIP_RATE",
+                "KYTY_NATIVE_GPU_STREAM_SLICE_DW", "KYTY_NATIVE_GPU_STREAM_SLICE_WORK",
+                "KYTY_NATIVE_GPU_STREAM_SLICE_MS10", "KYTY_NATIVE_GPU_STREAM_YIELD", "KYTY_NATIVE_GPU_CTX_PRIORITY",
+            ];
+            Check(KytyBridge.Options.Count == 136 &&
+                  requiredNativeOptions.All(id => KytyBridge.Options.Any(o => o.Id == id)),
+                "Complete native settings manifest includes upscaling, memory, and opt-in stream controls");
+            Check(KytyBridge.Build(eboot, game.TitleId).Environment["KYTYPS5_ARCHIVE_READER"] == "fast", "Fast archive reader is the default");
+            Check(!KytyBridge.Build(eboot, game.TitleId).Environment.ContainsKey("KYTYPS5_RUNTIME_OVERRIDES"), "Default implementation preserves original runtime configuration");
+            Check(!KytyBridge.Build(eboot, game.TitleId).Environment.ContainsKey("KYTY_FLIP_RATE"), "The guest controls flip pacing by default");
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["KYTY_FLIP_RATE"] = "0" });
+            Check(KytyBridge.Build(eboot, game.TitleId).Environment.GetValueOrDefault("KYTY_FLIP_RATE") == "0",
+                "Explicit flip divider zero survives launcher filtering");
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["KYTY_FLIP_RATE"] = "01" });
+            Check(!KytyBridge.Build(eboot, game.TitleId).Environment.ContainsKey("KYTY_FLIP_RATE"), "Invalid flip divider is ignored");
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["runtime_preset"] = "mastag", ["tuning:KYTY_AMM_SKIP_RESERVED_UNMAP"] = "0" });
+            var implementation = KytyBridge.Build(eboot, game.TitleId).Environment;
+            Check(implementation["KYTYPS5_RUNTIME_PRESET"] == "mastag" && implementation["KYTYPS5_RUNTIME_OVERRIDES"] == """{"KYTY_AMM_SKIP_RESERVED_UNMAP":"0"}""", "Implementation preset and explicit zero survive launcher filtering");
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string>());
+
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["archive_reader"] = "compatibility" });
+            Check(KytyBridge.Build(eboot, game.TitleId).Environment["KYTYPS5_ARCHIVE_READER"] == "compatibility", "Serial archive fallback is selectable");
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["archive_reader"] = "fast" });
             foreach (var hdr in new[] { "auto", "1", "0" })
             {
                 if (hdr != "auto") KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["hdr"] = hdr });
@@ -94,6 +122,19 @@ internal static class Verification
                   hlx1440.Arguments[width1440 + 1] == "3840" && hlx1440.Arguments[width1440 + 3] == "2160" &&
                   hlx1440.Arguments.Count(a => a == "--screen-width") == 1, "HLX 1440p output keeps the game at 4K");
             Check(hlx1440.Environment["KYTY_FRAMEGEN"] == "auto", "Native frame generation defaults to automatic (the selector applies it only to supported games)");
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["KYTY_NATIVE_GPU_PM4_MODE"] = "upstream", ["upscaler"] = "game", ["upscale_output"] = "2560x1440", ["framegen"] = "off" });
+            var game1440 = KytyBridge.Build(eboot, game.TitleId);
+            var gWidth1440 = game1440.Arguments.IndexOf("--screen-width");
+            Check(game1440.Arguments[gWidth1440 + 1] == "2560" && game1440.Arguments[gWidth1440 + 3] == "1440" &&
+                  !game1440.Environment.ContainsKey("KYTY_UPSCALE_OUTPUT"),
+                "Game-native upscaler applies 2560x1440 output directly to window size instead of forcing 4K");
+            var dim4kPerf = KytyBridge.ResolveUpscalingDimensions(new Dictionary<string, string> { ["upscale_output"] = "3840x2160", ["upscale_preset"] = "performance" });
+            var dim1440Perf = KytyBridge.ResolveUpscalingDimensions(new Dictionary<string, string> { ["upscale_output"] = "2560x1440", ["upscale_preset"] = "performance" });
+            var dimDisp1440 = KytyBridge.ResolveUpscalingDimensions(new Dictionary<string, string> { ["upscale_output"] = "display", ["resolution"] = "2560x1440", ["upscale_preset"] = "balanced" });
+            Check(dim4kPerf is { RenderW: 1920, RenderH: 1080, OutputW: 3840, OutputH: 2160 } &&
+                  dim1440Perf is { RenderW: 1280, RenderH: 720, OutputW: 2560, OutputH: 1440 } &&
+                  dimDisp1440 is { RenderW: 1536, RenderH: 864, OutputW: 2560, OutputH: 1440 },
+                "ResolveUpscalingDimensions computes render size relative to chosen output resolution (4K/1440p/display)");
             KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["KYTY_NATIVE_GPU_PM4_MODE"] = "upstream", ["framegen"] = "fsr3" });
             var dyn = KytyBridge.Build(eboot, game.TitleId);
             Check(dyn.Environment["KYTY_FRAMEGEN"] == "fsr3" && dyn.Environment["KYTY_NATIVE_UPSCALER_BUILD"] == "1", "Native frame generation selects the native build");
@@ -156,6 +197,22 @@ internal static class Verification
             Check(reopenedPanel.Children.OfType<Avalonia.Controls.CheckBox>().Single().IsChecked == false, "Saved cheat state reopens correctly");
             File.WriteAllText(patch, """{"id":"PPSA26344","version":"01.000.000","mods":[]}""");
             Check(!KytyBridge.PatchMatchesGame(patch, eboot, game.TitleId), "Wrong cheat version rejected");
+            var xmlPatch = Path.Combine(root, "fixture.xml");
+            File.WriteAllText(xmlPatch, """<Patch><TitleID><ID>PPSA26344</ID></TitleID><Metadata Name="Test" AppVer="02.002.000" AppElf="eboot.bin"><PatchList><Line Type="bytes" Address="0x400100" Value="90" /></PatchList></Metadata></Patch>""");
+            Check(KytyBridge.PatchMatchesGame(xmlPatch, eboot, game.TitleId), "Matching XML patch accepted");
+            File.WriteAllText(xmlPatch, """<Patch><TitleID><ID>PPSA00000</ID></TitleID><Metadata Name="Test" AppVer="02.002.000"/></Patch>""");
+            Check(!KytyBridge.PatchMatchesGame(xmlPatch, eboot, game.TitleId), "Wrong XML title rejected");
+            var menuPath=KytyBridge.ProfileFile(game.TitleId,eboot)+".menu.json";
+            File.WriteAllText(menuPath, """{"upscaler":"hlx_dlss_e","framegen":"fsr3"}""");
+            Check(KytyBridge.Load(game.TitleId,eboot)["upscaler"]=="hlx_dlss_e" && KytyBridge.Load(game.TitleId,eboot)["framegen"]=="fsr3", "In-game choices persist for the same game");
+            KytyBridge.Save(game.TitleId,eboot,new Dictionary<string,string>{{"upscaler","game"},{"framegen","off"}});
+            Check(!File.Exists(menuPath) && KytyBridge.Load(game.TitleId,eboot)["upscaler"]=="game", "Explicit launcher save supersedes menu choices");
+            File.WriteAllText(menuPath, """{"upscaler":"game","framegen":"off"}""");
+            Check(KytyBridge.LoadMenuOverrides(game.TitleId, eboot).Count == 2, "LoadMenuOverrides reports active PS-menu sidecar entries");
+            KytyBridge.ClearMenuOverrides(game.TitleId, eboot, "framegen");
+            Check(File.Exists(menuPath) && KytyBridge.LoadMenuOverrides(game.TitleId, eboot).Count == 1, "ClearMenuOverrides removes only requested key when another remains");
+            KytyBridge.ClearMenuOverrides(game.TitleId, eboot, "upscaler");
+            Check(!File.Exists(menuPath) && KytyBridge.LoadMenuOverrides(game.TitleId, eboot).Count == 0, "ClearMenuOverrides deletes empty .menu.json cleanly");
             KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["KYTY_NATIVE_GPU_PM4_MODE"] = "fast", ["keymap"] = "Cross=Space\nCircle=B", ["extraArguments"] = "--test\nargument with spaces", ["KYTY_NATIVE_GPU_SKIP_PS"] = "0x208a8e100" });
             command = KytyBridge.Build(eboot, game.TitleId);
             Check(command.Arguments.Contains("argument with spaces") && command.Arguments.Count(a => a == "--keymap") == 2, "Custom arguments and controller mappings preserved without a shell");
@@ -163,6 +220,175 @@ internal static class Verification
             GameArchiveVerification.Run(root, Check);
             GamepadVerification.Run(Check);
             AudioVerification.Run(Check);
+
+            // Independent per-game graphics settings verification
+            var gtaProfile = GameGraphicsSettings.FindProfile("PPSA38500", "01.002.001");
+            var yoteiProfile = GameGraphicsSettings.FindProfile("PPSA26344", "02.002.000");
+            var demonsProfile = GameGraphicsSettings.FindProfile("PPSA01341", "01.007.000");
+            var astroProfile = GameGraphicsSettings.FindProfile("PPSA21567", "01.018.000");
+            var wolverineProfile = GameGraphicsSettings.FindProfile("PPSA03671", "01.001.005");
+            Check(gtaProfile is not null && yoteiProfile is not null && demonsProfile is not null &&
+                  astroProfile is not null && wolverineProfile is not null,
+                "All 5 target titles (including Marvel's Wolverine) have exact-version graphics settings profiles");
+            Check(GameGraphicsSettings.FindProfile("PPSA38500", "01.000.000") is null &&
+                  GameGraphicsSettings.FindProfile("PPSA03671", "01.000.000") is null &&
+                  GameGraphicsSettings.FindProfile("PPSA00000", "01.000.000") is null,
+                "Mismatched executable versions and unsupported titles expose no invented graphics settings");
+            Check(!gtaProfile!.Categories.SequenceEqual(yoteiProfile!.Categories) &&
+                  !demonsProfile!.Categories.SequenceEqual(astroProfile!.Categories) &&
+                  !wolverineProfile!.Categories.SequenceEqual(astroProfile.Categories),
+                "Each game keeps independent categories rather than a unified layout");
+            Check(wolverineProfile!.Settings.Count == 13 &&
+                  wolverineProfile.Settings.Any(s => s.Id == "bloom") &&
+                  wolverineProfile.Settings.Any(s => s.Id == "rt_reflections") &&
+                  wolverineProfile.Settings.Any(s => s.Id == "fidelity_fps_target"),
+                "Marvel's Wolverine exposes all 13 verified live renderer settings");
+            var wolvPatch = Path.Combine(root, "wolverine_cheats.json");
+            File.WriteAllText(wolvPatch, """{"id":"PPSA03671","version":"01.001.005","mods":[{"name":"60 FPS (60 Hz) (zer0day)","enabled":true,"memory":[{"offset":"9B7C0C8","on":"00007042","off":"0000F041"}]}]}""");
+            var wolvConflicts = GameGraphicsSettings.DetectConflicts(wolverineProfile, wolvPatch);
+            Check(wolvConflicts.SettingConflicts.ContainsKey("fidelity_fps_target") &&
+                  !wolvConflicts.SettingConflicts.ContainsKey("bloom"),
+                "Marvel's Wolverine conflict detector flags 60 FPS cheat overlap on fidelity_fps_target (0x9b7c0c8)");
+            Check(yoteiProfile.Settings.Single(s => s.Id == "ladder_preset").Choices!.Length == 5,
+                "Ghost of Yotei exposes only verified safe ladder rows (0-15) and excludes rows 16-21");
+
+            // Verified (Default) labeling & no guessed defaults
+            var lodLockDef = gtaProfile.Settings.Single(s => s.Id == "lod_lock");
+            var lodScaleDef = gtaProfile.Settings.Single(s => s.Id == "lod_scale");
+            Check(GameGraphicsSettings.ResolveVerifiedOriginal(lodLockDef, null) == 0.0 &&
+                  GameGraphicsSettings.FormatOptionLabel(lodLockDef, 0, 0.0) == "Off (Default)" &&
+                  GameGraphicsSettings.FormatOptionLabel(lodLockDef, 1, 0.0) == "On",
+                "Verified static original appends (Default) to the original option even when another option is selected");
+            Check(GameGraphicsSettings.ResolveVerifiedOriginal(lodScaleDef, null) is null &&
+                  GameGraphicsSettings.FormatSelectedValue(lodScaleDef, false, 0, null) == "Unchanged",
+                "Mode-dependent settings never label guessed values as (Default) before verified runtime capture");
+
+            // Runtime status sidecar & exact version enforcement
+            var gtaCfg = GameGraphicsSettings.ConfigPath("PPSA38500", eboot);
+            File.WriteAllText(GameGraphicsSettings.StatusPath(gtaCfg),
+                """{"schema":"kyty-graphics-status-v1","title_id":"PPSA38500","version":"01.002.001","settings":{"lod_scale":{"original_known":true,"original_value":1.0,"original":"1.00x","effective_known":true,"effective":"0.80x","effective_value":0.8},"reflection_map_size":{"original_known":true,"original_value":0,"original":"Low (128)","effective_known":true,"effective":"High (256)","effective_value":1}}}""");
+            var gtaStatus = GameGraphicsSettings.LoadRuntimeStatus(gtaProfile, gtaCfg);
+            var reflDef = gtaProfile.Settings.Single(s => s.Id == "reflection_map_size");
+            var reflOrig = GameGraphicsSettings.ResolveVerifiedOriginal(reflDef, gtaStatus);
+            Check(reflOrig == 0.0 &&
+                  GameGraphicsSettings.FormatOptionLabel(reflDef, 0, reflOrig) == "Low (128) (Default)" &&
+                  GameGraphicsSettings.FormatOptionLabel(reflDef, 1, reflOrig) == "High (256)" &&
+                  GameGraphicsSettings.ResolveVerifiedOriginal(lodScaleDef, gtaStatus) == 1.0,
+                "Captured runtime originals label (Default) on the verified option and slider tick for the active mode");
+
+            // Shared persistence, Restore Defaults, and Recover Last Known Working
+            GameGraphicsSettings.SaveOverrides(gtaProfile, gtaCfg, new Dictionary<string, double> { ["lod_scale"] = 0.85, ["reflection_map_size"] = 1.0 }, updateLastWorkingIfMissing: true);
+            var loadedGfx = GameGraphicsSettings.LoadOverrides(gtaProfile, gtaCfg);
+            Check(Math.Abs(loadedGfx["lod_scale"] - 0.85) < 1e-3 && loadedGfx["reflection_map_size"] == 1.0,
+                "Shared per-game .graphics.json persists overrides cleanly");
+            GameGraphicsSettings.RestoreDefaults(gtaProfile, gtaCfg);
+            Check(GameGraphicsSettings.LoadOverrides(gtaProfile, gtaCfg).Count == 0,
+                "Restore Defaults clears overrides to restore verified original game values");
+            Check(GameGraphicsSettings.TryRecoverLastWorking(gtaProfile, gtaCfg, out var recGfx, out _) &&
+                  Math.Abs(recGfx["lod_scale"] - 0.85) < 1e-3,
+                "Recover Last Known Working restores the last verified snapshot");
+
+            // Conflict detection: GTA VI shared 0xa727e9 No Bloom / No lens flare + No Motion Blur
+            var gtaPatch = Path.Combine(root, "gta6_vipatch.json");
+            File.WriteAllText(gtaPatch, """{"id":"PPSA38500","version":"01.002.001","source_base":"0x400000","mods":[{"name":"No Bloom","enabled":true,"memory":[{"offset":"0xe727e9","on":"9090"}]},{"name":"No lens flare","enabled":true,"memory":[{"offset":"0xe727e9","on":"9090"}]},{"name":"No Motion Blur","enabled":true,"memory":[{"offset":"0x3cec0ef","on":"9090"}]}]}""");
+            var gtaConflicts = GameGraphicsSettings.DetectConflicts(gtaProfile, gtaPatch);
+            Check(gtaConflicts.Summary.Contains("0xa727e9") &&
+                  gtaConflicts.SettingConflicts.ContainsKey("motion_blur") &&
+                  gtaConflicts.SettingConflicts.ContainsKey("motion_blur_scale"),
+                "Conflict detector flags GTA VI shared 0xa727e9 No Bloom/No lens flare and No Motion Blur overlap");
+
+            var gfxCmd = KytyBridge.Build(eboot, game.TitleId);
+            Check(gfxCmd.Environment.TryGetValue("KYTYPS5_GRAPHICS_SETTINGS", out var gfxEnvPath) &&
+                  gfxEnvPath == GameGraphicsSettings.ConfigPath(game.TitleId, eboot),
+                "Launcher exports shared KYTYPS5_GRAPHICS_SETTINGS path per game");
+
+            // Close-on-launch handoff verification (request + exit result round-trip)
+            var handoffDir = Path.Combine(root, "handoff");
+            LauncherHandoff.WriteRequest(handoffDir, new HandoffRequest
+            {
+                Exe = gfxCmd.Exe,
+                Args = ["--game", eboot],
+                Env = new Dictionary<string, string> { ["KYTY_TEST"] = "val with 'quotes' & spaces" },
+                LogFile = Path.Combine(root, "logs", "session.log"),
+                GameName = game.Name,
+                TitleId = game.TitleId,
+                Activity = "Mission 1",
+            });
+            using (var hdoc = JsonDocument.Parse(File.ReadAllBytes(LauncherHandoff.RequestPath(handoffDir))))
+            {
+                Check(hdoc.RootElement.GetProperty("exe").GetString() == gfxCmd.Exe &&
+                      hdoc.RootElement.GetProperty("args")[1].GetString() == eboot &&
+                      hdoc.RootElement.GetProperty("env").GetProperty("KYTY_TEST").GetString() == "val with 'quotes' & spaces",
+                    "Close-on-launch handoff serializes command, args with spaces, and environment safely");
+            }
+            File.WriteAllText(LauncherHandoff.ResultPath(handoffDir),
+                """{"exit_code":78,"game_name":"Test Game","title_id":"PPSA26344","activity":"Mission 1","log_file":"/tmp/test.log"}""");
+            var consumed = LauncherHandoff.TryConsumeResult(handoffDir);
+            Check(consumed is { ExitCode: 78, Activity: "Mission 1", LogFile: "/tmp/test.log" } &&
+                  !File.Exists(LauncherHandoff.ResultPath(handoffDir)),
+                "Close-on-launch handoff result is consumed once on GUI relaunch");
+
+            // Per-game zswap shrinker setting, Auto title resolution, persistence, and status formatting
+            Check(KytyBridge.Build(eboot, game.TitleId).Environment["KYTYPS5_ZSWAP_SHRINKER"] == "auto",
+                "Zswap shrinker defaults to auto and exports KYTYPS5_ZSWAP_SHRINKER");
+            foreach (var policy in new[] { "enabled", "disabled", "auto" })
+            {
+                KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["KYTY_NATIVE_GPU_PM4_MODE"] = "upstream", ["zswap_shrinker"] = policy });
+                var zcmd = KytyBridge.Build(eboot, game.TitleId);
+                Check(zcmd.Environment["KYTYPS5_ZSWAP_SHRINKER"] == policy && KytyBridge.Load(game.TitleId, eboot)["zswap_shrinker"] == policy,
+                    $"Per-game zswap shrinker policy '{policy}' persists and survives upstream filtering");
+            }
+            Check(ZswapShrinker.Resolve("auto", "PPSA26344") is { Desired: "Y", Provisional: false }, "Auto enables shrinker for Ghost of Yotei");
+            Check(ZswapShrinker.Resolve("auto", "PPSA01341") is { Desired: "Y", Provisional: true }, "Auto enables shrinker (provisional) for Demon's Souls");
+            Check(ZswapShrinker.Resolve("auto", "PPSA38500") is { Desired: "N", Provisional: false }, "Auto disables shrinker for GTA VI");
+            Check(ZswapShrinker.Resolve("auto", "PPSA21567") is { Desired: "unchanged", Provisional: false }, "Auto leaves host policy unchanged for other titles");
+            Check(ZswapShrinker.Resolve("enabled", "PPSA38500").Desired == "Y" && ZswapShrinker.Resolve("disabled", "PPSA26344").Desired == "N",
+                "Explicit Enabled/Disabled overrides Auto per-title policy");
+            var (unsupBadge, _) = ZswapShrinker.FormatUiStatus("auto", "PPSA26344",
+                new ZswapShrinker.Status("unsupported_kernel", "?", "?", false, "helper_not_installed", false, "unsupported_kernel", 0, null, null));
+            var (readyBadge, _) = ZswapShrinker.FormatUiStatus("auto", "PPSA26344",
+                new ZswapShrinker.Status("ok", "Y", "N", true, "ready", true, "ok", 0, null, null));
+            var (busyBadge, _) = ZswapShrinker.FormatUiStatus("auto", "PPSA38500",
+                new ZswapShrinker.Status("ok", "Y", "Y", true, "ready", true, "ok", 1, "Y", "N"));
+            Check(unsupBadge == "Unsupported kernel" && readyBadge == "Helper ready" && busyBadge == "Busy (conflict)",
+                "Zswap UI status reports unsupported kernel, ready helper, and concurrent lease conflict");
+
+            // Developer scheduling, VA batching, and memory-management controls
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["KYTY_NATIVE_GPU_PM4_MODE"] = "upstream" });
+            var devDefaults = KytyBridge.Build(eboot, game.TitleId).Environment;
+            Check(!devDefaults.ContainsKey("KYTY_THREAD_LAYOUT") && !devDefaults.ContainsKey("KYTY_THREAD_RT") &&
+                  !devDefaults.ContainsKey("KYTY_AMM_VA_BATCH") && !devDefaults.ContainsKey("KYTY_AMM_U1") &&
+                  !devDefaults.ContainsKey("KYTY_AMM_DEMOTE") && !devDefaults.ContainsKey("KYTY_AMM_RESIDENT_PACK") &&
+                  !devDefaults.ContainsKey("KYTY_NATIVE_GPU_KEPT_REMAP") && !devDefaults.ContainsKey("KYTY_VBLANK_LEAD_MS"),
+                "Developer scheduling, memory, and vblank-lead controls leave defaults clean for automatic runtime/kernel detection");
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string>
+            {
+                ["KYTY_NATIVE_GPU_PM4_MODE"] = "upstream",
+                ["KYTY_THREAD_LAYOUT"] = "host",
+                ["KYTY_THREAD_RT"] = "1",
+                ["KYTY_AMM_VA_BATCH"] = "0",
+                ["KYTY_AMM_U1"] = "1",
+                ["KYTY_AMM_DEMOTE"] = "0",
+                ["KYTY_AMM_RESIDENT_PACK"] = "0",
+                ["KYTY_NATIVE_GPU_KEPT_REMAP"] = "1",
+                ["KYTY_VBLANK_LEAD_MS"] = "6",
+            });
+            var devOverrides = KytyBridge.Build(eboot, game.TitleId).Environment;
+            Check(devOverrides["KYTY_THREAD_LAYOUT"] == "host" && devOverrides["KYTY_THREAD_RT"] == "1" &&
+                  devOverrides["KYTY_AMM_VA_BATCH"] == "0" && devOverrides["KYTY_AMM_U1"] == "1" &&
+                  devOverrides["KYTY_AMM_DEMOTE"] == "0" && devOverrides["KYTY_AMM_RESIDENT_PACK"] == "0" &&
+                  devOverrides["KYTY_NATIVE_GPU_KEPT_REMAP"] == "1" && devOverrides["KYTY_VBLANK_LEAD_MS"] == "6",
+                "Developer scheduling, VA batching, memory, and opt-in vblank-lead overrides persist and survive upstream filtering");
+            KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string>());
+
+            RuntimeTuningVerification.Run(root, previousBundle, Check);
+            PerformanceVerification.Run(root, previousBundle, Check);
+            UpdaterVerification.Run(root, testBundle, previousBundle, Check);
+            HardwareCentreVerification.Run(root, Check);
+            ArchiveConverterVerification.Run(root, Check);
+            PatchAndRecoveryVerification.Run(root, Check);
+            SaveAndProfileVerification.Run(root, Check);
+            AutoTuneAndLabVerification.Run(root, Check);
             Console.WriteLine($"{passed} checks passed; {KytyBridge.Options.Count} native settings retained."); return 0;
         }
         catch (Exception e) { Console.Error.WriteLine(e); return 1; }

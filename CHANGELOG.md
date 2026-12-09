@@ -1,0 +1,101 @@
+# Changelog
+
+All notable changes to **KytyPS5 Native BC-250** are documented in this file.
+
+## [0.1.2] - 2026-12-08
+
+### Added
+- **Demon's Souls (`PPSA01341 01.007.000`) promoted to consolidated 0.1.2 backend by default:**
+  - Controlled BC-250 A/B verified that the inherited `0.1.0` compatibility upscaler paused FSR 3.1 FG under memory pressure (`available_mib=5`, `0` generated frames presented), whereas the consolidated `0.1.2` core ran 2/2 clean sessions at locked **29.96 → 59.94 FPS** (`fg_pct=49.98%`, `hlx=7.03 ms`, `fg_gpu=6.86 ms`, `zswap N→Y→N`, `0` faults) with live Graphics Settings, Hardware Centre, and extended overlay together (`KYTYPS5_LEGACY_UPSCALER_BACKEND=1` preserves 0.1.0 fallback).
+- **Marvel's Wolverine (`PPSA03671 01.001.005`) consolidated 0.1.2 core promotion & live Graphics Settings menu:**
+  - Resolved the circular AMM↔APR cross-queue deadlock (`KYTY_AMM_APR_ORDER=0` for `PPSA03671`) that previously stalled Wolverine at 2 FPS (`504 ms`) on the consolidated core, promoting Wolverine to the consolidated `0.1.2` backend out of the box with Helix FSR 4 + FSR 3 FG (**29.99 → 59.99 FPS**, `fg_pct=50.0%`, `0` HLX failures, `0` faults), Hardware Centre, and extended overlay (`KYTYPS5_LEGACY_UPSCALER_BACKEND=1` remains available for 0.1.0 fallback).
+  - Added 13 executable-fingerprinted live controls across 4 independent categories: **Lighting & Reflections** (`Ambient Occlusion`, `Screen-Space & RT Reflections`, `Ray-Traced Reflections`, `Advanced Ray Tracing`), **Atmosphere & Fog** (`Volumetric Fog`, `Atmospheric / Distance Fog`), **Post-Processing** (`Bloom`, `Depth of Field`, `Motion Blur Strength`, `Film Grain Strength`, `Chromatic Aberration`, `Vignette`), and **Display & Frame Pacing** (`Fidelity Mode Target FPS` with `60 FPS (60 Hz)` cheat conflict detection at `0x9b7c0c8`).
+  - Shared `.graphics.json` persistence, runtime original capture, and last-known-working recovery across launcher and PS-button in-game menu.
+- **Opt-in display vblank phase lead (`KYTY_VBLANK_LEAD_MS`, from Superkeka `aee64fc`):**
+  - Aligns the fixed-rate vblank timer ahead of the host display's DRM CRTC vblank sequence when `KYTY_VBLANK_LEAD_MS > 0` is explicitly enabled.
+  - Strictly opt-in (`0` ms / Off by default — zero DRM ioctls or behavioral change unless enabled) and exposed under **Developer → Presentation and frame pacing** (`Off / 1 / 2 / 4 / 6 / 8 ms`) with unit coverage in `VideoOutVrrTests`.
+- **Hardware Centre (Launcher GUI & PS-button in-game menu):**
+  - Truthful BC-250 telemetry (`bc250_vrm`, `k10temp`, `nct6686`, CPU `scaling_cur_freq` vs policy limits, RAM/Swap/zswap, DRM VRAM/VisVRAM/GTT) with explicit Cyan Skillfish SMU glitch sanitization (bogus `0°C` / `42V` / `356W` registers reported as `Unavailable`).
+  - Read-only-by-default bounded `cyan-skillfish-governor` D-Bus integration (`com.cyanskillfish.Governor` `PerformanceMode` and `Range`) with `Allowed` clamping, automatic pre-edit snapshots, and one-click restore; falls back gracefully to read-only `config.toml` inspection when D-Bus is unavailable.
+- **Extended `performanceOverlay` & opt-in 1 Hz CSV telemetry:**
+  - Separate **Rendered vs Displayed FPS**, exact **p50 / p95 / p99 / worst** frametimes, VA map wait time, archive I/O wait time, measured **Helix GPU ms** (from existing `hlx_wire::Done` replies), opt-in **FrameGen Vulkan GPU timing** (`KYTY_FRAMEGEN_TIMING=1`), and opt-in local **1 Hz CSV telemetry** (`KYTY_TELEMETRY_LOG`).
+- **Auto-Update & HelixSR / HLX DLSS Build GUI:**
+  - SHA-256 + ELF verified AppImage updater (`updater.py` + `AppRun` relaunch handoff + Avalonia UI) with one-click rollback.
+  - Guided HelixSR ZIP import and local HLX DLSS Model E setup (runs unmodified `setup/helixsr_setup.py --no-fg --no-hlx --vulkan` only after explicit NVIDIA DLSS consent; never bundles non-redistributable binaries).
+- **Integrated Folder / ZAR / KYL4 Archive Converter:**
+  - Supports Folder → ZAR (Zstd), Folder → KYL4 (LZ4/LZ4-HC), direct ZAR ↔ KYL4 transcode without full extraction, and archive → Folder extraction with SHA-256 + block-decode verification, cancellation cleanup, and profile/Steam shortcut migration preserving `appid`.
+- **Automatic Trusted Patch Updater & Crash Diagnosis / Safe Recovery:**
+  - Allowlisted trusted JSON patch fetching with Title ID, exact `contentVersion`, and `eboot.bin` SHA-256 checks, diff preview, toggle preservation, and `_Patches/.backup/` rollback.
+  - Evidence-based session crash analyzer, one-click per-game **Safe Launch**, profile rollback, and redacted local crash report export.
+- **BC-250 Game-Specific AutoTune, Graphics Lab & Save/Profile Tools:**
+  - Trace-driven BC-250 AutoTune analyzing local `KYTY_TELEMETRY_LOG` / `frametimes.csv` traces (refuses `< 10` samples) with conservative 16 GiB unified-memory recommendations respecting per-title policies, reversible presets, and one-click revert.
+  - Local **Graphics Lab** for side-by-side screenshot and frametime A/B comparison.
+  - SHA-256 verified **Save Backup/Rollback** (with pre-restore safety backup) and sanitized local `.kyty-profile.json` export/import.
+- **Read-only `bc250-fixes 1-6` audit in `doctor.py`:**
+  - Reports `min_ttl_ms`, `compact_unevictable_allowed`, `RLIMIT_MEMLOCK`, `cyan-skillfish-governor`, and BC-250 12T/14T/16T CPU topology without modifying host configuration.
+
+### Fixed & Changed
+- **Unified single-pass upscaling pipeline & PS-menu override fix:**
+  - Unified internal render resolution calculation across the Avalonia GUI (`KytyBridge.ResolveUpscalingDimensions`), `selector-relocated.sh`, startup render-preset generators (`kyty-render-preset --output`, title preset plans), and `nativeUpscaler.cpp` so every preset (`Native AA` through `Ultra Performance`) scales directly from the chosen **Upscaler output resolution** (`3840×2160`, `3200×1800`, `2560×1440`, or `1920×1080`, or `Display / window resolution` when set to Match display) into one single `Render → Output` pass (e.g., `4K Performance` = `1920×1080 → 3840×2160`, `1440p Performance` = `1280×720 → 2560×1440`).
+  - Fixed `gameMenu.cpp` (`SaveMenuChoice`) so toggling Frame Generation in the PS-button menu no longer writes an unintended `"upscaler":"game"` entry into `.menu.json` that silently forced subsequent launches back to Game TAA; added an explicit amber banner and one-click **Clear in-game PS menu override** control plus a live `Render → Output` pipeline readout in the launcher UI.
+  - When **Game** upscaler is selected, the chosen output resolution now configures the window size directly instead of forcing `3840×2160`.
+- **ASTRO BOT (`PPSA21567`) performance regression & out-of-the-box defaults:**
+  - Removed the stale `KYTY_LOD_STATS_MODE=banks` override from `selector-relocated.sh` that triggered CPU `scan_lod_banks()` on every draw/dispatch after Dec-1 `d2fca03cb`, restoring `kyty-lodhw` hardware LOD reports and lifting in-level FPS from ~25–29 FPS (`p95 64–71 ms`) to **48.7–57.3 FPS (`p95 17.7–24.0 ms`)** with zero faults.
+  - Fixed ASTRO BOT fixed-4K template handling when `upscale_output=2560x1440` is selected (preventing `HLX_SERVER exit frames=0`).
+  - Changed ASTRO BOT (`beta/title-defaults/PPSA21567.json`) out-of-the-box defaults to **HLX FSR 4 Quality (1440p → 4K)** with **Frame Generation Off** (stop forcing FSR 3 FG under `framegen=auto`).
+- **Lazy-init 32 MiB shader patch arena (`nativeShaderPatches.cpp`):**
+  - Defers allocating and pinning the 32 MiB `BindOwnBuffer` patch arena until a title actually patches a shader (`0 MiB` pinned for titles with 0 patched shaders such as ASTRO BOT; immediate 32 MiB allocation preserved for SAROS/Yōtei).
+- **Dedicated PS5 Gaming Mode fixed-refresh default & VRR/FSR 3 FG coexistence:**
+  - Defaulted `ps5-minimal-compositor` (Dedicated PS5 Gaming Mode) to fixed-refresh Gamescope DRM (`--adaptive-sync` is now opt-in via CLI flag or `/etc/ps5-minimal/compositor.conf` / `~/.config/KytyPS5-Beta/gaming-mode.conf`, alongside opt-in `--force-composition` and `--disable-layers`) to avoid display re-sync blanking on input events (#8).
+  - Automatically pause Kyty VRR pacing (`Vrr::SetFrameGenPaused(true)`) during dynamic FSR 3.1 frame generation (`Fsr3Dynamic`) while keeping Gamescope VRR active during standard 2× FSR 3 FG so sub-30 FPS dips do not snap to 20/15 FPS fixed-60 Hz vblank cliffs; forward explicit `KYTY_VRR=0|1` overrides through `selector-relocated.sh` (#3).
+  - Cached static sysfs topology and skipped raw Cyan Skillfish SMU reads (`pp_dpm_sclk`, `amdgpu` hwmon) when `fix-freq=false` in `hostStats.cpp`, and raised default `KYTY_ACM_CACHE_IDLE_S` from 30 s to 180 s (retaining the 256 MiB cap) to avoid 30-second reverb cache `munmap`/`mmap` churn.
+- **AudioOut2 / DualSense speaker & ACM fixes, CrashDiagnostics exit-65 classification, and Decky metadata sync:**
+  - Ported `AudioOut2PortGetState` controller-output routing (pad speaker/vibration/voice/aux), DualSense left-to-right mono speaker mirror, and ACM FFT block-0 LRU cap (#7).
+  - Fixed `CrashDiagnostics.cs` to classify Kyty fatal exit-65 (`Common::DbgReport` / `std::_Exit(321)`) host exceptions and unresolved imports ahead of `missing_path` (#5).
+  - Synchronized `decky-plugin/package.json` and `decky-plugin/plugin.json` versions with release metadata and added reproducible `beta/packaging/package-decky-plugin.py` (#6).
+- **AutoTune ASTRO BOT fixed-4K template guard:**
+  - Prevented `AutoTune` from recommending `upscale_output=2560x1440` on `PPSA21567` (ASTRO BOT's fixed render templates target 4K output).
+- **Upstream Superkeka / MastaG fixes integrated:**
+  - Linux 7.3 `bc250-amdgpu` patch compatibility (`bc250_signal_slots`), PlayGo missing chunk list fix, audio thread CPU isolation (`GuestRtDeviceMask`), external userptr `mlock2(..., MLOCK_ONFAULT)` (`KYTY_NATIVE_GPU_MLOCK_EXTERNAL=0` opt-out), SAROS opt-in `KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP` & `KYTY_NATIVE_GPU_ATOMIC_ALIGN` (`beta/title-defaults/PPSA07631.json`, OFF by default), MastaG `NativePatchedShaderHash` (`3ed898928`, prevents guest-read retry stalls on patched shaders in `nativeUpscaler`), Superkeka `#60` AVX2+FMA FFT/MAC acceleration for ACM convolution reverb + `AcmPages` mmap & 180 s idle sweep, and ZArchive fast-KYL4 integer-overflow guard.
+
+## [0.1.1] - 2026-12-06
+
+### Added
+- **Per-game zswap shrinker control (`Auto` / `Enabled` / `Disabled`):**
+  - Persistent per-game launcher setting with live host and helper status reporting in the UI and `--doctor --json`.
+  - Narrowly scoped, opt-in privileged helper (`kyty-zswap-helper`) and lease client (`kyty-zswap-lease`) installed via `--install-zswap-helper` and removed via `--uninstall-zswap-helper`.
+  - Global lease management across GUI, Steam, and direct launch paths with exact previous-value restoration on normal exit, crash, failed launch, or helper restart; graceful fallback when zswap or the helper is unavailable.
+  - Default `Auto` policy enables the shrinker for Ghost of Yōtei (`PPSA26344`) and Demon's Souls (`PPSA01341`), disables it for GTA VI (`PPSA38500`), and leaves the host policy unchanged for other titles.
+- **Developer settings controls and kernel capability probes:**
+  - Exposed CPU scheduling (`KYTY_THREAD_LAYOUT`, opt-in `KYTY_THREAD_RT`), AMM deferred VA sync batching (`KYTY_AMM_VA_BATCH`, `KYTY_AMM_U1`), GPU memory management (`KYTY_AMM_DEMOTE`, `KYTY_AMM_RESIDENT_PACK`, `KYTY_NATIVE_GPU_KEPT_REMAP`), and per-title PlayGo (`playgo`) in Developer Settings.
+  - Added live **Huge PDE remainder (patch 0040/0039)** and **Zswap shrinker** rows to the Developer Kernel Capabilities view.
+- **Bundled executable-verified cheats and patches:**
+  - Included version- and SHA-256-verified cheat files (all entries initially off) for Demon's Souls (8), Marvel's Wolverine (12), ASTRO BOT (7), Ghost of Yōtei (11), and GTA VI (48, incorporating 12 additional verified entries from VI-Patch 1.9.4 with symmetric conflict metadata).
+  - Non-destructive update merging preserves user toggles/custom entries and backs up previous files to `_Patches/.backup`.
+- **Diagnostic and archive improvements:**
+  - `KYTY_LOG_OPEN` APR resolution, `stat`, and `ENOENT` diagnostics (from Superkeka `#53`).
+  - Pure-Python `_lz4_block` fallback alongside fast `liblz4` in `tools/upscaler-scan/kyty_upscaler_scan/gamefs.py` for KYL4 (`.lz4.zar`) archive metadata reading (from MastaG `ff208a4`).
+
+### Changed
+- **Faster HelixSR hand-off and wider consolidated backend coverage:**
+  - Early release and early start overlap GPU work with the optional MIT `hlx_server` helper (`KYTYPS5_HLX_EARLY=0` disables both).
+  - ASTRO BOT and Ghost of Yōtei now run HelixSR and native FSR 3.1 frame generation on the consolidated backend (`KYTYPS5_LEGACY_UPSCALER_BACKEND=1` restores 0.1.0 routing). Demon's Souls and Marvel's Wolverine keep their 0.1.0 compatibility backend defaults.
+- **AMM GTT reclamation and deferred VA sync batching (Superkeka `#61` + telemetry fix):**
+  - Unused 16 MiB automatic (AMM) GTT blocks are reclaimed back to sparse memfd holes under memory pressure, with resident packing and host RAM bounds.
+  - Consecutive AMM map records coalesce under fail-closed 2000 ms deferred DRM timeline syncobj waits (`KYTY_AMM_VA_BATCH=1` default, `KYTY_AMM_U1=1` selectable, K2 off).
+  - Fixed `KYTY_AMM_STATS` telemetry counter bypass in the `KYTY_AMM_VA_BATCH` path so real page-table wait, flush, and batch metrics are reported accurately.
+- **Automatic kernel huge-PDE detection with old-kernel fallback (MastaG `83ea9ef` + `0a77a67`):**
+  - Kept-part remap on split 2 MiB entries stays enabled on older kernels and is skipped automatically only when `/sys/module/amdgpu/parameters/bc250_prt_remainder_huge` is `Y`; explicit `KYTY_NATIVE_GPU_KEPT_REMAP=1|0` overrides are preserved.
+- **PS5 CPU thread layout with opt-in real-time priorities (Superkeka `68b5d8f` / `e150394` / `611075a`):**
+  - 16-CPU (`0-15`) host guard prevents invalid affinities on non-16-CPU hosts.
+  - `KYTY_THREAD_LAYOUT=1` enabled by default; `KYTY_THREAD_RT=0` (opt-in `=1`) based on measured frame-time, page-table wait, and GPU watchdog stability wins without requiring `ksoftirqd` FIFO 99 elevation.
+- **ACM audio and multichannel stereo fold-down (MastaG `b80e0b8` / `7a9d909` + Superkeka `23f827df` / `d61859794`):**
+  - Title-made ACM spectral filter decoding with record-time descriptor snapshots and bounded LRU caches (`max=256` on histories/filters/title-filters) plus eviction diagnostics.
+  - Fixed an upstream address-reuse misclassification bug in `g_acm_fft_slots` by tagging slots with `(block_size, acm_block_tag)` and a 1024-entry LRU cap.
+  - Multichannel-to-stereo ITU-R BS.775 fold-down keeping fronts intact (`KYTY_AUDIO_CHANNELS=2|6|8` override).
+- **Upstream stability fixes:**
+  - Gamepad remap no longer closes the game; eliminated 1-second SDL pad stalls; PS5 save-data sync export; POSIX `rename` export; startup CPU-time limit lift; built-in upscaler profile scoping; `KYTY_PLAYGO_HACK=1` support; ASTRO BOT elapsed-time fix; GTA VI focus/slow-motion `keep_taa_flag`.
+
+## [0.1.0] - 2026-12-03
+
+- Initial portable BC-250 release with consolidated parallel Zstd/KYL4 archive reader, controller-first Avalonia launcher, per-game graphics settings, native FSR 3.1 frame generation with version-checked corrections, optional HelixSR import/setup, and offline contributor tributes.

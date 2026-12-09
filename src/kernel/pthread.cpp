@@ -1,8 +1,12 @@
 #include "kernel/pthread.h"
+
+#include "diagnostics/criticalPath.h"
 #include "kernel/longWait.h"
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/deviceThread.h"
+#include "common/processLimits.h"
 #include "common/emulatorConfig.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
@@ -19,15 +23,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <thread>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -111,7 +118,10 @@ constexpr size_t   PTHREAD_STACK_INITIAL   = 0x200000;
 constexpr size_t   PTHREAD_STACK_EXTRA     = 0x100000;
 constexpr uint64_t PTHREAD_STACK_TOP       = 0x7efff8000ull;
 constexpr uint64_t PTHREAD_STACK_BOTTOM    = 0x0000040000ull;
-constexpr uint32_t SIGNAL_APC_POLL_MICROS  = 10000;
+// A guest wait's slice between looks for pending guest signals (Common::GuestWaitSliceMicros), read at first use.
+inline uint32_t SignalApcPollMicros() {
+	return Common::GuestWaitSliceMicros();
+}
 
 static constexpr KernelClockid KERNEL_CLOCK_REALTIME          = 0;
 static constexpr KernelClockid KERNEL_CLOCK_VIRTUAL           = 1;
@@ -522,6 +532,7 @@ struct PthreadPrivate {
 	int                   unique_id;
 	std::atomic_bool      detached;
 	std::atomic_bool      almost_done;
+	std::atomic_bool      signals_closed; // exiting: guest signal handlers would run on freed TLS
 	std::atomic_bool      free;
 	uint64_t              host_thread_id;
 	uintptr_t             guest_host_rbx;
@@ -629,7 +640,7 @@ void PthreadWakeForSignal(Pthread thread) {
 	}
 }
 
-void KernelDispatchPendingSignalForCurrentThread();
+void KernelPollPendingSignalsForCurrentThread();
 
 // FIFO and round robin, the only policies a title can set, with their priorities: a smaller number is
 // more important.
@@ -660,11 +671,11 @@ static void SchedulerBackoffOnce() {
 // A sleep is one absolute deadline, as on the PS5, whatever number of slices the signal polls cut it in.
 static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 	if (nanoseconds == 0) {
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 		return;
 	}
 
-	constexpr uint64_t poll_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
+	const uint64_t poll_nanos = static_cast<uint64_t>(SignalApcPollMicros()) * 1000ull;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 	constexpr uint64_t NANOS_PER_SEC = 1000000000ull;
 
@@ -678,14 +689,14 @@ static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 		const uint64_t target = std::min(deadline, current + poll_nanos);
 		const timespec until  = {.tv_sec = static_cast<time_t>(target / NANOS_PER_SEC), .tv_nsec = static_cast<long>(target % NANOS_PER_SEC)};
 		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr);
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 #else
 	while (nanoseconds > 0) {
 		const auto step = std::min<uint64_t>(nanoseconds, poll_nanos);
 		Common::Thread::SleepNano(step);
 		nanoseconds -= step;
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 #endif
 }
@@ -1202,6 +1213,7 @@ void PthreadInitSelfForMainThread() {
 	g_pthread_self->free            = false;
 	g_pthread_self->detached        = false;
 	g_pthread_self->almost_done     = false;
+	g_pthread_self->signals_closed  = false;
 	g_pthread_self->entry           = nullptr;
 	g_pthread_self->arg             = nullptr;
 
@@ -1213,6 +1225,7 @@ void PthreadInitSelfForMainThread() {
 #endif
 	g_pthread_self->host_thread_id = os_thread_id;
 	g_pthread_main                 = g_pthread_self;
+	Kyty::CriticalPath::RegisterThread(g_pthread_self->guest.thread_id, os_thread_id, g_pthread_self->name.c_str());
 	GuestRtRegister(g_pthread_self);
 	if (GuestRtOn()) {
 		ApplyGuestAffinity(pthread_self(), g_pthread_self->attr->affinity);
@@ -1268,7 +1281,9 @@ void Initialize() {
 
 	g_pthread_context->SetPthreadStaticObjects(new PthreadStaticObjects);
 	g_pthread_context->SetPthreadPool(new PthreadPool);
-	Common::CondVar::SetWaitPollCallback(KernelDispatchPendingSignalForCurrentThread);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Common::CondVar::SetWaitPollCallback(KernelPollPendingSignalsForCurrentThread);
+#endif
 
 	PthreadMutexattr  default_mutexattr  = nullptr;
 	PthreadRwlockattr default_rwlockattr = nullptr;
@@ -1346,7 +1361,7 @@ static bool LogThreads() {
 	return on;
 }
 
-// KYTY_THREAD_RT=1: guest threads get the classes the PS5 gives them, where every game thread is real
+// By default (KYTY_THREAD_RT=0 turns it off) guest threads get the classes the PS5 gives them, where every game thread is real
 // time: FIFO or round robin, a smaller priority number first, FIFO not sliced, with the CPU masks that only
 // work together with those priorities. A title's levels are ranked into the host's: 699 and 700 stay apart
 // as a linear map of 512 levels into 98 would not keep them. Guest threads keep to the 13 CPUs a title
@@ -1354,7 +1369,8 @@ static bool LogThreads() {
 // the PS5 keeps its last 3 CPUs for the system: a spinning job worker cannot starve the threads that serve
 // it, and a host thread started from a guest call neither stays real time nor keeps the guest's mask.
 //
-// It needs RLIMIT_RTPRIO of at least 98 or CAP_SYS_NICE, and is left off with a message otherwise. Round
+// It needs RLIMIT_RTPRIO of at least 98 or CAP_SYS_NICE, and is left off with a message otherwise (threads then run as
+// before, wherever the host puts them, unless KYTY_THREAD_LAYOUT asks for the layout alone). Round
 // robin slices 4 ms on the PS5 and 100 ms by default here: kernel.sched_rr_timeslice_ms=4 (root).
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 
@@ -1371,9 +1387,123 @@ struct GuestRtState {
 	std::vector<Pthread> threads;
 	uint64_t             guest_mask = 0;
 	cpu_set_t            host_cpus {};
+	bool                 priorities  = false; // KYTY_THREAD_RT: the PS5's priorities as real-time levels
+	bool                 title_masks = false; // the title's own masks, on host CPUs 0-15 only (68b5d8f)
 };
 
+// The CPUs the process may run on, as found at its start (superkeka 68b5d8f).
+struct HostCpus {
+	cpu_set_t set {};
+	int       count = 0;
+	int       last  = -1;    // the highest of them
+	bool      ps5   = false; // CPUs 0-15 all there, so guest CPU n can be host CPU n
+	char      list[160] {};  // as "0-5,8-13"
+};
+
+static const HostCpus& GetHostCpus() {
+	static const HostCpus cpus = [] {
+		HostCpus h;
+		if (sched_getaffinity(0, sizeof(h.set), &h.set) != 0) {
+			CPU_ZERO(&h.set);
+			std::snprintf(h.list, sizeof(h.list), "unknown (%s)", std::strerror(errno));
+			return h;
+		}
+		std::vector<int> v;
+		for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+			if (CPU_ISSET(cpu, &h.set)) {
+				v.push_back(cpu);
+			}
+		}
+		h.count = static_cast<int>(v.size());
+		h.last  = v.empty() ? -1 : v.back();
+		h.ps5   = true;
+		for (int cpu = 0; cpu < 16; cpu++) {
+			h.ps5 = h.ps5 && CPU_ISSET(cpu, &h.set);
+		}
+		std::string s;
+		for (size_t i = 0; i < v.size();) {
+			size_t j = i;
+			while (j + 1 < v.size() && v[j + 1] == v[j] + 1) {
+				j++;
+			}
+			s += (s.empty() ? "" : ",") + std::to_string(v[i]) + (j > i ? "-" + std::to_string(v[j]) : "");
+			i = j + 1;
+		}
+		std::snprintf(h.list, sizeof(h.list), "%s", s.c_str());
+		return h;
+	}();
+	return cpus;
+}
+
+// KYTY_THREAD_LAYOUT (superkeka e150394): PS5 CPU layout without requiring real-time priorities.
+// =1 (default): Kyty's own threads on last 3 CPUs (13-15), each title thread on its own mask (when CPUs 0-15 exist).
+// =host: Kyty's own threads on last 3 CPUs, title threads anywhere on the guest CPUs.
+// =0: off (no layout unless KYTY_THREAD_RT=1 enables it).
+static int GuestLayoutMode() {
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_THREAD_LAYOUT");
+		return v == nullptr || std::strcmp(v, "1") == 0 ? 1 : std::strcmp(v, "host") == 0 ? 2 : 0;
+	}();
+	return mode;
+}
+
 static GuestRtState g_guest_rt;
+
+// Kyty's threads named in KYTY_GUEST_CPU_THREADS (Common::Thread::GuestCpuThreadNames: the audio devices by default)
+// run on the guest CPUs instead (GuestRtDeviceMask): on the console that work is done by its own hardware, not on the
+// CPUs it keeps.
+static bool OnGuestCpus(uint64_t tid) {
+	static const std::vector<std::string> names = [] {
+		std::vector<std::string> v;
+		if (const char* e = Common::Thread::GuestCpuThreadNames(); e != nullptr) {
+			std::string s(e);
+			for (size_t i = 0; i <= s.size();) {
+				const size_t j = std::min(s.find(',', i), s.size());
+				if (j > i) {
+					v.push_back(s.substr(i, j - i));
+				}
+				i = j + 1;
+			}
+		}
+		return v;
+	}();
+	if (names.empty()) {
+		return false;
+	}
+	char path[64];
+	std::snprintf(path, sizeof(path), "/proc/self/task/%llu/comm", static_cast<unsigned long long>(tid));
+	char  comm[32] = {};
+	FILE* f        = std::fopen(path, "r");
+	if (f == nullptr) {
+		return false;
+	}
+	const bool got = std::fgets(comm, sizeof(comm), f) != nullptr;
+	std::fclose(f);
+	if (!got) {
+		return false;
+	}
+	comm[std::strcspn(comm, "\n")] = 0;
+	return std::find(names.begin(), names.end(), comm) != names.end();
+}
+
+// The guest CPUs left to the audio devices: all but those the title gives a single thread of its own. On the console
+// that work runs in its audio hardware, so such a thread has its CPU to itself (a title's main thread on CPU 12 for one);
+// here a device's real-time wakeups would take the time it cannot get on any other CPU. A device that runs real time
+// stays on the CPU it last ran on as long as only normal threads run there, so it is kept off rather than balanced off.
+// When that leaves fewer than 4 CPUs (a title pinning a worker to each), the devices keep all the guest CPUs.
+static uint64_t GuestRtDeviceMask() {
+	uint64_t owned = 0;
+	if (g_guest_rt.title_masks) {
+		for (auto* thread: g_guest_rt.threads) {
+			const uint64_t mask = thread->attr->affinity & g_guest_rt.guest_mask;
+			if (std::popcount(mask) == 1) {
+				owned |= mask;
+			}
+		}
+	}
+	const uint64_t devices = g_guest_rt.guest_mask & ~owned;
+	return std::popcount(devices) >= 4 ? devices : g_guest_rt.guest_mask;
+}
 
 static void GuestRtKeepHostThreadsOff() {
 	sched_setaffinity(0, sizeof(g_guest_rt.host_cpus), &g_guest_rt.host_cpus);
@@ -1382,6 +1512,14 @@ static void GuestRtKeepHostThreadsOff() {
 		{
 			// Held over the scan: a thread is either seen as a guest's here or sets its own mask after it.
 			std::lock_guard lock(g_guest_rt.m);
+			const uint64_t device_mask = GuestRtDeviceMask();
+			cpu_set_t      guest_cpus;
+			CPU_ZERO(&guest_cpus);
+			for (int cpu = 0; cpu < 64; cpu++) {
+				if ((device_mask >> cpu) & 1u) {
+					CPU_SET(cpu, &guest_cpus);
+				}
+			}
 			if (DIR* dir = opendir("/proc/self/task"); dir != nullptr) {
 				while (const auto* entry = readdir(dir)) {
 					const auto tid = static_cast<uint64_t>(std::strtoull(entry->d_name, nullptr, 10));
@@ -1389,7 +1527,11 @@ static void GuestRtKeepHostThreadsOff() {
 					                            [&](Pthread t) { return t->host_thread_id == tid; })) {
 						continue;
 					}
-					sched_setaffinity(static_cast<pid_t>(tid), sizeof(g_guest_rt.host_cpus), &g_guest_rt.host_cpus);
+					if (OnGuestCpus(tid)) {
+						sched_setaffinity(static_cast<pid_t>(tid), sizeof(guest_cpus), &guest_cpus);
+					} else {
+						sched_setaffinity(static_cast<pid_t>(tid), sizeof(g_guest_rt.host_cpus), &g_guest_rt.host_cpus);
+					}
 				}
 				closedir(dir);
 			}
@@ -1401,36 +1543,69 @@ static void GuestRtKeepHostThreadsOff() {
 static bool GuestRtOn() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_THREAD_RT");
-		if (v == nullptr || v[0] != '1') {
+		// Both Superkeka layout-only (KYTY_THREAD_RT=0, default) and MastaG RT (KYTY_THREAD_RT=1, opt-in) are selectable.
+		// Measured on 7.3.7-2.481: layout-only avoids RT starvation of ksoftirqd/kworker (524 ms AMM p99 spikes in GTA VI,
+		// 611 ms startup watchdog stalls in Ghost of Yotei) and outperforms both RT=1 and RT=1+ksoftirqd FIFO99.
+		bool            rt     = v != nullptr && v[0] == '1';
+		const int       layout = GuestLayoutMode();
+		if (!rt && layout == 0) {
 			return false;
 		}
-		const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-		if (cpus < 4 || cpus > 64) {
-			std::fprintf(stderr, "KYTY_THREAD_RT: left off with %ld CPUs\n", cpus);
+		const HostCpus& cpus = GetHostCpus();
+		if (cpus.count < 4 || cpus.last >= 64) {
+			std::fprintf(stderr, "KYTY_THREAD_RT/LAYOUT: left off with host CPUs %s\n", cpus.list);
 			return false;
 		}
-
-		// A worker that spins on a CPU of its own must not get SIGXCPU.
-		rlimit rttime {RLIM_INFINITY, RLIM_INFINITY};
-		setrlimit(RLIMIT_RTTIME, &rttime);
-
-		sched_param probe {};
-		probe.sched_priority = GUEST_RT_HOST_LEVELS;
-		if (sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &probe) != 0) {
-			std::fprintf(stderr, "KYTY_THREAD_RT: left off, no real time for this process: %s (RLIMIT_RTPRIO %d or CAP_SYS_NICE)\n",
-			             std::strerror(errno), GUEST_RT_HOST_LEVELS);
-			return false;
+		if (rt && !cpus.ps5) {
+			std::fprintf(stderr, "KYTY_THREAD_RT: left off with host CPUs %s (needs CPUs 0-15)\n", cpus.list);
+			rt = false;
+			if (layout == 0) {
+				return false;
+			}
 		}
-		probe.sched_priority = 0;
-		sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK, &probe);
 
-		const auto guest_cpus = std::min<uint64_t>(GUEST_RT_TITLE_CPUS, static_cast<uint64_t>(cpus) - 3);
-		g_guest_rt.guest_mask = (uint64_t {1} << guest_cpus) - 1;
+		// A worker that spins on a CPU of its own must not get SIGXCPU: with a real-time limit that cannot be lifted
+		// (logged there), no real-time priorities.
+		if (rt && !Common::Process::LiftCpuLimits()) {
+			if (layout == 0) {
+				return false;
+			}
+		} else if (rt) {
+			sched_param probe {};
+			probe.sched_priority = GUEST_RT_HOST_LEVELS;
+			if (sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &probe) != 0) {
+				std::fprintf(stderr, "KYTY_THREAD_RT: no real time for this process: %s (RLIMIT_RTPRIO %d or CAP_SYS_NICE)\n",
+				             std::strerror(errno), GUEST_RT_HOST_LEVELS);
+				if (layout == 0) {
+					return false;
+				}
+			} else {
+				g_guest_rt.priorities = true;
+				probe.sched_priority  = 0;
+				sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK, &probe);
+			}
+		}
+
+		std::vector<int> avail;
+		for (int cpu = 0; cpu <= cpus.last; cpu++) {
+			if (CPU_ISSET(cpu, &cpus.set)) {
+				avail.push_back(cpu);
+			}
+		}
+		const size_t guest_n = std::min<size_t>(GUEST_RT_TITLE_CPUS, avail.size() - 3);
+		g_guest_rt.guest_mask = 0;
+		for (size_t i = 0; i < guest_n; i++) {
+			g_guest_rt.guest_mask |= uint64_t {1} << static_cast<uint64_t>(avail[i]);
+		}
 		CPU_ZERO(&g_guest_rt.host_cpus);
-		for (long cpu = static_cast<long>(guest_cpus); cpu < cpus; cpu++) {
-			CPU_SET(cpu, &g_guest_rt.host_cpus);
+		for (size_t i = guest_n; i < avail.size(); i++) {
+			CPU_SET(avail[i], &g_guest_rt.host_cpus);
 		}
-		std::fprintf(stderr, "KYTY_THREAD_RT: guest CPUs 0x%llx of %ld\n", static_cast<unsigned long long>(g_guest_rt.guest_mask), cpus);
+		g_guest_rt.title_masks = cpus.ps5 && layout != 2;
+		std::fprintf(stderr, "KYTY_THREAD_RT/LAYOUT: guest CPUs 0x%llx of %d (%s), Kyty threads on the rest, %s, %s\n",
+		             static_cast<unsigned long long>(g_guest_rt.guest_mask), cpus.count, cpus.list,
+		             g_guest_rt.priorities ? "real-time priorities" : "no real-time priorities",
+		             g_guest_rt.title_masks ? "title threads on their own masks" : "title threads anywhere on the guest CPUs");
 		std::thread(GuestRtKeepHostThreadsOff).detach();
 		return true;
 	}();
@@ -1438,6 +1613,9 @@ static bool GuestRtOn() {
 }
 
 static void GuestRtApply(Pthread thread) {
+	if (!g_guest_rt.priorities) {
+		return; // KYTY_THREAD_LAYOUT alone: the CPUs, not the priorities
+	}
 	const int  boost    = thread->rt_boost.load(std::memory_order_relaxed);
 	const int  priority = boost != 0 ? boost : thread->attr->guest_priority;
 	const auto index    = static_cast<int>(std::distance(g_guest_rt.levels.begin(), g_guest_rt.levels.lower_bound(priority)));
@@ -1542,18 +1720,18 @@ static void ApplyGuestAffinity(pthread_t p, KernelCpumask mask) {
 		const char* v = std::getenv("KYTY_THREAD_AFFINITY");
 		return v != nullptr && v[0] == '1';
 	}();
-	static const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
 	if (GuestRtOn()) {
 		const auto usable = mask & g_guest_rt.guest_mask;
-		mask              = usable != 0 ? usable : g_guest_rt.guest_mask;
+		mask              = usable != 0 && g_guest_rt.title_masks ? usable : g_guest_rt.guest_mask;
 	} else if (!on || mask == 0) {
 		return;
 	}
 	cpu_set_t set;
 	CPU_ZERO(&set);
 	int n = 0;
-	for (long i = 0; i < 64 && i < cpus && i < CPU_SETSIZE; i++) {
-		if (((mask >> static_cast<uint64_t>(i)) & 1u) != 0) {
+	const HostCpus& host = GetHostCpus();
+	for (int i = 0; i < 64 && i <= host.last && i < CPU_SETSIZE; i++) {
+		if (((mask >> static_cast<uint64_t>(i)) & 1u) != 0 && CPU_ISSET(i, &host.set)) {
 			CPU_SET(i, &set);
 			n++;
 		}
@@ -1738,10 +1916,10 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 			break;
 		}
 		waiter.cv.wait_until(lock, std::min(deadline, now +
-		    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		    std::chrono::microseconds(SignalApcPollMicros())));
 		if (mutex->owner != self) {
 			lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			lock.lock();
 		}
 	}
@@ -1962,6 +2140,7 @@ Pthread PthreadPool::Create() {
 	ret->free        = false;
 	ret->detached    = false;
 	ret->almost_done = false;
+	ret->signals_closed = false;
 	ret->attr        = nullptr;
 
 	m_threads.push_back(ret);
@@ -2184,6 +2363,7 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 }
 
 int KYTY_SYSV_ABI PthreadMutexLock(PthreadMutex* mutex) {
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Mutex);
 	LongWait long_wait("mutex_lock", mutex, __builtin_return_address(0));
 	// PRINT_NAME();
 
@@ -2225,6 +2405,7 @@ int KYTY_SYSV_ABI PthreadMutexTrylock(PthreadMutex* mutex) {
 
 	EXIT_NOT_IMPLEMENTED(*mutex == nullptr);
 
+	Kyty::CriticalPath::NotePoll(Kyty::CriticalPath::Wait::Mutex);
 	int result = NativeMutexTrylock(*mutex);
 
 	// LOGF("\tmutex trylock: %s, %d\n", (*mutex)->name.c_str(), result);
@@ -2252,6 +2433,7 @@ int KYTY_SYSV_ABI PthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec
 
 	EXIT_NOT_IMPLEMENTED(*mutex == nullptr);
 
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Mutex);
 	int result = NativeMutexLock(*mutex, &usec);
 
 	switch (result) {
@@ -2852,17 +3034,17 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				}
 
 				const auto remaining = deadline - now;
-				const auto poll = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+				const auto poll = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 				                       ? remaining
 				                       : std::chrono::steady_clock::duration(
-				                             std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+				                             std::chrono::microseconds(SignalApcPollMicros())));
 				rwlock->cv.wait_for(lock, poll);
 			} else {
-				rwlock->cv.wait_for(lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
+				rwlock->cv.wait_for(lock, std::chrono::microseconds(SignalApcPollMicros()));
 			}
 		}
 
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 }
 
@@ -3298,6 +3480,7 @@ int KYTY_SYSV_ABI PthreadCondSignalto(PthreadCond* cond, Pthread thread) {
 
 int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
                                        KernelUseconds usec) {
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Condvar);
 	LongWait long_wait("cond_timedwait", cond, __builtin_return_address(0), usec);
 	// PRINT_NAME();
 
@@ -3347,15 +3530,15 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 			}
 
 			const auto remaining = deadline - now;
-			const auto poll      = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+			const auto poll      = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 			                            ? remaining
 			                            : std::chrono::steady_clock::duration(
-			                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+			                                  std::chrono::microseconds(SignalApcPollMicros())));
 			thread->cond_cv.wait_for(cond_lock, poll);
 
 			if (!ready()) {
 				cond_lock.unlock();
-				KernelDispatchPendingSignalForCurrentThread();
+				KernelPollPendingSignalsForCurrentThread();
 				cond_lock.lock();
 			}
 		}
@@ -3383,6 +3566,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 
 int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex,
                                           const KernelTimespec* abstime) {
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Condvar);
 	LongWait long_wait("cond_timedwait_abs", cond, __builtin_return_address(0));
 	// PRINT_NAME();
 
@@ -3433,15 +3617,15 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		}
 
 		const auto remaining = deadline - now;
-		const auto poll      = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+		const auto poll      = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 		                            ? remaining
 		                            : std::chrono::steady_clock::duration(
-		                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		                                  std::chrono::microseconds(SignalApcPollMicros())));
 		thread->cond_cv.wait_for(cond_lock, poll);
 
 		if (!ready()) {
 			cond_lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			cond_lock.lock();
 		}
 	}
@@ -3465,6 +3649,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 }
 
 int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Condvar);
 	LongWait long_wait("cond_wait", cond, __builtin_return_address(0));
 	PRINT_NAME();
 
@@ -3504,10 +3689,10 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
 	while (!ready()) {
-		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
+		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SignalApcPollMicros()));
 		if (!ready()) {
 			cond_lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			cond_lock.lock();
 		}
 	}
@@ -3580,7 +3765,7 @@ bool PthreadHasAnyPendingSignal(Pthread thread) {
 }
 
 bool PthreadTakePendingSignal(Pthread thread, int signum) {
-	if (thread == nullptr || signum < 0 || signum >= 64) {
+	if (thread == nullptr || thread->signals_closed.load(std::memory_order_acquire) || signum < 0 || signum >= 64) {
 		return false;
 	}
 
@@ -3617,6 +3802,7 @@ int PthreadGetCurrentPriorityForKernel() {
 }
 
 static void CleanupThread(void* arg) {
+	Kyty::CriticalPath::ExitThread();
 	auto* thread = static_cast<Pthread>(arg);
 
 	LibcInternalExt::RunThreadAtexitDestructors();
@@ -3629,6 +3815,8 @@ static void CleanupThread(void* arg) {
 
 	DestructPthreadSpecific();
 
+	// Guest signal handlers stop here: they would run on freed TLS.
+	thread->signals_closed = true;
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	rt->DeleteTlss(thread->unique_id);
 
@@ -3665,7 +3853,16 @@ static void* RunThread(void* arg) {
 	os_thread_id = GetHostThreadId();
 #endif
 	thread->host_thread_id = os_thread_id;
+	Kyty::CriticalPath::RegisterThread(thread->guest.thread_id, os_thread_id, thread->name.c_str());
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	{
+		// A thread created inside a guest signal handler starts with the dispatch signal blocked; its waits no
+		// longer poll for pending signals, so it must take the host signal.
+		sigset_t dispatch_signal;
+		sigemptyset(&dispatch_signal);
+		sigaddset(&dispatch_signal, Common::HostException::GuestSignalDispatchSignal());
+		pthread_sigmask(SIG_UNBLOCK, &dispatch_signal, nullptr);
+	}
 	if (!thread->name.empty()) {
 #if defined(__APPLE__)
 		pthread_setname_np(thread->name.substr(0, 63).c_str());
@@ -3757,6 +3954,7 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->arg             = arg;
 		created_thread->guest.thread_id = ++g_pthread_thread_id;
 		created_thread->almost_done     = false;
+		created_thread->signals_closed  = false;
 		created_thread->detached        = created_thread->attr->detached;
 		created_thread->unique_id       = -1;
 
@@ -3828,8 +4026,10 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 
 	if (result == 0) {
 		FreeGuestStack(thread->attr);
+		thread->pending_signal_mask.store(0, std::memory_order_relaxed); // signals the exiting thread did not take
 
 		thread->almost_done = false;
+		thread->signals_closed = false;
 		thread->free        = true;
 	}
 
@@ -4131,6 +4331,7 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 		             thread->guest.thread_id, name, thread->attr->guest_priority, static_cast<unsigned long long>(thread->attr->affinity));
 	}
 	thread->name = std::string(name);
+	Kyty::CriticalPath::ThreadName(thread->guest.thread_id, thread->host_thread_id, thread->name.c_str());
 
 	return OK;
 }
@@ -4359,6 +4560,7 @@ void KYTY_SYSV_ABI KernelSetThreadDtors(thread_dtors_func_t dtors) {
 }
 
 int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Sleep);
 	LongWait long_wait("usleep", nullptr, __builtin_return_address(0), microseconds);
 	SleepMicroWithSignalPoll(microseconds);
 	return OK;
@@ -4370,6 +4572,7 @@ unsigned int KYTY_SYSV_ABI KernelSleep(unsigned int seconds) {
 }
 
 int KYTY_SYSV_ABI KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rmtp) {
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Sleep);
 	LongWait long_wait("nanosleep", nullptr, __builtin_return_address(0));
 	if (rqtp == nullptr) {
 		return KERNEL_ERROR_EFAULT;
@@ -4507,10 +4710,10 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 					once->state = PTHREAD_ONCE_WAIT;
 					while (once->state == PTHREAD_ONCE_WAIT) {
 						g_pthread_once_cv.wait_for(
-						    lock, std::chrono::microseconds(LibKernel::SIGNAL_APC_POLL_MICROS));
+						    lock, std::chrono::microseconds(LibKernel::SignalApcPollMicros()));
 						if (once->state == PTHREAD_ONCE_WAIT) {
 							lock.unlock();
-							LibKernel::KernelDispatchPendingSignalForCurrentThread();
+							LibKernel::KernelPollPendingSignalsForCurrentThread();
 							lock.lock();
 						}
 					}

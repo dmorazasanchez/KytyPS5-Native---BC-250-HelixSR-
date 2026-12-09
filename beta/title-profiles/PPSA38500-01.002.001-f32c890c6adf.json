@@ -1,0 +1,425 @@
+{
+  "schema": "kyty-upscaler-profile",
+  "schema_version": 2,
+  "scanner_version": "1.1.0",
+  "scanned_at": "2026-11-25T23:28:04+00:00",
+  "game_executed": false,
+  "gpu_used": false,
+  "game": {
+    "title_id": "PPSA38500",
+    "version": "01.002.001",
+    "name": "Grand Theft Auto VI",
+    "sha256": "f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772",
+    "executable_bytes": "0xba7f01a",
+    "attribute3": "0xa400050",
+    "ps5_pro_enhanced": true
+  },
+  "imports": {
+    "count": 736,
+    "libraries": [
+      "libSceAcm",
+      "libSceAgc",
+      "libSceAgcDriver",
+      "libSceAjm",
+      "libSceAmpr",
+      "libSceAppContent",
+      "libSceAudioOut",
+      "libSceAudioOut2",
+      "libSceAvPlayer",
+      "libSceCommonDialog",
+      "libSceContentDelete",
+      "libSceContentExport",
+      "libSceContentSearch",
+      "libSceCoredump",
+      "libSceFont",
+      "libSceGameLiveStreaming",
+      "libSceHttp",
+      "libSceHttp2",
+      "libSceIme",
+      "libSceImeDialog",
+      "libSceJson2",
+      "libSceMsgDialog.native",
+      "libSceNet",
+      "libSceNetCtl",
+      "libSceNpAuth",
+      "libSceNpCommerce",
+      "libSceNpCppWebApi",
+      "libSceNpEntitlementAccess",
+      "libSceNpGameIntent",
+      "libSceNpManager",
+      "libSceNpTrophy2",
+      "libSceNpUniversalDataSystem",
+      "libSceNpWebApi2",
+      "libScePad",
+      "libScePlayGo",
+      "libScePosix",
+      "libScePsml_mfsr2",
+      "libSceRandom",
+      "libSceRtc",
+      "libSceSaveDataDialog.native",
+      "libSceSaveData_native",
+      "libSceShare",
+      "libSceSharePlay",
+      "libSceSigninDialog",
+      "libSceSsl",
+      "libSceSysmodule",
+      "libSceSystemService",
+      "libSceTextToSpeech2",
+      "libSceUserService",
+      "libSceVideoOut",
+      "libSceVoice",
+      "libSceWebBrowserDialog",
+      "libc",
+      "libkernel"
+    ]
+  },
+  "psml": {
+    "libraries": [
+      "libScePsml_mfsr2"
+    ],
+    "other_imports": {},
+    "unknown_imports": [
+      "0GAw7SmkwII",
+      "1ic5q-kdOsc",
+      "5z2gBlqxJ+0",
+      "Kyy1baXgaVU",
+      "ZLL31lzzxr4",
+      "gMduXCLYrNg",
+      "m9JLPc3wOQw",
+      "o+NM86gEwFE"
+    ]
+  },
+  "fidelityfx": {
+    "components": {},
+    "frame_interpolation_in_game": false
+  },
+  "routes": [
+    {
+      "family": "psml",
+      "abi": "psml_mfsr2",
+      "abi_source": "AnyPS5 reverse-engineered Api.hpp via the Stage 2 registry (no real dispatch captured yet)",
+      "entry": {
+        "kind": "import",
+        "nid": "lrJwpLjKXRc",
+        "library": "libScePsml_mfsr2",
+        "module": "libScePsml",
+        "got_rva": "0xa3eb368",
+        "plt_rvas": [
+          "0x8f68b60"
+        ]
+      },
+      "runtime_hook": "kyty_hle_import",
+      "mode_requirement": "ps5_pro",
+      "callsites": [
+        {
+          "chain": [
+            {
+              "function_rva": "0x43875a0",
+              "call_rva": "0x438764a",
+              "callee_rva": "0x8f68b60",
+              "passes": "rdx"
+            },
+            {
+              "function_rva": "0x62e6c60",
+              "call_rva": "0x62e7180",
+              "callee_rva": "0x43875a0"
+            }
+          ],
+          "game_function_rva": "0x62e6c60",
+          "game_call_rva": "0x62e7180",
+          "parameter_value": "address",
+          "parameter_block": {
+            "kind": "stack",
+            "frame_register": "rbp",
+            "frame_offset": -176,
+            "function_rva": "0x62e6c60",
+            "frame_offset_hex": "-0xb0"
+          },
+          "resources": {
+            "output": {
+              "slot": 0,
+              "parameter_offset": "0x0",
+              "store_rvas": [
+                "0x62e6eee"
+              ],
+              "stored_from_register": true,
+              "source": "rax"
+            },
+            "color": {
+              "slot": 1,
+              "parameter_offset": "0x8",
+              "store_rvas": [
+                "0x62e6edb"
+              ],
+              "stored_from_register": true,
+              "source": "rsi"
+            },
+            "motion_vectors": {
+              "slot": 2,
+              "parameter_offset": "0x10",
+              "store_rvas": [
+                "0x62e6f05"
+              ],
+              "stored_from_register": true,
+              "source": "rax"
+            },
+            "depth": {
+              "slot": 3,
+              "parameter_offset": "0x18",
+              "store_rvas": [
+                "0x62e6f1c"
+              ],
+              "stored_from_register": true,
+              "source": "rax"
+            },
+            "exposure": {
+              "slot": 4,
+              "parameter_offset": "0x20",
+              "store_rvas": [
+                "0x62e6f34"
+              ],
+              "stored_from_register": true,
+              "source": "rdx"
+            }
+          },
+          "fields": {
+            "pre_exposure": {
+              "parameter_offset": "0x30",
+              "bytes": 4,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6e9d",
+                "0x62e7007"
+              ]
+            },
+            "render_rect": {
+              "parameter_offset": "0x34",
+              "bytes": 16,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6ea4",
+                "0x62e6f4a"
+              ]
+            },
+            "jitter": {
+              "parameter_offset": "0x44",
+              "bytes": 8,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6f9b",
+                "0x62e6fb0"
+              ]
+            },
+            "motion_vector_scale": {
+              "parameter_offset": "0x4c",
+              "bytes": 8,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6eb6"
+              ]
+            },
+            "motion_vector_offset": {
+              "parameter_offset": "0x54",
+              "bytes": 8,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6fc7"
+              ]
+            },
+            "depth_range": {
+              "parameter_offset": "0x5c",
+              "bytes": 8,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6ebf",
+                "0x62e7012"
+              ]
+            },
+            "reset": {
+              "parameter_offset": "0x64",
+              "bytes": 1,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6ebf",
+                "0x62e7027"
+              ]
+            },
+            "option_flags": {
+              "parameter_offset": "0x68",
+              "bytes": 4,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6ebf",
+                "0x62e6fc0"
+              ]
+            },
+            "sharpness": {
+              "parameter_offset": "0x6c",
+              "bytes": 4,
+              "stored": true,
+              "store_rvas": [
+                "0x62e6ec4"
+              ]
+            }
+          },
+          "checks": [],
+          "discriminator_conflicts": [],
+          "store_count": 20
+        }
+      ],
+      "checks": [
+        {
+          "check": "game code calls the dispatch import (through wrappers)",
+          "ok": true,
+          "detail": "1 call path(s)"
+        },
+        {
+          "check": "required resource slots written from registers (output, color, motion_vectors, depth)",
+          "ok": true
+        },
+        {
+          "check": "temporal fields written at this ABI's offsets",
+          "ok": true
+        },
+        {
+          "check": "no stores at another revision's distinguishing offsets",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "state": "static_layout_verified",
+      "primary_callsite": "0x62e7180",
+      "id": "psml:psml_mfsr2",
+      "emulator_support": "not_implemented"
+    }
+  ],
+  "selected_route": "taa",
+  "capabilities": {
+    "upscaler": {
+      "state": "identified",
+      "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
+    },
+    "frame_generation": {
+      "state": "identified",
+      "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
+    },
+    "render_presets": {
+      "state": "unavailable",
+      "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
+    }
+  },
+  "runtime": {
+    "adapter": "taa_static_v1",
+    "sha256": "f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772",
+    "taa": {
+      "shader_hash": "be611ec637b50b49",
+      "color": [
+        2,
+        208
+      ],
+      "depth": [
+        2,
+        112
+      ],
+      "motion": [
+        2,
+        304
+      ],
+      "output": [
+        2,
+        624
+      ],
+      "keep_taa_flag": [
+        2,
+        664,
+        72
+      ],
+      "history": [
+        [
+          2,
+          432
+        ]
+      ],
+      "formats": {
+        "color": 71,
+        "depth": 22,
+        "motion": 29,
+        "output": 71
+      },
+      "constants": {
+        "buffers": [
+          [
+            0,
+            64
+          ],
+          [
+            0,
+            112
+          ],
+          [
+            2,
+            0
+          ]
+        ],
+        "tables": [
+          [
+            2,
+            664
+          ],
+          [
+            2,
+            656
+          ]
+        ],
+        "buffer_bytes": 8192
+      },
+      "calibrate": [
+        "jitter",
+        "motion_vectors",
+        "output_scale",
+        "depth_convention"
+      ],
+      "startup_render_presets": {
+        "patch": "PPSA38500-render-<preset>.json",
+        "code_rva": "0x62eadc0",
+        "note": "base PS5 renderer: 0x62eadc0 stores the render scale pair (0.667) at this+0x90; 0x62eade0 = output x clamp(scale, 0.2, 1). 0x62e6b90 is the PSSR backend (not used on base PS5: verified 11-27, its table patch left 2560x1440).",
+        "levels": {
+          "quality": 10,
+          "performance": 15
+        }
+      },
+      "upscale_composite": {
+        "kind": "table_bicubic_v1",
+        "shader_hash": "ff9ad6962ce37a33",
+        "table_ud": 2,
+        "table_bytes": 40,
+        "scene_offset": 0,
+        "constants_pointer": 32,
+        "constants_bytes": 208,
+        "scene_format": 50,
+        "display_referred": true,
+        "draw_counts": [
+          3
+        ],
+        "hdr": {
+          "shader_hash": "72d4117c259f8461",
+          "scene_format": 36,
+          "display_referred": false,
+          "note": "MastaG/Vad HDR composite; experimental, requires real HDR validation."
+        }
+      },
+      "notes": "Grand Theft Auto VI base PS5 2026-11-27 (Claude, from the 11-26 pass captures): TAA be611ec637b50b49 (CS 320x180 x 8x8 at 2560x1440): jittered RGBA16F colour [2,208], Z32F depth read as R32F [2,112], RG16F motion [2,304], RGBA16F history ping-pong read [2,432] / written [2,528] (only the TAA reads it), 1x1 RGBA32F exposure [2,272], resolved RGBA16F output [2,624] (read by ~15 post passes). Post runs at render size into a 2_10_10_10 UNORM scene; the final composite ff9ad6962ce37a33 (3-vertex draw, PS) stretches it to the 3840x2160 8_8_8_8 display with a 5-tap bicubic + blue-noise dither: scene T# at *(ud2:3)+0, constants pointer at +0x20 (source w,h floats at +0/+4, 1/output at +0x18, dither at +0xbc). UI: 26e0b7e0 into a 4K RGBA8 layer, then 7cc7d702 blends it onto the display. Render size: eboot 0x62e6b90 scales the 4K output by {0.769,0.667,0.588,0.5}[mode-1] (rodata 0x9ab8c20); base PS5 1440p = 0.667 (assumed, Performance patch tests it).",
+      "jitter_from_image": true,
+      "guide_lines": 1440,
+      "hudless": {
+        "composite_shader_hash": "ff9ad6962ce37a33",
+        "scene": [
+          2,
+          0
+        ],
+        "encoding": "rgba8_composite",
+        "note": "HLX's 4K output, saved at the upscale composite (TakeComposite) as the 8_8_8_8 display holds it; GTA VI's UI is drawn into its own 4K RGBA8 layer (26e0b7e0) and blended on afterwards (7cc7d702)."
+      }
+    }
+  }
+}

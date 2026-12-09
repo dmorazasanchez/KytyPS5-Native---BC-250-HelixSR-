@@ -105,6 +105,7 @@ void Initialize() {
 	// The GPU order of the flip releases so far, for the WaitUntilSafeForRendering pads of a native
 	// command buffer's CPU tail (the flips whose release ran before the wait hold its buffer).
 	NativeGpu::ShadowSetEopFlipOrderHost([] { return g_renderer->GetVideoOut().EopFlipOrder(); });
+	NativeGpu::ShadowSetFlipAheadHost([](uint32_t ctx) { return g_renderer->GetGpu().SubmitEopFlipAhead(ctx); });
 	// Native driver module startup reserves its DMEM before the guest can allocate it.
 	EXIT_IF(Gen5Driver::Initialize() != OK);
 	ShaderInit();
@@ -4881,6 +4882,39 @@ uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadComplete(CommandBuffer* buf, uint32_t s
 	return agc_set_workload_complete(buf, true, stream_id, workload_id);
 }
 
+// The zero-mask marker ends attribution of subsequent commands to this stream.
+// Outstanding workloads retain their bits until their completion commands run.
+static uint32_t* agc_set_workload_stream_inactive(CommandBuffer* buf, bool acb, uint32_t stream_id) {
+	if (buf == nullptr || stream_id < WORKLOAD_STREAM_MIN_ID || stream_id > WORKLOAD_STREAM_MAX_ID ||
+	    !workload_stream_registered(stream_id)) {
+		return nullptr;
+	}
+	constexpr uint32_t payload[2] = {0, 0};
+	auto* cmd = buf->AllocateDW(agc_marker_payload_size_dw(2));
+	if (cmd != nullptr) {
+		agc_write_marker(cmd, acb, AGC_WORKLOADS_ACTIVE_TAG | stream_id, payload, 2);
+	}
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id) {
+	return agc_set_workload_stream_inactive(buf, false, stream_id);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id) {
+	return agc_set_workload_stream_inactive(buf, true, stream_id);
+}
+
+#if defined(KYTY_AGC_WORKLOAD_CONTRACT_TEST)
+// Construct a real command buffer without starting the GPU or duplicating its layout.
+bool AgcTestWorkloadStreamInactive(decltype(&AgcDcbSetWorkloadStreamInactive) func, uint32_t stream_id,
+                                  uint32_t* words, uint32_t capacity, uint32_t emitted) {
+	CommandBuffer buf {words, words + capacity, words, words + capacity, nullptr, nullptr, 0};
+	return func(&buf, stream_id) == (emitted == 0 ? nullptr : words) &&
+	       buf.cursor_up == words + emitted && buf.cursor_down == words + capacity;
+}
+#endif
+
 // ATOMIC_MEM as libSceAgc writes it: the DCB form also takes the engine (bits 31:30), the loop
 // interval is in units of 64 clocks, at most 0xfff.
 static uint32_t* agc_atomic_mem(CommandBuffer* buf, uint32_t engine, uint8_t op, uint8_t command,
@@ -6061,8 +6095,8 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords, uint32_t queue = 
 		// runs after the DCB's GPU work, when the title may already have requested the next flips: its
 		// waits for a flip count only the requests made before this submission.
 		const uint64_t flip_watermark = g_renderer->GetVideoOut().NextFlipRequestId();
-		Libs::Graphics::NativeGpu::ShadowEnqueue(dcb, size_in_dwords, queue, [flip_watermark](std::span<const uint32_t> commands) {
-			g_renderer->GetGpu().Submit(commands, flip_watermark);
+		Libs::Graphics::NativeGpu::ShadowEnqueue(dcb, size_in_dwords, queue, [flip_watermark, dcb](std::span<const uint32_t> commands) {
+			g_renderer->GetGpu().Submit(commands, flip_watermark, commands.data() != dcb);
 		});
 		return;
 	}
@@ -6187,9 +6221,9 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 
 	EXIT_IF(g_renderer == nullptr);
 	if (Libs::Graphics::NativeGpu::ShadowThreaded()) {
-		Libs::Graphics::NativeGpu::ShadowEnqueue(acb, size_in_dwords, queue, [queue](std::span<const uint32_t> commands) {
+		Libs::Graphics::NativeGpu::ShadowEnqueue(acb, size_in_dwords, queue, [queue, acb](std::span<const uint32_t> commands) {
 			if (!commands.empty()) {
-				g_renderer->GetGpu().SubmitCompute(queue, commands);
+				g_renderer->GetGpu().SubmitCompute(queue, commands, commands.data() != acb);
 			}
 		});
 		return;

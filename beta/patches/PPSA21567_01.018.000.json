@@ -1,0 +1,136 @@
+{
+  "name": "ASTRO BOT 01.018.000: 7 cheats and patches (all off)",
+  "id": "PPSA21567",
+  "version": "01.018.000",
+  "process": "eboot.bin",
+  "credits": [
+    "k4k0gh0st",
+    "Community",
+    "unknown"
+  ],
+  "notes": "Bundled with KytyPS5 Native BC-250. Every entry starts off; turn entries on in the launcher's Cheats tab or with PS / F10 in game, then restart the game. Entries with a \"conflicts\" list write the same bytes: enable only one of them. Entries marked with an author come from the community collections listed in \"sources\".",
+  "verified_executable_sha256": "3f6873c9aa0262b3e5513201810a4c40e0dd5ee910567a3a06fcc412275a1e16",
+  "sources": [
+    {
+      "file": "hen-cheats-collection/PPSA21567_01.018.000_67f31b16.json",
+      "author": "k4k0gh0st",
+      "mods_kept": 2,
+      "sha256": "bc515a14863d915040bdbe69c7770b8325403a15cf3de85ae467f5b1173c471f",
+      "source": "https://github.com/TeeKay87/HEN-Cheats-Collection/tree/master/cheats"
+    },
+    {
+      "file": "kytyps5-modules/PPSA21567_01_018_000_Astro_Bot_1.cheats.json",
+      "author": "Community",
+      "mods_kept": 0,
+      "sha256": "9a781ce32b93e6d73bb3529a3f26f3ddfc2745dc30bfbe3751747e4df86eb626",
+      "source": "https://kytyps5.github.io/KytyPS5-Modules/"
+    },
+    {
+      "file": "kytyps5-modules/PPSA21567_01_018_000_Astro_Bot_1.patches.json",
+      "author": "unknown",
+      "mods_kept": 5,
+      "sha256": "e3d973e863df406ed65af066a41cdf4d1fe8f5abdd3235359baa95d4df6b76c7",
+      "source": "https://kytyps5.github.io/KytyPS5-Modules/"
+    }
+  ],
+  "mods": [
+    {
+      "name": "Inf Coins (k4k0gh0st)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "74BF000",
+          "on": "41BF0F2700004489F8894304E969104AFE",
+          "off": "0000000000000000000000000000000000"
+        },
+        {
+          "offset": "5960074",
+          "on": "E987EFB50190",
+          "off": "4401F8894304"
+        }
+      ]
+    },
+    {
+      "name": "Inf Jumps (k4k0gh0st)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "61347EA",
+          "on": "90909090909090",
+          "off": "C6835801000001"
+        }
+      ]
+    },
+    {
+      "name": "Select the existing non-tiled deferred-lighting renderer (community)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "73B3BCF",
+          "on": "4584F6E9F2080000904531F64C8D3D8EC4A90141B430",
+          "off": "4584F60F84F10800004531F64C8D3D8EC4A90141B430"
+        }
+      ]
+    },
+    {
+      "name": "Disable GI probes and lighting shaders (community)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "70CD9C3",
+          "on": "B80000000090908887E4050000",
+          "off": "0FB682A00700008887E4050000"
+        }
+      ]
+    },
+    {
+      "name": "[Memory] Textures: 1080p mip bias (0 instead of the game's -1 for 4K output): slightly softer textures, less texture data used (enable only one mip bias) (community)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "7087F21",
+          "on": "EB",
+          "off": "75"
+        },
+        {
+          "offset": "739E193",
+          "on": "EB",
+          "off": "75"
+        }
+      ],
+      "conflicts": [
+        "[Memory] Textures: low detail mip bias (+1): blurrier textures, least texture data used (enable only one mip bias) (community)"
+      ]
+    },
+    {
+      "name": "[Memory] Textures: low detail mip bias (+1): blurrier textures, least texture data used (enable only one mip bias) (community)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "7087F16",
+          "on": "C5FA1005C22A2C01EB73909090",
+          "off": "C5F857C080B8D98A3000007570"
+        },
+        {
+          "offset": "739E188",
+          "on": "C5FA100550C8FA00EB7A909090",
+          "off": "C5F857C080B8D98A3000007577"
+        }
+      ],
+      "conflicts": [
+        "[Memory] Textures: 1080p mip bias (0 instead of the game's -1 for 4K output): slightly softer textures, less texture data used (enable only one mip bias) (community)"
+      ]
+    },
+    {
+      "name": "[Memory] 4K textures load at 2K: forces the game's own texture-pool mipmap reduction on (drops the top mip of 4096x4096 textures) (community)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "7374B20",
+          "on": "B00190",
+          "off": "0F97C0"
+        }
+      ]
+    }
+  ]
+}

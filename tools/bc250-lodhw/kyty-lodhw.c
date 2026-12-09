@@ -287,7 +287,7 @@ static int Idle(double seconds) {
 }
 
 static int Report(uint64_t va, uint32_t size, uint32_t vmid) {
-	if (size < 0x40 || size > kMaxReport || (va & 0x3f) != 0 || (va >> 48) != 0 || vmid == 0 || vmid >= 15) {
+	if (size < 0x40 || size > kMaxReport || (va & 0x3f) != 0 || (va >> 48) != 0 || vmid == 0 || vmid > 15) {
 		return -EINVAL;
 	}
 	int r = Idle(0.01);
@@ -454,7 +454,7 @@ static void* Client(void* arg) {
 		} else if ((q.op & 0xffu) == 3) {
 			const uint32_t pasid = q.op >> 8;
 			uint32_t       vmid  = 0;
-			for (uint32_t v = 1; v < 15 && pasid != 0; v++) {
+			for (uint32_t v = 1; v < 16 && pasid != 0; v++) {
 				if (Rd(kIhVmidLut + v) == pasid) {
 					vmid = v;
 					break;

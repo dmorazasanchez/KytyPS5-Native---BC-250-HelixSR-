@@ -67,6 +67,16 @@ void CloseGamepad(SDL_Gamepad* pad) {
 	closed_pads.push_back(static_cast<int>(reinterpret_cast<uintptr_t>(pad)));
 }
 void Delay(Uint32) {}
+const char* GetGamepadName(SDL_Gamepad*) {
+	return "Fake pad";
+}
+SDL_JoystickConnectionState GetGamepadConnectionState(SDL_Gamepad* pad) {
+	return reinterpret_cast<uintptr_t>(pad) == 2 ? SDL_JOYSTICK_CONNECTION_WIRELESS : SDL_JOYSTICK_CONNECTION_WIRED;
+}
+SDL_PowerState GetGamepadPowerInfo(SDL_Gamepad*, int* percent) {
+	*percent = 50;
+	return SDL_POWERSTATE_ON_BATTERY;
+}
 SDL_PropertiesID GetGamepadProperties(SDL_Gamepad* pad) {
 	return static_cast<SDL_PropertiesID>(reinterpret_cast<uintptr_t>(pad));
 }
@@ -87,6 +97,9 @@ bool GetBooleanProperty(SDL_PropertiesID pad, const char* name, bool) {
 #define SDL_Delay                   Fake::Delay
 #define SDL_GetGamepadProperties    Fake::GetGamepadProperties
 #define SDL_GetBooleanProperty      Fake::GetBooleanProperty
+#define SDL_GetGamepadName          Fake::GetGamepadName
+#define SDL_GetGamepadConnectionState Fake::GetGamepadConnectionState
+#define SDL_GetGamepadPowerInfo     Fake::GetGamepadPowerInfo
 #include "libs/controller.cpp"
 #undef SDL_GetTicks
 #undef SDL_GetGamepadFromID
@@ -100,6 +113,9 @@ bool GetBooleanProperty(SDL_PropertiesID pad, const char* name, bool) {
 #undef SDL_Delay
 #undef SDL_GetGamepadProperties
 #undef SDL_GetBooleanProperty
+#undef SDL_GetGamepadName
+#undef SDL_GetGamepadConnectionState
+#undef SDL_GetGamepadPowerInfo
 
 namespace Libs::Controller {
 // No virtual headset in these tests (padVr.cpp is not linked here).
@@ -116,6 +132,15 @@ bool SetVibration(int, uint8_t large_motor, uint8_t small_motor, uint32_t durati
 }
 void Shutdown() {}
 } // namespace Libs::Controller::DualSenseHaptics
+
+// (bc250) No Steam Controller 2026 here: its grip haptics (steamGripHaptics.cpp) claim no pad.
+namespace Libs::Controller::SteamGrip {
+bool     Claims(int) { return false; }
+uint64_t Queue(int, const float*, uint32_t, uint32_t) { return 0; }
+bool     Busy(int) { return false; }
+void     Shutdown() {}
+void     Forget(int) {}
+} // namespace Libs::Controller::SteamGrip
 
 namespace Libs::LibKernel {
 uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
@@ -775,8 +800,136 @@ void TestTouchWithoutClick() {
 	      "a host input touch did not press the touch pad button");
 }
 
+// KYTY_PAD_TRACKPADS unset (split): each of two trackpads is its half of the touch pad, one finger each; a pad with one
+// touch pad (DualSense) is unchanged.
+void TestSplitTrackpads() {
+	Controller controller;
+	PadData    data {};
+	Check(SplitTrackpads(2) && !SplitTrackpads(1), "two trackpads are not split by default");
+	SetGamepadTouchPad(1, 2, 0, 0, true, 1.0f, 0.5f);
+	SetGamepadTouchPad(1, 2, 1, 0, true, 0.5f, 0.5f);
+	Check(PadReadState(1, &data) == 0 && data.touch_data.touch_num == 2 && data.touch_data.touch[0].x == 960 &&
+	          data.touch_data.touch[1].x == 1440 && data.buttons == 0,
+	      "the trackpads did not land on their halves of the touch pad");
+	SetGamepadTouchPad(1, 2, 0, 0, false, 1.0f, 0.5f);
+	SetGamepadTouchPad(1, 2, 1, 1, true, 0.1f, 0.5f);
+	Check(PadReadState(1, &data) == 0 && data.touch_data.touch_num == 1 && data.touch_data.touch[0].x == 1440,
+	      "a lifted trackpad stayed down or a trackpad took a second finger");
+	SetGamepadTouchPad(1, 2, 1, 0, false, 0.5f, 0.5f);
+	SetGamepadTouchPad(1, 1, 0, 1, true, 0.5f, 0.5f);
+	Check(PadReadState(1, &data) == 0 && data.touch_data.touch_num == 1 && data.touch_data.touch[0].x == 960,
+	      "a DualSense touch was moved by the trackpad split");
+}
+
 } // namespace
 
+#ifdef KYTY_PAD_FOLLOW_TESTS
+// pad_follow_tests: this file built again with KYTY_PAD_FOLLOW=input (read once per process).
+namespace {
+void Press(int id, uint32_t button) {
+	SetButton(id, button, true);
+	SetButton(id, button, false);
+}
+
+// connect: player 1's pad goes, the spare pad takes player 1 with the game's light bar.
+void TestFollowOnDisconnect() {
+	Controller controller; // player 1's port open, pad 1 connected
+	Connect(2);            // player 2, whose port the game never opened: spare
+	const PadLightBarParam blue {0, 0, 255, 0};
+	Check(PadSetLightBar(1, &blue) == OK, "light bar request failed");
+	Press(1, PAD_BUTTON_CROSS);
+	Disconnect(1);
+	Check(GetActiveControllerId() == 2, "the spare pad did not take player 1 when player 1's pad disconnected");
+	Check(pad_colors[2] == std::array<Uint8, 3> {0, 0, 255}, "the game's light bar did not move to the new pad");
+	EmergencyShutdown();
+}
+
+// input: a press on the spare pad takes player 1 only after player 1's pad was idle, and the press reaches player 1.
+void TestFollowOnInput() {
+	Controller controller;
+	Connect(2);
+	now = 1000;
+	Press(1, PAD_BUTTON_CROSS);
+	now = 1500;
+	Press(2, PAD_BUTTON_CIRCLE);
+	Check(GetActiveControllerId() == 1, "the spare pad took player 1 while player 1's pad was in use");
+	now = 4000;
+	SetButton(2, PAD_BUTTON_SQUARE, true);
+	Check(GetActiveControllerId() == 2, "the spare pad did not take player 1 from an idle pad");
+	PadData data {};
+	Check(PadReadState(1, &data) == OK && (data.buttons & PAD_BUTTON_SQUARE) != 0,
+	      "the press that took player 1 did not reach player 1");
+	SetButton(2, PAD_BUTTON_SQUARE, false);
+	now = 9000;
+	Press(1, PAD_BUTTON_CROSS); // pad 1 is now on player 2, spare: it takes player 1 back
+	Check(GetActiveControllerId() == 1, "the old pad could not take player 1 back after idle");
+	EmergencyShutdown();
+}
+
+// Local co-op: player 2's port is open, so neither rule moves player 2's pad.
+void TestFollowLeavesCoopAlone() {
+	Controller controller;
+	Check(PadOpen(Config::GetPlayerUserId(1), 0, 0, nullptr) == 2, "player 2's port did not open");
+	Connect(2);
+	now = 1000;
+	Press(1, PAD_BUTTON_CROSS);
+	now = 10000;
+	Press(2, PAD_BUTTON_CROSS);
+	Check(GetActiveControllerId() == 1, "player 2's pad took player 1 in local co-op");
+	Disconnect(1);
+	Check(GetActiveControllerId() == HOST_INPUT_CONTROLLER_ID, "player 2's pad was moved to player 1 in local co-op");
+	EmergencyShutdown();
+}
+
+// Controllers page: a pad put on player 1 stays there; the list shows the pads.
+void TestMenuAssignmentPins() {
+	Controller controller;
+	Connect(2);
+	PadEntry list[8];
+	const int n = PadList(list, 8);
+	Check(n == 2 && list[0].id == 1 && list[0].player == 0 && list[1].id == 2 && list[1].player == 1 &&
+	          list[1].wireless && !list[0].wireless && list[0].battery == 50 && PadList(nullptr, 0) == 2,
+	      "the pad list did not show both pads with their players");
+	const uint64_t revision = PadRouterRevision();
+	Check(PadAssign(2, 0) && GetActiveControllerId() == 2 && PadRouterRevision() != revision,
+	      "the menu could not put pad 2 on player 1");
+	Check(PadList(list, 8) == 2 && list[1].pinned && list[0].player == 1, "the swap or the pin did not show");
+	now = 20000;
+	Press(1, PAD_BUTTON_CROSS);
+	Check(GetActiveControllerId() == 2, "a press took player 1 from a pad set in the menu");
+	Check(!PadAssign(7, 0) && !PadAssign(1, Config::MAX_PLAYERS), "an unknown pad or player was accepted");
+	Disconnect(2); // the pinned pad goes: the connect rule applies again
+	Check(GetActiveControllerId() == 1, "player 1 was not refilled after the pinned pad disconnected");
+	EmergencyShutdown();
+}
+} // namespace
+
+// KYTY_PAD_TRACKPADS=single (this binary sets it): the left trackpad is the whole touch pad, the right one does nothing.
+static void TestSingleTrackpad() {
+	Controller controller;
+	PadData    data {};
+	Check(!SplitTrackpads(2), "KYTY_PAD_TRACKPADS=single still split the trackpads");
+	SetGamepadTouchPad(1, 2, 0, 0, true, 1.0f, 0.5f);
+	SetGamepadTouchPad(1, 2, 1, 0, true, 0.5f, 0.5f);
+	Check(PadReadState(1, &data) == 0 && data.touch_data.touch_num == 1 && data.touch_data.touch[0].x == 1920,
+	      "single: the left trackpad is not the whole touch pad, or the right one touched it");
+}
+
+int main() {
+	setenv("KYTY_PAD_FOLLOW", "input", 1);
+	setenv("KYTY_PAD_TRACKPADS", "single", 1);
+	setenv("KYTY_PAD_FOLLOW_IDLE_MS", "2000", 1);
+	Config::Initialize();
+	TestSingleTrackpad();
+	TestFollowOnDisconnect();
+	TestFollowOnInput();
+	TestFollowLeavesCoopAlone();
+	TestMenuAssignmentPins();
+	Config::Shutdown();
+	std::puts("pad_follow_tests: ok");
+	return 0;
+}
+#else
 int main() {
 	Config::Initialize();
 	TestPlayerUserIds();
@@ -792,8 +945,10 @@ int main() {
 	TestTriggerEffectState();
 	TestUnreadPressSurvivesStickBurst();
 	TestTouchWithoutClick();
+	TestSplitTrackpads();
 	TestMultiplayerRouting();
 	TestDedicatedKeyboardOutputs();
 	Config::Shutdown();
 	return 0;
 }
+#endif // KYTY_PAD_FOLLOW_TESTS

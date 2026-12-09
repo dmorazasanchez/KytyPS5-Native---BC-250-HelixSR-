@@ -2,12 +2,14 @@
 #include "common/archive.h"
 #include "common/common.h"
 #include "common/file.h"
+#include "common/processLimits.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/trophies.h"
 #include "emulator.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/exitVideo.h"
+#include "graphics/presentation/progressScreen.h"
 #include "kytyGitVersion.h"
 
 #include <algorithm>
@@ -101,7 +103,7 @@ static void PrintUsage() {
 	::printf(
 	    "  --trophy-duration <seconds>          Trophy toast duration, 5-10. Default: 6.\n");
 	::printf("  --perf-overlay                       Show the performance panel (F2 or Cmd+P).\n");
-	::printf("  --playgo-hack                        Report 1000 PlayGo chunks without chunk metadata.\n");
+	::printf("  --playgo-hack                        Report 1000 PlayGo chunks without chunk metadata (or KYTY_PLAYGO_HACK=1).\n");
 	::printf("  --skip-notice-screen                 Skip startup logos and notices in supported games.\n");
 	::printf("  --launch-activity <id>               Launch into this activity (1-32 printable ASCII chars).\n");
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -508,6 +510,9 @@ static int Main(int argc, char* argv[]) {
 	if (argc == 3 && std::string_view(argv[1]) == "--play-video") {
 		return Libs::Graphics::PlayExitVideo(argv[2]);
 	}
+	if (argc == 3 && std::string_view(argv[1]) == "--progress-screen") {
+		return Libs::Graphics::ShowProgressScreen(argv[2]);
+	}
 	if (argc == 4 && std::string_view(argv[1]) == "--zar-cat") {
 		return ZarCat(argv[2], argv[3]);
 	}
@@ -574,6 +579,8 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 	// Line by line: a run that stops by a signal or a fault must not lose what is still in the buffer.
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
+	// Before any thread: a CPU-time limit from whatever started us would otherwise end the run with SIGXCPU.
+	Common::Process::LiftCpuLimits();
 
     return Main(argc, argv);
 }

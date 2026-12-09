@@ -139,8 +139,15 @@ bool Decode(std::span<const uint32_t> code, uint32_t dw, uint32_t len, Site& s) 
 	return true;
 }
 } // namespace
+bool IsAlignableBufferAtomic(uint32_t w0, uint32_t w1) {
+	if ((w0 >> 26) != 0x38) return false;
+	const uint32_t op = (w0 >> 18) & 0x7f;
+	return op >= 0x30 && op <= 0x3d && op != 0x34 && (w0 & (1u << 12)) != 0 && (w0 & (1u << 16)) == 0 &&
+	       (w0 & 3u) == 0 && (w1 & (1u << 23)) == 0;
+}
 ShaderPatchResult PatchNativeIntegerInstructions(std::span<const uint32_t> code,
-                                                 uint32_t                  num_vgprs) {
+                                                 uint32_t                  num_vgprs,
+                                                 uint32_t                  kinds) {
 	ShaderPatchResult r;
 	r.code.assign(code.begin(), code.end());
 	ShaderScanOptions opt;
@@ -165,9 +172,26 @@ ShaderPatchResult PatchNativeIntegerInstructions(std::span<const uint32_t> code,
 		                       (((w >> 18) & 0x7f) == 0x16 || ((w >> 18) & 0x7f) == 0x17);
 		const bool firstlane = (w >> 26) == 0x35 && ((w >> 16) & 0x3ff) == 0x182;
 		const bool csub = IsCsub(w);
-		if (!dot4c && !packed && !addtid && !firstlane && !csub) continue;
+		const bool lowering = (kinds & kNativePatchLowerings) != 0 && (dot4c || packed || addtid || firstlane || csub);
+		const bool align    = (kinds & kNativePatchAtomicAlign) != 0 && dw + 1 < code.size() &&
+		                      IsAlignableBufferAtomic(w, code[dw + 1]);
+		if (!lowering && !align) continue;
 		const uint32_t len = InstructionDwords(code.subspan(dw));
 		Site           s {};
+		if (align) {
+			// The address VGPRs: the index first when idxen is set, then the offset.
+			const uint32_t addr = code[dw + 1] & 255u, words = 1 + ((w >> 13) & 1);
+			s.dw = dw;
+			s.length = len;
+			s.kind = 6;
+			s.raw0 = w;
+			s.raw1 = code[dw + 1];
+			if (len == 2 && num_vgprs != 0 && num_vgprs <= 254u && addr + words <= num_vgprs)
+				sites.push_back(s);
+			else
+				++r.unsupported_sites;
+			continue;
+		}
 		bool           valid = len != 0 && Decode(code, dw, len, s);
 		if (valid) {
 			valid = num_vgprs != 0 && num_vgprs <= (s.kind == 3 ? 256u : 252u) &&
@@ -209,6 +233,24 @@ ShaderPatchResult PatchNativeIntegerInstructions(std::span<const uint32_t> code,
 			// both original dword positions so branch/data offsets do not move.
 			r.code[s.dw]     = 0x7e000400u | (s.dst << 17) | s.src[0];
 			r.code[s.dw + 1] = 0xbf800000u;
+			continue;
+		}
+		if (s.kind == 6) {
+			r.scratch_vgprs = std::max(r.scratch_vgprs, 2u);
+			const uint32_t stub = static_cast<uint32_t>(r.code.size());
+			ok = Branch(r.code, s.dw, stub) && ok;
+			const uint32_t addr = s.raw1 & 255u;
+			if (s.raw0 & (1u << 13)) { // idxen: v[acc] = index, v[acc + 1] = offset & -4
+				Mov(r.code, acc, Vgpr | addr, 0);
+				r.code.push_back(0x36000000u | ((acc + 1) << 17) | ((addr + 1) << 9) | 196u);
+			} else {
+				r.code.push_back(0x36000000u | (acc << 17) | (addr << 9) | 196u); // v_and_b32 acc, -4, offset
+			}
+			r.code.push_back(s.raw0);
+			r.code.push_back((s.raw1 & ~0xffu) | acc);
+			const uint32_t back = static_cast<uint32_t>(r.code.size());
+			r.code.push_back(0);
+			ok = Branch(r.code, back, s.dw + s.length) && ok;
 			continue;
 		}
 		if (s.kind >= 4) {

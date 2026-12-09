@@ -106,7 +106,7 @@ def _games_under(root: Path, depth=0):
     """Same discovery rule as the launcher's library scan: eboot.bin folders and .zar files, 4 levels deep."""
     out = []
     if root.is_file():
-        return [str(root)] if root.suffix.lower() == '.zar' or root.name.lower() == 'eboot.bin' else []
+        return [str(root)] if root.suffix.lower() in ('.zar', '.lz4') or root.name.lower() == 'eboot.bin' else []
     if not root.is_dir():
         return out
     if (root / 'eboot.bin').is_file():
@@ -116,7 +116,7 @@ def _games_under(root: Path, depth=0):
     except OSError:
         return out
     for e in entries:
-        if e.is_file() and e.suffix.lower() == '.zar':
+        if e.is_file() and e.suffix.lower() in ('.zar', '.lz4'):
             out.append(str(e))
     if depth < 4:
         for e in entries:

@@ -320,7 +320,10 @@ static void GameEventFinger([[maybe_unused]] const EventFinger& f) {
 }
 
 static void GameEventController([[maybe_unused]] const EventController& f) {
-	EXIT_NOT_IMPLEMENTED(f.remapped);
+	if (f.remapped) {
+		HostInputRemapGamepad(f.id);
+		return;
+	}
 
 #ifdef KYTY_DBG_INPUT
 	if (f.added || f.removed) {
@@ -694,6 +697,19 @@ void WindowContext::ProcessEvent(double time_s) {
 
 			c.id                = event->gbutton.which;
 			c.button            = event->gbutton.button;
+			// Split trackpads (KYTY_PAD_TRACKPADS): the right trackpad's click (misc2 on a Steam Controller (2026) and a
+			// Steam Deck) clicks the touch pad as the left one's does; the click lasts while either is down.
+			if (c.button == SDL_GAMEPAD_BUTTON_TOUCHPAD || c.button == SDL_GAMEPAD_BUTTON_MISC2) {
+				auto* pad = SDL_GetGamepadFromID(c.id);
+				if (pad != nullptr && Controller::SplitTrackpads(SDL_GetNumGamepadTouchpads(pad))) {
+					const auto other = c.button == SDL_GAMEPAD_BUTTON_TOUCHPAD ? SDL_GAMEPAD_BUTTON_MISC2
+					                                                            : SDL_GAMEPAD_BUTTON_TOUCHPAD;
+					if (!event->gbutton.down && SDL_GetGamepadButton(pad, other)) {
+						break;
+					}
+					c.button = SDL_GAMEPAD_BUTTON_TOUCHPAD;
+				}
+			}
 			c.axis_id           = SDL_GAMEPAD_AXIS_INVALID;
 			c.axis_value        = 0;
 			c.down              = event->gbutton.down;
@@ -714,12 +730,15 @@ void WindowContext::ProcessEvent(double time_s) {
 		case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
 		case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
 		case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
-			if (event->gtouchpad.touchpad == 0) {
-				Controller::SetTouchPad(event->gtouchpad.which, event->gtouchpad.finger,
-				                        event->gtouchpad.type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
-				                        event->gtouchpad.x, event->gtouchpad.y);
-			}
+		{
+			auto*     pad       = SDL_GetGamepadFromID(event->gtouchpad.which);
+			const int touchpads = pad != nullptr ? SDL_GetNumGamepadTouchpads(pad) : 1;
+			Controller::SetGamepadTouchPad(event->gtouchpad.which, touchpads, event->gtouchpad.touchpad,
+			                               event->gtouchpad.finger,
+			                               event->gtouchpad.type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
+			                               event->gtouchpad.x, event->gtouchpad.y);
 			break;
+		}
 
 		case SDL_EVENT_GAMEPAD_SENSOR_UPDATE: {
 			const auto& sensor = event->gsensor;
@@ -804,6 +823,17 @@ static void WindowCreate(WindowContext& context) {
 	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures.
 	if (Config::RenderDocEnabled()) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
+	}
+	// SDL3's Linux libudev HIDAPI monitor subscribes to every udev subsystem unfiltered, so an
+	// unrelated flapping USB device (e.g., a USB Wi-Fi dongle) triggers full HIDAPI/libusb
+	// re-enumeration while holding SDL_LockJoysticks() (stalling guest pad calls for ~1 s).
+	// Using /dev hidraw* inotify (HIDAPI_UDEV=0) + native hidraw (HIDAPI_LIBUSB=0) preserves
+	// instant USB/Bluetooth gamepad hotplug while ignoring non-HID USB churn.
+	if (std::getenv("SDL_HIDAPI_UDEV") == nullptr) {
+		SDL_SetHint(SDL_HINT_HIDAPI_UDEV, "0");
+	}
+	if (std::getenv("SDL_HIDAPI_LIBUSB") == nullptr) {
+		SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB, "0");
 	}
 #endif
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {

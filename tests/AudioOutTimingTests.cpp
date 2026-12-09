@@ -118,8 +118,12 @@ SDL_AudioDeviceID GetAudioStreamDevice(SDL_AudioStream*) {
 }
 
 bool GetAudioDeviceFormat(SDL_AudioDeviceID, SDL_AudioSpec* spec, int* sample_frames) {
-	*spec          = {SDL_AUDIO_F32, 2, 48000};
-	*sample_frames = device_period != 0 ? static_cast<int>(device_period) : 1024;
+	if (spec != nullptr) {
+		*spec = {SDL_AUDIO_F32, 8, 48000};
+	}
+	if (sample_frames != nullptr) {
+		*sample_frames = device_period != 0 ? static_cast<int>(device_period) : 1024;
+	}
 	return true;
 }
 
@@ -168,6 +172,7 @@ namespace Libs::Controller {
 int GetActiveControllerId() {
 	return 0;
 }
+int GetActiveControllerIdForUser(int) { return GetActiveControllerId(); }
 float GetSettingScale(Setting) {
 	return 1.0f;
 }

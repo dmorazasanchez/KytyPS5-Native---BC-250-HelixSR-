@@ -9,9 +9,11 @@ namespace Libs::Graphics::NativeGpu {
 // Apply all passes transactionally. They share private VGPRs because stubs run
 // sequentially, and each restores the guest-visible state before returning.
 inline ShaderPatchResult PatchNativeInstructions(std::span<const uint32_t> code,
-                                                 uint32_t                  num_vgprs) {
-	auto integer = PatchNativeIntegerInstructions(code, num_vgprs);
+                                                 uint32_t                  num_vgprs,
+                                                 uint32_t                  kinds = kNativePatchLowerings) {
+	auto integer = PatchNativeIntegerInstructions(code, num_vgprs, kinds);
 	if (integer.unsupported_sites || integer.decode_error) return integer;
+	if ((kinds & kNativePatchLowerings) == 0) return integer; // the alignment stubs alone: no float pass
 	auto result = PatchNativeFloatInstructions(integer.code, num_vgprs);
 	if (result.unsupported_sites || result.decode_error) {
 		result.code.assign(code.begin(), code.end());

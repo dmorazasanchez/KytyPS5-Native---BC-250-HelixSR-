@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 
 namespace Config {
@@ -154,7 +155,7 @@ bool VulkanValidationEnabled() {
 }
 
 bool IsNetworkConnected() {
-	return g_config->network_connected;
+	return g_config != nullptr && g_config->network_connected;
 }
 
 bool PsnEmulationEnabled() {
@@ -261,8 +262,14 @@ uint32_t GetTrophyDurationSeconds() {
 	return std::clamp(g_config->trophy_duration_seconds, 5u, 10u);
 }
 
+// --playgo-hack, or KYTY_PLAYGO_HACK=1 in the environment (the per-title env file of kytyps5-run, which
+// passes no free command-line options).
 bool PlayGoHackEnabled() {
-	return g_config->playgo_hack_enabled;
+	static const bool from_env = [] {
+		const char* v = std::getenv("KYTY_PLAYGO_HACK");
+		return v != nullptr && v[0] == '1';
+	}();
+	return g_config->playgo_hack_enabled || from_env;
 }
 
 bool SkipNoticeScreen() {

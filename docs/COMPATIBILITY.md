@@ -26,17 +26,17 @@ packwright convert /path/to/supported-debug.pkg --to zar -o /path/to/game.zar
 packwright verify /path/to/game.zar
 ```
 
-A KYL4 archive needs a writer that explicitly emits the KYL4 format. The file extension alone does not change the codec. A standalone KYL4 converter remains outside the verified distribution. [Exzap ZArchive](https://github.com/Exzap/ZArchive) · [Packwright 1.4.3](https://github.com/itsmemac/Packwright/releases/tag/v1.4.3)
+A KYL4 archive needs a writer that explicitly emits the KYL4 format. The file extension alone does not change the codec. In **0.1.2**, the launcher includes an integrated **Archive Converter** (Folder ↔ ZAR ↔ KYL4 with SHA-256 verification and profile/Steam shortcut migration). [Exzap ZArchive](https://github.com/Exzap/ZArchive) · [Packwright 1.4.3](https://github.com/itsmemac/Packwright/releases/tag/v1.4.3)
 
 ### Updates, DLC and patches
 
-There is no verified one-click PKG update installation or separate update-archive overlay in 0.1.1. Use a supported, legally obtained game directory or archive with applicable update contents already merged; delta updates can require a dedicated tool. Back up the base game and saves first. Add the resulting game to the library again if its path changes. DLC recognition and version-checked patches depend on the title and backend; a different executable hash can disable previously applicable patches or reconstruction profiles.
+There is no verified one-click PKG update installation or separate update-archive overlay in 0.1.2. Use a supported, legally obtained game directory or archive with applicable update contents already merged; delta updates can require a dedicated tool. Back up the base game and saves first. Add the resulting game to the library again if its path changes. DLC recognition and version-checked patches depend on the title and backend; a different executable hash can disable previously applicable patches or reconstruction profiles.
 
 Use a game's settings to inspect the available patches and cheats or import a compatible JSON/XML patch. Only use version-matched patches; an option appearing in the launcher does not prove that the patch is compatible with every build. Keep game modifications independent of performance experiments.
 
 ## Tested games and compatibility
 
-The following covers and gameplay observations summarize tested titles on BC-250. Live `0.1.1` AppImage regressions on `7.3.7-2.481` verified Ghost of Yōtei, Demon's Souls, and ASTRO BOT with Helix FSR 4 + FSR 3.1 FG and per-game zswap shrinker management (0 GPU faults, 0 OOMs); Marvel's Wolverine keeps its verified `0.1.0` compatibility route. See [VALIDATION-0.1.1.md](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/download/v0.1.1/VALIDATION-0.1.1.md) for measured runs and limits.
+The following covers and gameplay observations summarize tested titles on BC-250. Live `0.1.2` BC-250 validation on kernel `7.3.7-2.481-cachyos-bc250` verified **Ghost of Yōtei**, **Demon's Souls**, **Marvel's Wolverine**, and **ASTRO BOT** on the **consolidated `0.1.2` core** with Helix FSR 4, native FSR 3.1 FG (where enabled), and per-game zswap shrinker management (`0` GPU faults, `0` OOMs, clean shutdown). See [VALIDATION-0.1.2.md](../VALIDATION-0.1.2.md) for measured steady-state gameplay runs and limits.
 
 | Game | Historical gameplay observations |
 | --- | --- |
@@ -45,16 +45,16 @@ The following covers and gameplay observations summarize tested titles on BC-250
 | <a href="https://www.playstation.com/en-us/games/ghost-of-yotei/"><img src="https://image.api.playstation.com/vulcan/ap/rnd/202607/2723/890df32c227f619c5bd80e9f34ba2be53d0fea4b1615adee.png?w=400" width="96" height="96" alt="Ghost of Yōtei cover"></a><br>**Ghost of Yōtei** | Performance ran at 60 FPS. Quality and Ray Tracing each ran at 30 FPS, or 60 FPS with frame generation. |
 | <a href="https://www.playstation.com/en-us/games/marvels-wolverine/"><img src="https://image.api.playstation.com/vulcan/ap/rnd/202605/2215/a69481c5fa50fe19f42896d84fb7cbf37ab8646801a93322.png?w=400" width="96" height="96" alt="Marvel’s Wolverine cover"></a><br>**Marvel’s Wolverine** | Performance ran at 60 FPS. Fidelity ran at 30 FPS, or 60 FPS with frame generation. I played past the spot that previously crashed. |
 
-### Title profiles shipped in 0.1.1
+### Title profiles shipped in 0.1.2
 
 The following are starting choices from the release's actual title-default JSON files, not fixed requirements. Global settings, per-game choices, executable/version checks and runtime component availability determine the effective route. In particular, optional HLX and FG may fall back.
 
 | Game | Title ID / historical tested version | Starting title profile and notes |
 | --- | --- | --- |
-| **Ghost of Yōtei** | PPSA26344 / 02.002.000 | HLX FSR 4, Quality, 4K, FSR 3.1; earlier work addressed additional-content loading, video frame size and reserved VMID behavior. |
-| **Demon's Souls** | PPSA01341 / 01.007.000 | Scream assertion recovery requested; earlier versions included recovery/audio and version-specific HDR-pass experiments. |
-| **ASTRO BOT** | PPSA21567 / 01.018.000 (EU) | HLX FSR 4, Performance, FSR 3.1; exact executable matching for manual reconstruction presets. |
-| **Marvel's Wolverine** | PPSA03671 / 01.001.005 | HLX FSR 4, Balanced, 4K, FSR 3.1; previous development work targeted clock timing, shader handling and the opening-area crash. |
+| **Ghost of Yōtei** | PPSA26344 / 02.002.000 | Consolidated 0.1.2 core, HLX FSR 4 + FSR 3.1 FG, per-game zswap `Auto → Y`; earlier work addressed additional-content loading, video frame size and reserved VMID behavior. |
+| **Demon's Souls** | PPSA01341 / 01.007.000 | Consolidated 0.1.2 core (promoted after controlled A/B verified locked 30 → 60 FPS with Helix FSR 4 + FSR 3.1 FG vs legacy FG pause), Scream assertion recovery, per-game zswap `Auto → Y`, live Graphics Settings (`KYTYPS5_LEGACY_UPSCALER_BACKEND=1` preserves 0.1.0 fallback). |
+| **ASTRO BOT** | PPSA21567 / 01.018.000 (EU) | Consolidated 0.1.2 core, HLX FSR 4 Quality (1440p → 4K), Frame Generation Off; hardware LOD reports restored (`kyty-lodhw`); exact executable matching for manual reconstruction presets. |
+| **Marvel's Wolverine** | PPSA03671 / 01.001.005 | Consolidated 0.1.2 core (`KYTY_AMM_APR_ORDER=0`, `KYTY_NATIVE_GPU_SPIN_PACER=skip`), HLX FSR 4 Balanced + FSR 3.1 FG + 13-setting live Graphics Settings menu (`KYTYPS5_LEGACY_UPSCALER_BACKEND=1` preserves 0.1.0 fallback). |
 
 For other title versions, do not assume these choices or patches work; start game-native with frame generation off. Historical observations such as 30 rendered / 60 displayed FPS do not mean this release maintains that rate in every scene.
 

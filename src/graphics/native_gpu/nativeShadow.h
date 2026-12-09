@@ -72,6 +72,7 @@ void ShadowSetFlipHost(std::function<void(int handle, int index, int flip_mode, 
 // The EOP flip order (VideoOutDriver::EopFlipOrder: how many SetFlip releases have run), which the tracker puts into
 // WaitUntilSafeForRendering's padding before Kyty's command processor runs it, from the tracker thread.
 void ShadowSetEopFlipOrderHost(std::function<uint64_t()> order);
+void ShadowSetFlipAheadHost(std::function<bool(uint32_t)> ahead);
 
 // Guest memory rendered natively, as pieces of exported GPU buffers (dma-buf fd, buffer size, offset,
 // length), so Kyty's presenter can copy a surface on the GPU instead of reading it on the CPU. False
@@ -85,6 +86,9 @@ struct NativeDmabufPiece {
 bool ShadowDmabufPieces(uint64_t vaddr, uint64_t size, std::vector<NativeDmabufPiece>& out);
 // A label a held piece waits on was written outside the tracker (host memory): look at held pieces now.
 void ShadowWakeHeld();
+// KYTY_HLX_EARLY_RELEASE: the next CS on each gfx ring waits in the kernel for this sync_file (not consumed; the caller
+// closes it). False: not possible now, release the old way.
+bool ShadowSetGfxInFence(int sync_file);
 
 // A video-out buffer registered with DCC: in native primary mode (KYTY_NATIVE_GPU_GEM and
 // KYTY_NATIVE_GPU_PRIMARY, unless KYTY_NATIVE_GPU_DISPLAY_DCC=1) the presenter takes it as uncompressed; true then.
@@ -107,6 +111,12 @@ struct NativeDisplaySurface {
 	uint32_t height        = 0;
 	uint32_t format        = 0; // texture descriptor format
 	uint32_t tile_mode     = 0; // texture descriptor tile mode
+
+	[[nodiscard]] constexpr bool SameDccLayout(const NativeDisplaySurface& other) const {
+		return address == other.address && size == other.size && metadata == other.metadata &&
+		       metadata_size == other.metadata_size && width == other.width && height == other.height &&
+		       format == other.format && tile_mode == other.tile_mode;
+	}
 };
 // How video-out buffers reach the presenter in native primary mode with GEM backing (0 outside it, and with direct
 // scan-out, which shows the title's buffer itself). 2, the default: buffers registered with DCC keep it and are
@@ -125,6 +135,7 @@ void ShadowNoteFlipContext(uint32_t ctx, uint64_t label);
 // plain buffer to present. The flip's command buffer carried the copy pass, or (a flip submitted from the CPU has no
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
+bool ShadowCarriedDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* source);
 
 // Direct scan-out flips (KYTY_DIRECT_PRESENT=1; off unless set, for now). On the PS5 a flip does no GPU
 // work: the title's release has written the frame, and the kernel queues the buffer itself to the display
@@ -167,6 +178,9 @@ void ShadowSetTessellationRings(uint64_t tf_ring_base, uint32_t tf_ring_bytes, u
 void ShadowFlipStats(double present_seconds);
 // KYTY_NATIVE_GPU_FLIP_TRACE: the title has just submitted a DCB (agc), before the pipeline takes it.
 void ShadowNoteDcbSubmit();
+// (#62, txjc) Presentation is about to queue a short Vulkan copy on the gfx ring the title's chain runs on: with
+// KYTY_NATIVE_GPU_STREAM_YIELD=1 (and stream slices possible) the chain ends at its next chunk boundary.
+void ShadowYieldGfxRing();
 
 // Stops the title's native GPU work where it stands before the process goes (the game menu's exit,
 // exec, a fatal error; SIGTERM, SIGINT and SIGHUP do it themselves), as the PS5 kernel stops a title's

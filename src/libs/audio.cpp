@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <magic_enum.hpp>
 #include <vector>
@@ -23,6 +24,29 @@
 namespace Libs::Audio {
 
 namespace {
+
+static int DetectedOutputChannels() {
+	static const int channels = [] {
+		if (const char* v = std::getenv("KYTY_AUDIO_CHANNELS"); v != nullptr) {
+			const int n = std::atoi(v);
+			if (n == 2 || n == 6 || n == 8) {
+				LOGF("AudioOut: output channels forced to %d (KYTY_AUDIO_CHANNELS)\n", n);
+				return n;
+			}
+		}
+		int detected = 2;
+		if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+			SDL_AudioSpec spec {};
+			if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr) && spec.channels > 0) {
+				detected = spec.channels >= 8 ? 8 : spec.channels >= 6 ? 6 : 2;
+			}
+			SDL_QuitSubSystem(SDL_INIT_AUDIO);
+		}
+		LOGF("AudioOut: detected output device channels=%d\n", detected);
+		return detected;
+	}();
+	return channels;
+}
 
 constexpr int AUDIO_OUT_PORT_TYPE_MAIN      = 0;
 constexpr int AUDIO_OUT_PORT_TYPE_BGM       = 1;
@@ -104,7 +128,7 @@ public:
 
 	KYTY_CLASS_NO_COPY(Audio);
 
-	Id       AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format);
+	Id       AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format, int user_id = -1);
 	bool     AudioOutClose(Id handle);
 	bool     AudioOutValid(Id handle);
 	bool     AudioOutHasDevice(Id handle);
@@ -123,6 +147,7 @@ public:
 private:
 	struct PortOut {
 		bool        used        = false;
+		int         user_id = -1;
 		int         type        = 0;
 		uint32_t    samples_num = 0;
 		uint32_t    freq        = 0;
@@ -260,6 +285,11 @@ uint32_t Audio::BytesPerSample(Format format) {
 }
 
 uint32_t Audio::OutputChannels(const PortOut& port) {
+	// A stereo device takes a multichannel port as stereo, folded down here (MastaG 7a9d909, PrepareOutputBuffer).
+	// KYTY_AUDIO_CHANNELS=6|8 leaves the fold to SDL.
+	if (port.channels_num > 2 && DetectedOutputChannels() == 2) {
+		return 2;
+	}
 	// SDL only takes up to 8 channels. Keep the guest buffer's channel count separate.
 	return std::min(port.channels_num, 8);
 }
@@ -339,11 +369,43 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 		volume_changed |= scales[ch] != 1.0;
 	}
 
-	if (!volume_changed && !reorder) {
+	if (!volume_changed && !reorder && output_channels == channels) {
 		return data;
 	}
 
 	buffer->resize(frames * output_channels * bytes_per_sample);
+
+	// A 6, 8 or 12 channel port on a stereo device (MastaG 7a9d909). SDL's own fold-down divides by the sum of its
+	// coefficients so that eight full-scale channels cannot clip: the fronts come out at 0.21, 13 dB down. Keep
+	// fronts whole, fold centre/surrounds/heights 3 dB down, drop LFE (ITU-R BS.775), and clamp.
+	if (output_channels == 2 && channels > 2) {
+		constexpr double k    = 0.70710678118654752;
+		auto             fold = [&](auto sample, uint32_t frame, int side) {
+			double v = sample(frame, side) + k * sample(frame, 2);
+			for (uint32_t ch = 4 + side; ch < channels; ch += 2) {
+				v += k * sample(frame, ch);
+			}
+			return v;
+		};
+		if (FormatIsFloat(port.format)) {
+			auto*       dst    = reinterpret_cast<float*>(buffer->data());
+			const auto* src    = static_cast<const float*>(data);
+			auto        sample = [&](uint32_t frame, uint32_t ch) { return src[frame * channels + ch] * scales[ch]; };
+			for (uint32_t frame = 0; frame < frames; frame++) {
+				dst[frame * 2]     = static_cast<float>(std::clamp(fold(sample, frame, 0), -1.0, 1.0));
+				dst[frame * 2 + 1] = static_cast<float>(std::clamp(fold(sample, frame, 1), -1.0, 1.0));
+			}
+		} else {
+			auto*       dst    = reinterpret_cast<int16_t*>(buffer->data());
+			const auto* src    = static_cast<const int16_t*>(data);
+			auto        sample = [&](uint32_t frame, uint32_t ch) { return src[frame * channels + ch] * scales[ch]; };
+			for (uint32_t frame = 0; frame < frames; frame++) {
+				dst[frame * 2]     = static_cast<int16_t>(std::clamp(fold(sample, frame, 0), -32768.0, 32767.0));
+				dst[frame * 2 + 1] = static_cast<int16_t>(std::clamp(fold(sample, frame, 1), -32768.0, 32767.0));
+			}
+		}
+		return buffer->data();
+	}
 
 	// SDL wants back speakers before side speakers; non-STD PCM has them reversed.
 	static constexpr uint32_t SDL_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};
@@ -483,7 +545,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	return true;
 }
 
-Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format) {
+Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format, int user_id) {
 	if (freq == 0) {
 		return Id::Invalid();
 	}
@@ -496,6 +558,7 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 
 			port.used        = true;
 			port.type        = type;
+			port.user_id     = user_id;
 			port.samples_num = samples_num;
 			port.freq        = freq;
 			port.format      = format;
@@ -623,7 +686,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 			// Keep the stream alive against close and volume changes.
 			Common::LockGuard lock(m_mutex);
 			controller_queued_us = Controller::DualSenseHaptics::Queue(
-			    port.haptics, Controller::GetActiveControllerId(), params[i].data, port.samples_num,
+			    port.haptics, Controller::GetActiveControllerIdForUser(port.user_id), params[i].data, port.samples_num,
 			    static_cast<uint32_t>(port.channels_num), FormatIsFloat(port.format), port.volume,
 			    gain, params[i].gains);
 			controller_uses_bluetooth =
@@ -948,7 +1011,7 @@ int KYTY_SYSV_ABI AudioOutOpen(int user_id, int type, int index, uint32_t len, u
 
 	EXIT_IF(g_audio == nullptr);
 
-	auto id = g_audio->AudioOutOpen(type, len, freq, format);
+	auto id = g_audio->AudioOutOpen(type, len, freq, format, user_id);
 
 	if (!id.IsValid()) {
 		return AUDIO_OUT_ERROR_PORT_FULL;

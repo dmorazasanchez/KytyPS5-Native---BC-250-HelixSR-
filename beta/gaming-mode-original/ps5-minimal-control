@@ -73,9 +73,9 @@ def snapshot():
 
 
 def preflight():
-    for path in (FRONTEND, Path("/usr/bin/labwc"), Path("/usr/bin/dbus-run-session"),
+    for path in (FRONTEND, Path("/usr/bin/gamescope"), Path("/usr/bin/dbus-run-session"),
                  Path("/usr/bin/pipewire"), Path("/usr/bin/pipewire-pulse"), Path("/usr/bin/wireplumber"),
-                 Path("/usr/bin/xdotool"), Path("/usr/bin/timeout"),
+                 Path("/usr/bin/timeout"),
                  Path("/usr/lib/steamos/steam-set-session")):
         if not os.access(path, os.X_OK):
             raise RuntimeError(f"Required executable missing: {path}")
@@ -163,7 +163,7 @@ def enter():
             state["phase"] = "active"
             state["ready_kib"] = memory()
             save(state)
-            print("PS5 Minimal ready: labwc + KytyPS5, private audio/session bus, no desktop user manager.", flush=True)
+            print("PS5 Minimal ready: Gamescope + KytyPS5, private audio/session bus, no desktop user manager.", flush=True)
             return
         if not active(SESSION):
             raise RuntimeError("The compositor/launcher exited during startup")
@@ -206,7 +206,7 @@ def return_desktop():
     HISTORY.write_text(json.dumps(state, indent=2) + "\n")
     HISTORY.chmod(0o600)
     STATE.unlink()
-    print("Returned to KDE without rebooting.", flush=True)
+    print("Returned to the configured desktop without rebooting.", flush=True)
     for error in errors:
         print(f"Could not restore {error['unit']}: {error['error']}", file=sys.stderr)
 
@@ -222,7 +222,7 @@ def main():
             raise RuntimeError("This action is reserved for the configured local user/system service")
     if action == "check":
         preflight()
-        print("Ready: PS5 Minimal can launch KytyPS5 and return to KDE without a reboot.")
+        print("Ready: PS5 Minimal can launch KytyPS5 and return to the configured desktop without a reboot.")
         print("Entering ends @USER@'s open sessions and stops networking/background services.")
         return
     if action == "status":

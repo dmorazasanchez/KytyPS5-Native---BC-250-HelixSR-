@@ -5,6 +5,9 @@
 # By default Steam is unloaded while the game runs: Steam and its web helpers hold 2-3 GB of RAM that a
 # big PS5 game needs (Gran Turismo 7 uses ~12.6 of 14.8 GB). It comes back on any exit. --keep-steam
 # leaves Steam running (enough for smaller games; its overlay and menu stay).
+# With Steam unloaded, Decky's plugins are turned off too, through Decky's own disable call (the one its
+# plugin menu makes), and back on when the game is left: kytyps5-decky.py. ~/.config/KytyPS5-Native/keep-plugins
+# lists plugin names to leave on (one a line; * leaves them all on). KytyPS5-Native itself always stays on.
 # ~/.config/KytyPS5-Native/boot.webm plays before the game and exit.webm when the game is left from the
 # in-game menu (PS button). A missing file plays nothing. Games run in HDR when gamescope outputs it;
 # ~/.config/KytyPS5-Native/sdr (the plugin's HDR toggle turned off) keeps them in SDR.
@@ -15,6 +18,9 @@
 # --addcont-dir, the way the launcher's add-ons folder setting does.
 # ~/.config/KytyPS5-Native/present-mode/<title id> holds the game's present mode while it is not Kyty's
 # default (Mailbox): the word Fifo or Immediate on its first line. The plugin's game page writes it.
+# ~/.config/KytyPS5-Native/vblank/<title id> and ~/.config/KytyPS5-Native/vblank-default hold the refresh
+# rate Kyty gives the game, in Hz (--vblank-frequency, 30 to 360; Kyty's default is 60). The game's file wins
+# over the global one. The plugin writes them.
 # Saves: ~/.local/share/KytyPS5-Native/data. Log: ~/.local/share/KytyPS5-Native/logs/<title id>.log
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -69,9 +75,25 @@ if [ -f "$PRESENT" ]; then
 	Fifo | Mailbox | Immediate) PRESENT_ARGS=(--present-mode "$present_mode") ;;
 	esac
 fi
+# The refresh rate (--vblank-frequency) from the plugin's settings: the game's own file, else the global one.
+VBLANK_ARGS=()
+VBLANK_FILE=
+vblank_hz=
+for f in "$CONFIG/vblank/$TITLE" "$CONFIG/vblank-default"; do
+	if [ -f "$f" ]; then
+		VBLANK_FILE=$f
+		vblank_hz=$(head -1 "$f" | tr -d '[:space:]')
+		break
+	fi
+done
+case $vblank_hz in
+[0-9] | [0-9][0-9] | [0-9][0-9][0-9]) [ "$vblank_hz" -ge 30 ] && [ "$vblank_hz" -le 360 ] && VBLANK_ARGS=(--vblank-frequency "$vblank_hz") ;;
+esac
 # Games run on the gamescope Xwayland Steam gives them, the base layer is set on the root one (:0).
+# Kyty reads gamescope's state (VRR, refresh rate) on the root one too.
 export DISPLAY=${DISPLAY:-:1}
-ROOT_DISPLAY=${KYTYPS5_ROOT_DISPLAY:-:0}
+export KYTYPS5_ROOT_DISPLAY=${KYTYPS5_ROOT_DISPLAY:-:0}
+ROOT_DISPLAY=$KYTYPS5_ROOT_DISPLAY
 
 # One game at a time: two Kyty on the native path fight over the same GPU queues. The lock is held
 # for the whole session (the exit video too); a second launch leaves at once, Steam untouched.
@@ -90,15 +112,23 @@ if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active;
 	systemctl --user reset-failed "$unit" 2>/dev/null
 	# The unit takes the lock itself: let it go here.
 	exec 9>&-
-	exec systemd-run --user --collect --quiet --unit="$unit" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
-		-E HOME="$HOME" "$0" "$@"
+	# MemorySwapMax=0: the emulator's own memory (heaps, thread stacks, the guest program) stays in RAM, as a
+	# console never pages them out; swapped, each touch was a 0.1-0.25 ms disk read on a game thread. The page
+	# cache stays reclaimable. KYTYPS5_SWAP=1 lets it swap again.
+	swap=MemorySwapMax=0
+	[ "${KYTYPS5_SWAP:-0}" = 1 ] && swap=MemorySwapMax=infinity
+	exec systemd-run --user --collect --quiet --unit="$unit" -p "$swap" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
+		-E KYTYPS5_ROOT_DISPLAY="$KYTYPS5_ROOT_DISPLAY" -E HOME="$HOME" "$0" "$@"
 fi
 
 APPID=${SteamAppId:-${SteamGameId:-0}}
 if [ -n "${KYTYPS5_DETACHED:-}" ]; then
+	# The plugins come back first, so that Steam's frontend finds them when it connects to Decky. The
+	# timeout keeps a Decky that does not answer from holding Steam back.
 	restore_steam() {
 		systemd-run --user --collect --quiet /bin/sh -c \
-			'systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service'
+			'timeout 90 python3 "$1" enable >> "$2" 2>&1; systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service' \
+			sh "$HERE/kytyps5-decky.py" "$LOG"
 	}
 	trap restore_steam EXIT
 	# A stop sends SIGTERM, on which bash may skip the EXIT trap: restore there too.
@@ -112,6 +142,10 @@ if [ -n "${KYTYPS5_DETACHED:-}" ]; then
 	systemctl --user mask --runtime steam-launcher.service
 	systemctl --user stop steam-launcher.service
 	systemctl --user stop gamescope-mangoapp.service 2>/dev/null
+	# Decky and its plugins run without Steam and hold memory the game needs: Decky turns them off, as
+	# its plugin menu does (see kytyps5-decky.py), and they come back when the game is left. Steam is
+	# stopped by now, so no frontend holds Decky's websocket.
+	timeout 90 python3 "$HERE/kytyps5-decky.py" disable >> "$LOG" 2>&1
 fi
 
 # The window is fullscreen at the connected display's native mode, so the swapchain matches the screen.
@@ -156,7 +190,7 @@ notice() {
 # amdgpu (bc250_gfx_queues) brings its own queue options; GTT and the scheduler still count.
 for dev in /sys/class/drm/card*/device; do
 	case "$(cat "$dev/vendor" 2>/dev/null):$(cat "$dev/device" 2>/dev/null)" in
-	0x1002:0x13fe | 0x1002:0x13da)
+	0x1002:0x13fe | 0x1002:0x13da | 0x1002:0x13fc)
 		param() { cat "/sys/module/amdgpu/parameters/$1" 2>/dev/null; }
 		off=""
 		# The limit ttm runs with: a command line can hold ttm.pages_limit twice and the last one wins.
@@ -203,6 +237,11 @@ front "$GAME_APPID"
 	elif [ -f "$PATCH" ]; then
 		echo "patches in $PATCH are for version '$patch_version', the game is '$game_version': left out"
 	fi
+	if [ ${#VBLANK_ARGS[@]} -gt 0 ]; then
+		echo "refresh rate from $VBLANK_FILE: $vblank_hz Hz"
+	elif [ -n "$VBLANK_FILE" ]; then
+		echo "refresh rate in $VBLANK_FILE is '$vblank_hz', not 30 to 360: left out"
+	fi
 	if [ ${#PRESENT_ARGS[@]} -gt 0 ]; then
 		echo "present mode from $PRESENT: $present_mode"
 	elif [ -f "$PRESENT" ]; then
@@ -210,7 +249,7 @@ front "$GAME_APPID"
 	fi
 	SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
 		--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $HDR_ARGS $LANGUAGE_ARGS \
-		"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}"
+		"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${VBLANK_ARGS[@]}"
 	echo "== exit=$?"
 } >> "$LOG" 2>&1 &
 EMUPID=$!

@@ -9,9 +9,6 @@
 #include "libs/errno.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdio>
 #include <cstdlib>
 
 namespace Libs::Graphics {
@@ -137,99 +134,68 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Add(vaddr, size);
-	m_buffer_cache.QueueBdaSync(vaddr, size);
+	// In Native GPU primary mode, host Vulkan PrepareBda() never runs to drain m_bda_sync.
+	if (!NativeGpu::PrimaryRendering()) {
+		m_buffer_cache.QueueBdaSync(vaddr, size);
+	}
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
-    const std::pair<uint64_t,uint64_t> range{vaddr,size};
-    UnmapMemoryBatch(std::span(&range,1));
+	const std::pair<uint64_t, uint64_t> range {vaddr, size};
+	UnmapMemoryBatch(std::span(&range, 1));
 }
 
-void RenderContext::UnmapMemoryBatch(std::span<const std::pair<uint64_t,uint64_t>> ranges) {
-    if(ranges.empty()) return;
-	// Superkeka 00c83f40: the AMM window under native rendering. Draws, dispatches and DMA of the title run on the GPU
-	// natively, so Kyty's own caches never take ranges there, and an unmap does not wait for the GPU thread (it may be busy
-	// with a whole frame's tail). KYTY_AMM_UNMAP_SYNC=1 sends these through the GPU thread as before.
+void RenderContext::UnmapMemoryBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	if (ranges.empty()) return;
+	if (CommandScheduler::InDeferredOperation()) {
+		EXIT("unsupported memory unmap from an asynchronous GPU completion\n");
+	}
+	// Superkeka's native AMM fast path: no renderer caches in this window.
 	static const bool unmap_sync = [] {
 		const char* v = std::getenv("KYTY_AMM_UNMAP_SYNC");
-		return v != nullptr && v[0] == '1';
+		return v && v[0] == '1';
 	}();
 	if (!unmap_sync && NativeGpu::PrimaryRendering() &&
-	    std::all_of(ranges.begin(), ranges.end(), [](const auto& range) {
-		    return range.first >= LibKernel::Memory::kExtendedMemoryBase &&
-		           range.first + range.second <= LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize;
+	    std::all_of(ranges.begin(), ranges.end(), [](const auto& r) {
+		    return r.first >= LibKernel::Memory::kExtendedMemoryBase &&
+		           r.first + r.second <= LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize;
 	    })) {
 		std::lock_guard lock(m_mapped_ranges_mutex);
-		for (const auto& [vaddr, size]: ranges) {
-			m_mapped_ranges.Subtract(vaddr, size);
-		}
+		for (const auto& [vaddr, size]: ranges) m_mapped_ranges.Subtract(vaddr, size);
 		return;
 	}
-    if(CommandScheduler::InDeferredOperation()) {
-        EXIT("unsupported memory unmap from an asynchronous GPU completion\n");
-    }
-    using Clock=std::chrono::steady_clock;
-    static const bool trace=[] {const char* p=std::getenv("KYTY_LOG_STREAMING_TIMING");return p && p[0]=='1';}();
-    const auto queued=trace?Clock::now():Clock::time_point{};
-    const auto unmap=[this,ranges,queued] {
-        auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
-        const auto started=trace?Clock::now():Clock::time_point{};
-        double finish_ms=0, callbacks_ms=0, cache_ms=0;
-        unsigned registered=0,pending=0;
-        // Exact ranges and original order. Keep every original lifetime barrier.
-        for(const auto& [vaddr,size]:ranges) {
-            const bool active=m_command_scheduler.Active();
-            const bool reg=active && (m_buffer_cache.IsRegionRegistered(vaddr,size) ||
-                                      m_texture_cache.IsRegionRegistered(vaddr,size));
-            const bool any_pending=active && m_command_scheduler.HasPendingPriorityOperations();
-            static const bool isolate=[] {const char* p=std::getenv("KYTY_AMM_SKIP_PRESENT_DRAIN");return p && p[0]=='1';}();
-            // The original cache tests protect the source image and buffer.
-            // Only native primary mode, uncached ranges, and classified host-frame
-            // completions may skip the global Vulkan drain. Ordering of the
-            // callbacks themselves, native mapping fences and cache invalidation
-            // remains unchanged.
-            const bool pend=any_pending &&
-                (!isolate || !NativeGpu::PrimaryRendering() || reg ||
-                 m_command_scheduler.HasPendingMemoryPriorityOperations());
-            if(any_pending && !pend && trace) {
-                static std::atomic<uint64_t> skips{0};
-                const auto n=skips.fetch_add(1,std::memory_order_relaxed)+1;
-                if(n==1 || n%1000==0) std::fprintf(stderr,"[present-isolation] avoided unrelated drain=%llu\n",(unsigned long long)n);
-            }
-            registered+=reg;pending+=pend;
-            if(reg || pend) {
-                const auto t=trace?Clock::now():Clock::time_point{};
-                const auto tick=m_command_scheduler.CurrentTick();
-                m_command_scheduler.Finish();
-                const auto f=trace?Clock::now():Clock::time_point{};
-                m_command_scheduler.WaitPriorityOperations(tick);
-                if(trace){finish_ms+=ms(t,f);callbacks_ms+=ms(f,Clock::now());}
-            }
-            const auto t=trace?Clock::now():Clock::time_point{};
-            m_buffer_cache.InvalidateMemory(vaddr,size);
-            m_texture_cache.UnmapMemory(vaddr,size);
-            m_image_heap.UnmapMemory(vaddr,size);
-            {
-                std::lock_guard lock(m_mapped_ranges_mutex);
-                m_mapped_ranges.Subtract(vaddr,size);
-            }
-            if(trace)cache_ms+=ms(t,Clock::now());
-        }
-        if(trace) {
-            const double queue=ms(queued,started),total=ms(queued,Clock::now());
-            static std::atomic<unsigned> samples{0};
-            static std::atomic<uint64_t> batches{0};
-            if(ranges.size()>1) {
-                const auto n=batches.fetch_add(1,std::memory_order_relaxed)+1;
-                if(n==1 || n%100==0) std::fprintf(stderr,"[renderer-batch] batches=%llu ranges=%zu\n",(unsigned long long)n,ranges.size());
-            }
-            if(total>=2.0 && samples.fetch_add(1,std::memory_order_relaxed)<8000)
-                std::fprintf(stderr,"[renderer-unmap] ranges=%zu queue=%.3fms finish=%.3fms callbacks=%.3fms cache=%.3fms total=%.3fms registered=%u pending=%u\n",ranges.size(),queue,finish_ms,callbacks_ms,cache_ms,total,registered,pending);
-        }
-    };
-    // Same lifetime as the original: ranges stay valid until synchronous dispatch returns.
-    if(m_gpu==nullptr || m_gpu->IsStopping()) {unmap();return;}
-    m_gpu->SendCommandSync(unmap);
+	static const bool isolate = [] {
+		const char* v = std::getenv("KYTY_AMM_SKIP_PRESENT_DRAIN");
+		return v && v[0] == '1';
+	}();
+	const auto unmap = [this, ranges] {
+		for (const auto& [vaddr, size]: ranges) {
+			const bool active = m_command_scheduler.Active();
+			const bool registered = active && (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
+			                                    m_texture_cache.IsRegionRegistered(vaddr, size));
+			const bool pending = active && m_command_scheduler.HasPendingPriorityOperations();
+			// MastaG: only classified host-presentation callbacks on native
+			// primary, uncached ranges may avoid draining. Unknown or memory
+			// callbacks retain the original lifetime barrier.
+			const bool drain = pending && (!isolate || !NativeGpu::PrimaryRendering() ||
+			                               registered || m_command_scheduler.HasPendingMemoryPriorityOperations());
+			if (registered || drain) {
+				const auto tick = m_command_scheduler.CurrentTick();
+				m_command_scheduler.Finish();
+				m_command_scheduler.WaitPriorityOperations(tick);
+			}
+			m_buffer_cache.InvalidateMemory(vaddr, size);
+			m_texture_cache.UnmapMemory(vaddr, size);
+			m_image_heap.UnmapMemory(vaddr, size);
+			std::lock_guard lock(m_mapped_ranges_mutex);
+			m_mapped_ranges.Subtract(vaddr, size);
+		}
+	};
+	if (m_gpu == nullptr || m_gpu->IsStopping()) {
+		unmap();
+		return;
+	}
+	m_gpu->SendCommandSync(unmap);
 }
 
 void RenderContext::PrepareBda() {

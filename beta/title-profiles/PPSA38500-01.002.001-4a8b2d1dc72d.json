@@ -329,6 +329,11 @@
         2,
         624
       ],
+      "keep_taa_flag": [
+        2,
+        664,
+        72
+      ],
       "history": [
         [
           2,
@@ -395,11 +400,17 @@
         "display_referred": true,
         "draw_counts": [
           3
-        ]
+        ],
+        "hdr": {
+          "shader_hash": "72d4117c259f8461",
+          "scene_format": 36,
+          "display_referred": false,
+          "note": "MastaG/Vad HDR composite; experimental, requires real HDR validation."
+        }
       },
       "notes": "Grand Theft Auto VI base PS5 2026-11-27 (Claude, from the 11-26 pass captures): TAA be611ec637b50b49 (CS 320x180 x 8x8 at 2560x1440): jittered RGBA16F colour [2,208], Z32F depth read as R32F [2,112], RG16F motion [2,304], RGBA16F history ping-pong read [2,432] / written [2,528] (only the TAA reads it), 1x1 RGBA32F exposure [2,272], resolved RGBA16F output [2,624] (read by ~15 post passes). Post runs at render size into a 2_10_10_10 UNORM scene; the final composite ff9ad6962ce37a33 (3-vertex draw, PS) stretches it to the 3840x2160 8_8_8_8 display with a 5-tap bicubic + blue-noise dither: scene T# at *(ud2:3)+0, constants pointer at +0x20 (source w,h floats at +0/+4, 1/output at +0x18, dither at +0xbc). UI: 26e0b7e0 into a 4K RGBA8 layer, then 7cc7d702 blends it onto the display. Render size: eboot 0x62e6b90 scales the 4K output by {0.769,0.667,0.588,0.5}[mode-1] (rodata 0x9ab8c20); base PS5 1440p = 0.667 (assumed, Performance patch tests it).",
       "jitter_from_image": true,
-      "guide_lines": 1080,
+      "guide_lines": 1440,
       "hudless": {
         "composite_shader_hash": "ff9ad6962ce37a33",
         "scene": [

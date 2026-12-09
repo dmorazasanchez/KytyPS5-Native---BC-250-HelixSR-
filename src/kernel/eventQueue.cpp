@@ -1,4 +1,6 @@
 #include "kernel/eventQueue.h"
+
+#include "diagnostics/criticalPath.h"
 #include "kernel/longWait.h"
 
 #include "common/assert.h"
@@ -395,6 +397,7 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 		const KernelEvent* ev;
 		const int*         out;
 	} returned {ev, out};
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::EventQueue);
 	LongWait long_wait("equeue", reinterpret_cast<const void*>(eq), __builtin_return_address(0),
 	                   timo == nullptr ? ~0ull : static_cast<uint64_t>(*timo));
 	long_wait.SetDescribe(

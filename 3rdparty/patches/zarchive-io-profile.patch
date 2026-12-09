@@ -1,0 +1,208 @@
+--- a/src/zarchivereader.cpp
++++ b/src/zarchivereader.cpp
+@@ -6,6 +6,19 @@
+ #include <zstd.h>
+ #include <lz4.h>
+ #include <cassert>
++#include <chrono>
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#if defined(__linux__)
++#include <fcntl.h>
++#include <unistd.h>
++#include <cerrno>
++#endif
++
++static uint64_t _nowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
+ 
+ static uint64_t _ifstream_getFileSize(std::ifstream& file)
+ {
+@@ -31,7 +44,20 @@
+ ZArchiveReader* ZArchiveReader::OpenFromFile(const std::filesystem::path& path)
+ {
+ 	std::ifstream file;
+-	file.open(path, std::ios_base::in | std::ios_base::binary);
++#if defined(__linux__)
++    struct FdGuard { int fd = -1; ~FdGuard() { if (fd >= 0) ::close(fd); } } payload;
++    const char* advice = std::getenv("KYTY_ZAR_FADVISE");
++    const bool random = advice && std::strcmp(advice, "random") == 0;
++    const bool sequential = advice && std::strcmp(advice, "sequential") == 0;
++    if (random || sequential) {
++        payload.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++        if (payload.fd < 0) return nullptr;
++        file.open("/proc/self/fd/" + std::to_string(payload.fd), std::ios_base::in | std::ios_base::binary);
++        const int rc = ::posix_fadvise(payload.fd, 0, 0, random ? POSIX_FADV_RANDOM : POSIX_FADV_SEQUENTIAL);
++        std::fprintf(stderr, "ZAR payload pread: advice=%s rc=%d\n", advice, rc);
++    } else
++#endif
++    file.open(path, std::ios_base::in | std::ios_base::binary);
+ 	if (!file.is_open())
+ 		return nullptr;
+ 	uint64_t fileSize = _ifstream_getFileSize(file);
+@@ -108,6 +134,16 @@
+ 
+ 	ZArchiveReader* cfs = new ZArchiveReader(std::move(file), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
+ 	cfs->m_lz4 = footer.version == 0x4b594c34u;
++#if defined(__linux__)
++    cfs->m_payload_fd = payload.fd;
++    payload.fd = -1;
++#endif
++    const char* profile = std::getenv("KYTY_ZAR_PROFILE");
++    cfs->m_profile = profile && std::strcmp(profile, "1") == 0;
++    if (cfs->m_profile) {
++        cfs->m_last_report_ns = _nowNs();
++        std::fprintf(stderr, "ZAR profile: codec=%s cache=4MiB\n", cfs->m_lz4 ? "LZ4" : "Zstd");
++    }
+ 	return cfs;
+ }
+ 
+@@ -138,9 +174,58 @@
+ 	m_cacheBlocks.back().next = nullptr;
++	m_zstd_dctx = ZSTD_createDCtx();
+ }
+ 
+ ZArchiveReader::~ZArchiveReader()
+ {
++	if (m_zstd_dctx != nullptr)
++	{
++		ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(m_zstd_dctx));
++		m_zstd_dctx = nullptr;
++	}
++#if defined(__linux__)
++    if (m_payload_fd >= 0) ::close(m_payload_fd);
++#endif
++}
++
++bool ZArchiveReader::ReadPayload(uint64_t offset, void* buffer, uint32_t size)
++{
++    const uint64_t start = m_profile ? _nowNs() : 0;
++    bool ok;
++#if defined(__linux__)
++    if (m_payload_fd >= 0) {
++        size_t done = 0;
++        while (done < size) {
++            const auto n = ::pread(m_payload_fd, static_cast<char*>(buffer) + done, size - done,
++                                   static_cast<off_t>(offset + done));
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) break;
++            done += static_cast<size_t>(n);
++        }
++        ok = done == size;
++    } else
++#endif
++        ok = _ifstream_readBytes(m_file, offset, buffer, size);
++    if (m_profile) {
++        m_io_ns += _nowNs() - start;
++        if (ok) m_packed_bytes += size;
++    }
++    return ok;
++}
+ 
++void ZArchiveReader::ProfileRead(uint64_t bytes, uint64_t start)
++{
++    if (!m_profile) return;
++    const uint64_t now = _nowNs();
++    ++m_requests;
++    m_logical_bytes += bytes;
++    m_service_ns += now - start;
++    if (now - m_last_report_ns >= 5000000000ull) {
++        m_last_report_ns = now;
++        std::fprintf(stderr, "ZAR stats codec=%s requests=%llu logical_bytes=%llu payload_bytes=%llu hits=%llu misses=%llu decoded_blocks=%llu io_ms=%.3f decode_ms=%.3f service_ms=%.3f\n",
++            m_lz4 ? "LZ4" : "Zstd", (unsigned long long)m_requests, (unsigned long long)m_logical_bytes,
++            (unsigned long long)m_packed_bytes, (unsigned long long)m_hits, (unsigned long long)m_misses,
++            (unsigned long long)m_decoded_blocks, m_io_ns / 1e6, m_decode_ns / 1e6, m_service_ns / 1e6);
++    }
+ }
+ 
+ ZArchiveNodeHandle ZArchiveReader::LookUp(std::string_view path, bool allowFile, bool allowDirectory)
+@@ -248,6 +327,7 @@
+ 	if (offset >= fileSize)
+ 		return 0;
+ 	uint64_t bytesToRead = std::min(length, (fileSize - offset));
++    const uint64_t profile_start = m_profile ? _nowNs() : 0;
+ 
+ 	uint64_t rawReadOffset = fileOffset + offset;
+ 	uint64_t remainingBytes = bytesToRead;
+@@ -258,13 +338,16 @@
+ 		uint32_t blockOffset = (uint32_t)(rawReadOffset % _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
+ 		uint32_t stepSize = std::min<uint32_t>(remainingBytes, _ZARCHIVE::COMPRESSED_BLOCK_SIZE - blockOffset);
+ 		CacheBlock* block = GetCachedBlock(blockIdx);
+-		if (!block)
++		if (!block) {
++            ProfileRead(bytesToRead - remainingBytes, profile_start);
+ 			return bytesToRead - remainingBytes;
++        }
+ 		std::memcpy(bufferU8, block->data + blockOffset, stepSize);
+ 		rawReadOffset += stepSize;
+ 		remainingBytes -= stepSize;
+ 		bufferU8 += stepSize;
+ 	}
++    ProfileRead(bytesToRead, profile_start);
+ 	return bytesToRead;
+ }
+ 
+@@ -273,12 +362,14 @@
+ 	auto it = m_blockLookup.find(blockIndex);
+ 	if (it != m_blockLookup.end())
+ 	{
++        if (m_profile) ++m_hits;
+ 		MarkBlockAsMRU(it->second);
+ 		return it->second;
+ 	}
+ 	if (blockIndex >= m_blockCount)
+ 		return nullptr;
+ 	// not in cache
++    if (m_profile) ++m_misses;
+ 	CacheBlock* newBlock = RecycleLRUBlock(blockIndex);
+ 	if (!LoadBlock(newBlock))
+ 	{
+@@ -363,19 +454,24 @@
+ 	if (compressedSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
+ 	{
+ 		// uncompressed block, read directly into cached block
+-		return _ifstream_readBytes(m_file, offset, block->data, compressedSize);
++		return ReadPayload(offset, block->data, compressedSize);
+ 	}
+-	if (!_ifstream_readBytes(m_file, offset, m_blockDecompressionBuffer.data(), compressedSize))
++	if (!ReadPayload(offset, m_blockDecompressionBuffer.data(), compressedSize))
+ 		return false;
++    const uint64_t decode_start = m_profile ? _nowNs() : 0;
+     if (m_lz4) {
+         const int result = LZ4_decompress_safe(
+             reinterpret_cast<const char*>(m_blockDecompressionBuffer.data()),
+             reinterpret_cast<char*>(block->data), static_cast<int>(compressedSize),
+             static_cast<int>(_ZARCHIVE::COMPRESSED_BLOCK_SIZE));
++        if (m_profile) { m_decode_ns += _nowNs() - decode_start; ++m_decoded_blocks; }
+         return result == static_cast<int>(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
+     }
+ 	// decompress
+-	size_t outputSize = ZSTD_decompress(block->data, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, m_blockDecompressionBuffer.data(), compressedSize);
++	size_t outputSize = m_zstd_dctx != nullptr
++		? ZSTD_decompressDCtx(static_cast<ZSTD_DCtx*>(m_zstd_dctx), block->data, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, m_blockDecompressionBuffer.data(), compressedSize)
++		: ZSTD_decompress(block->data, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, m_blockDecompressionBuffer.data(), compressedSize);
++    if (m_profile) { m_decode_ns += _nowNs() - decode_start; ++m_decoded_blocks; }
+ 	return outputSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
+ }
+ 
+--- a/include/zarchive/zarchivereader.h
++++ b/include/zarchive/zarchivereader.h
+@@ -80,6 +80,15 @@
+ 	uint64_t m_compressedDataSize;
+ 	uint64_t m_blockCount;
+ 
++    bool ReadPayload(uint64_t offset, void* buffer, uint32_t size);
++    void ProfileRead(uint64_t bytes, uint64_t start);
++#if defined(__linux__)
++    int m_payload_fd = -1;
++#endif
++    bool m_profile = false;
++    uint64_t m_last_report_ns = 0, m_requests = 0, m_logical_bytes = 0, m_packed_bytes = 0;
++    uint64_t m_hits = 0, m_misses = 0, m_decoded_blocks = 0, m_io_ns = 0, m_decode_ns = 0, m_service_ns = 0;
+ 	bool m_lz4 = false;
++	void* m_zstd_dctx = nullptr;
+ 	std::vector<uint8_t> m_blockDecompressionBuffer;
+ };
+\ No newline at end of file

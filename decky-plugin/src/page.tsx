@@ -5,6 +5,7 @@ import {
   DialogButton,
   DialogControlsSection,
   DialogControlsSectionHeader,
+  DropdownItem,
   Field,
   Tabs,
   ToggleField,
@@ -19,6 +20,8 @@ import {
   gigabytes,
   setGamesDir,
   setHdr,
+  setPluginKeep,
+  setVblankDefault,
   setVideo,
   toast,
   usePlugin,
@@ -118,6 +121,13 @@ function GamesTab({ view, state }: { view: PluginView; state: State }) {
   );
 }
 
+// The refresh rates offered for every game: [what the wrapper takes, its name here].
+const VBLANK_RATES: [string, string][] = [
+  ["60", "60 Hz (default)"],
+  ["90", "90 Hz"],
+  ["120", "120 Hz"],
+];
+
 function DisplayTab({ view, state }: { view: PluginView; state: State }) {
   const { busy, run } = view;
   return (
@@ -136,6 +146,22 @@ function DisplayTab({ view, state }: { view: PluginView; state: State }) {
             })
           }
         />
+        <DropdownItem
+          label="Refresh rate"
+          description={
+            "The rate Kyty gives games, for every game (a game's page can set its own). Kyty paces the frames on it: " +
+            "match the screen, 120 Hz on a 120 Hz one. Applies from the next game start"
+          }
+          rgOptions={VBLANK_RATES.map(([data, label]) => ({ data, label }))}
+          selectedOption={state.vblank}
+          disabled={!!busy}
+          onChange={(option) =>
+            run("Refresh rate", async () => {
+              const r = await setVblankDefault(option.data);
+              if (!r.ok) toast(r.log || "failed");
+            })
+          }
+        />
       </DialogControlsSection>
       <DialogControlsSection>
         <DialogControlsSectionHeader>Animations</DialogControlsSectionHeader>
@@ -149,6 +175,41 @@ function DisplayTab({ view, state }: { view: PluginView; state: State }) {
             onChange={(on) =>
               run("Video", async () => {
                 const r = await setVideo(kind, on);
+                if (!r.ok) toast(r.log || "failed");
+              })
+            }
+          />
+        ))}
+      </DialogControlsSection>
+    </Scroll>
+  );
+}
+
+function PluginsTab({ view, state }: { view: PluginView; state: State }) {
+  const { busy, run } = view;
+  return (
+    <Scroll>
+      <DialogControlsSection>
+        <DialogControlsSectionHeader>Decky plugins during a game</DialogControlsSectionHeader>
+        <Field
+          label="Turned off while a game runs"
+          description={
+            "Steam is unloaded while a game runs, but Decky plugins keep running and hold memory the game needs. " +
+            "They are turned off at the start (the way Decky's own menu does) and back on when you leave the game. " +
+            "Turn one on here to leave it running. This Decky plugin always stays on"
+          }
+        />
+        {state.plugins.length === 0 && <Field label="No other Decky plugin installed" />}
+        {state.plugins.map((p) => (
+          <ToggleField
+            key={p.name}
+            label={p.name}
+            description={p.keep ? "Stays on during a game" : "Turned off during a game"}
+            checked={p.keep}
+            disabled={!!busy}
+            onChange={(on) =>
+              run("Decky plugins", async () => {
+                const r = await setPluginKeep(p.name, on);
                 if (!r.ok) toast(r.log || "failed");
               })
             }
@@ -180,6 +241,7 @@ export function Page() {
         tabs={[
           { id: "games", title: "Games", content: <GamesTab view={view} state={state} /> },
           { id: "display", title: "Display", content: <DisplayTab view={view} state={state} /> },
+          { id: "plugins", title: "Decky plugins", content: <PluginsTab view={view} state={state} /> },
         ]}
       />
     </Screen>

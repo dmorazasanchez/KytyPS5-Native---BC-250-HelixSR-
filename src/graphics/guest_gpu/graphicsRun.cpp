@@ -123,20 +123,20 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	done->acquire();
 }
 
-void GuestGpu::Submit(std::span<const uint32_t> commands, uint64_t flip_watermark) {
+void GuestGpu::Submit(std::span<const uint32_t> commands, uint64_t flip_watermark, bool copy_commands) {
 	if (commands.empty()) {
 		return;
 	}
 	Submission submission;
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 0;
-	submission.commands = commands;
+	submission.SetCommands(commands, copy_commands);
 	submission.flip_watermark =
 	    flip_watermark != UINT64_MAX ? flip_watermark : m_renderer.GetVideoOut().NextFlipRequestId();
 	Enqueue(std::move(submission));
 }
 
-void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands) {
+void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands, bool copy_commands) {
 	EXIT_IF(commands.empty());
 
 	EXIT_NOT_IMPLEMENTED(queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount);
@@ -145,7 +145,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	Submission submission;
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 1 + compute_queue;
-	submission.commands = commands;
+	submission.SetCommands(commands, copy_commands);
 	Enqueue(std::move(submission));
 }
 
@@ -183,6 +183,52 @@ bool GuestGpu::SubmitEopFlipRequest(uint64_t request_id) {
 	m_submission_count++;
 	m_work_available.Signal();
 	return true;
+}
+
+bool GuestGpu::SubmitEopFlipAhead(uint32_t context) {
+	if (IsGpuThread()) return false;
+	using Clock = std::chrono::steady_clock;
+	const auto start = Clock::now();
+	auto ahead = std::make_shared<FlipAhead>();
+	ahead->context = context;
+	ahead->deadline = start + std::chrono::milliseconds(8);
+	Submission submission;
+	submission.type = SubmissionType::EopFlip;
+	submission.flip_ahead = ahead;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		if (!m_accepting || m_drained) return false;
+		InsertAfterEopFlips(m_queues[0], std::move(submission));
+		m_submission_count++;
+		m_work_available.Signal();
+	}
+	const bool submitted = ahead->submitted.try_acquire_until(ahead->deadline);
+	const bool copied = submitted && ahead->copied;
+	const char* timing = std::getenv("KYTY_LOG_STREAMING_TIMING");
+	if (timing != nullptr && timing[0] == '1') {
+		const auto now = Clock::now();
+		const double ms = std::chrono::duration<double, std::milli>(now - start).count();
+		static std::mutex stats_mutex;
+		std::lock_guard lock(stats_mutex);
+		static auto since = start;
+		static uint64_t count = 0, copies = 0, timeouts = 0;
+		static double sum = 0, longest = 0;
+		++count;
+		copies += copied;
+		timeouts += !submitted;
+		sum += ms;
+		longest = std::max(longest, ms);
+		const double seconds = std::chrono::duration<double>(now - since).count();
+		if (seconds >= 5) {
+			std::fprintf(stderr, "[flip-ahead] window=%.2fs attempts=%llu copies=%llu timeouts=%llu worker_wait avg=%.3fms max=%.3fms total=%.1fms/s\n",
+			             seconds, static_cast<unsigned long long>(count), static_cast<unsigned long long>(copies),
+			             static_cast<unsigned long long>(timeouts), sum / static_cast<double>(count), longest, sum / seconds);
+			since = now;
+			count = copies = timeouts = 0;
+			sum = longest = 0;
+		}
+	}
+	return copied;
 }
 
 void GuestGpu::InsertAfterEopFlips(std::deque<Submission>& queue, Submission&& submission) {
@@ -683,7 +729,14 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::EopFlip: {
-			if (submission.flip_request_id != 0) {
+			if (auto& ahead = submission.flip_ahead; ahead != nullptr) {
+				if (std::chrono::steady_clock::now() < ahead->deadline) {
+					auto& scheduler = m_renderer.GetCommandScheduler();
+					ahead->copied = m_renderer.GetVideoOut().PrepareFlipAhead(ahead->context, scheduler.Current());
+					if (ahead->copied) scheduler.Flush();
+				}
+				ahead->submitted.release();
+			} else if (submission.flip_request_id != 0) {
 				cp.EopFlipRequest(submission.flip_request_id);
 			} else {
 				cp.EopFlip(submission.eop_flip[0], submission.eop_flip[1], submission.eop_flip[2],

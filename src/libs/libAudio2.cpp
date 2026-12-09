@@ -963,6 +963,19 @@ int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortS
 	g_audioout2_state_mutex.Lock();
 	if (auto* port_state = audioout2_find_port_locked(port); port_state != nullptr) {
 		state->num_channels = audioout2_data_format_channels(port_state->data_format);
+		// Report where each port type plays, as sceAudioOutGetPortState does (audio.cpp).
+		// Reporting output 1 (TV) for pad ports caused titles like PPSA38500 to feed silence to
+		// controller-speaker and HD-haptics ports (ported from humdrum725 4c4d4848f / MastaG 2678dd0dc).
+		if (!audioout2_port_type_is_object(port_state->port_type)) {
+			switch (audioout2_port_type_to_audio_out_type(port_state->port_type)) {
+				case AUDIO_OUT_PORT_TYPE_VOICE:
+				case AUDIO_OUT_PORT_TYPE_PERSONAL: state->output = 0x40; break;
+				case AUDIO_OUT_PORT_TYPE_PADSPK:
+				case AUDIO_OUT_PORT_TYPE_VIBRATION: state->output = 4; break;
+				case AUDIO_OUT_PORT_TYPE_AUX: state->output = 0x80; break;
+				default: state->output = 1; break;
+			}
+		}
 	}
 	g_audioout2_state_mutex.Unlock();
 

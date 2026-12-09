@@ -1,5 +1,6 @@
 #include "graphics/native_gpu/nativePm4.h"
 #include "graphics/native_gpu/nativePassCapture.h"
+#include "graphics/native_gpu/nativeShadow.h"
 
 #include <algorithm>
 #include <array>
@@ -335,6 +336,45 @@ void TestComputeCuClamp() {
 	Check(seen, "the SET_SH_REG passes through");
 }
 
+void TestRegisterRangeIdentity() {
+	for (bool direct: {false, true}) {
+		Pm4Translator t;
+		t.SetPs5RegOverrides(true);
+		t.SetTargetMask(0x55u);
+		t.SetDepthDebugMode(Pm4Translator::DepthDebugMode::HizOff);
+		t.SetComputeCuClamp({0x55u, 0x33u, 0u, 0xf0u});
+		std::vector<uint32_t> dcb;
+		Append(dcb, IT_SET_CONTEXT_REG, {0x2u, 0x1234u, 0xffu, 0x5678u}, false);
+		Append(dcb, IT_SET_CONTEXT_REG, {0x8du, 0xabcdu, 0xffu, 0xdef0u}, false);
+		Append(dcb, IT_SET_CONTEXT_REG, {0x30fu, 0x123u, 0u, 0x456u}, false);
+		Append(dcb, IT_SET_SH_REG, {0x215u, 0x987u, 0xffu, 0xffu, 0x321u, 0x543u, 0xffu, 0x111u}, true);
+		Append(dcb, IT_SET_SH_REG, {0x240u, 0xaabbccdd, 0x12345678}, true);
+		Append(dcb, IT_SET_SH_REG, {0x00cu, 0x11111111u, 0x22222222u}, false);
+		Append(dcb, IT_SET_SH_REG, {0x010u, 0x33333333u, 0x44444444u}, false);
+		Append(dcb, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+		if (direct) {
+			t.SetDirectRuns(10000);
+			t.SetSource({{0u, static_cast<uint32_t>(dcb.size()), 0x100000000ull}});
+		}
+		auto r = t.Translate(dcb);
+		Check(r.ok, "range patch fixture translates");
+		std::map<uint32_t, std::vector<uint32_t>> writes;
+		for (const auto& pkt: Decode(r.ib)) {
+			if ((pkt.op == IT_SET_CONTEXT_REG || pkt.op == IT_SET_SH_REG) && !pkt.body.empty()) {
+				writes[pkt.body[0]] = pkt.body;
+			}
+		}
+		Check(writes[0x2u] == std::vector<uint32_t>({0x2u, 0x1234u, 0xeau, 0x5678u}), "Hiz patch and neighbours");
+		Check(writes[0x8du] == std::vector<uint32_t>({0x8du, 0xabcdu, 0x55u, 0xdef0u}), "target mask and neighbours");
+		Check(writes[0x30fu] == std::vector<uint32_t>({0x30fu, 0x123u, 4u, 0x456u}), "PS5 override and neighbours");
+		Check(writes[0x215u] == std::vector<uint32_t>({0x215u, 0x987u, 0x55u, 0x33u, 0x321u, 0x543u, 0xf0u, 0x111u}),
+		      "CU clamp and neighbours");
+		Check(writes[0x240u] == std::vector<uint32_t>({0x240u, 0xaabbccdd, 0x12345678}), "ordinary SH identity");
+		Check(writes[0x00cu] == std::vector<uint32_t>({0x00cu, 0x11111111u, 0x22222222u}), "coalesced SH run 1");
+		Check(writes[0x010u] == std::vector<uint32_t>({0x010u, 0x33333333u, 0x44444444u}), "coalesced SH run 2");
+	}
+}
+
 void TestUconfigWhitelist() {
 	Pm4Translator t;
 	// 0x243 (VGT_INDEX_TYPE) is allowed; 0x300 is not.
@@ -501,6 +541,16 @@ void TestWaitRegMemDropped() {
 	std::vector<uint32_t> reg_wait;
 	Append(reg_wait, 0x93u, {0x05u, 0x1234u, 0u, 0u, 0u, 0u, 0u, 10u}, false);
 	Check(!t.Translate(reg_wait).ok, "register wait refused");
+
+	std::vector<uint32_t> constant_waits;
+	constexpr uint32_t kUnmapped = 0x1000;
+	Append(constant_waits, 0x93u, {0x10u, kUnmapped, 0u, 1u, 0u, ~0u, ~0u, 10u}, false);
+	Append(constant_waits, 0x93u, {0x13u, kUnmapped, 0u, 0u, 0u, 0u, 0u, 10u}, false);
+	Append(constant_waits, 0x93u, {0x13u, kUnmapped, 0u, 1u, 0u, 0u, 0u, 10u}, false);
+	const auto constants = t.Translate(constant_waits);
+	Check(constants.ok && constants.stats.waits_unmet == 1, "ALWAYS and zero-mask comparisons have no memory read");
+	Check(constants.unmet_waits.size() == 1 && constants.unmet_waits.front().addr == 0,
+	      "an unsatisfied constant wait carries no address for deferred polling");
 }
 
 void TestDmaData() {
@@ -763,6 +813,76 @@ void TestIndirectDraws() {
 
 // The PS5's CP keeps the indirect draw base and the gfx ring's dispatch base apart (SET_BASE's shader type); the
 // BC-250's keeps one. Each indirect consumer gets its own base back right before it.
+void TestTypedBaseElision() {
+	constexpr uint64_t    draw = 0x210000000ull, dispatch = 0x230000000ull;
+	std::vector<uint32_t> dcb;
+	auto                  base = [&](uint64_t va, bool compute) {
+		Append(dcb, 0x11u, {1u, static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32u)}, compute);
+	};
+	auto draw_one     = [&] { Append(dcb, 0x25u, {0x40u, 0u, 0u, 0u}, false); };
+	auto dispatch_one = [&] { Append(dcb, 0x16u, {0x40u, 0x41u}, true); };
+	base(draw, false);
+	for (unsigned i = 0; i < 64; ++i) {
+		Append(dcb, IT_SET_SH_REG, {0x00cu, i}, false);
+		draw_one();
+	}
+	base(dispatch, true);
+	dispatch_one();
+	dispatch_one();
+	draw_one();
+	draw_one();
+	dispatch_one();
+	dispatch_one();
+	Append(dcb, 0x12u, {0u}, false);
+	draw_one();
+	draw_one();
+	std::vector<std::pair<uint32_t, uint64_t>> oracle;
+	for (bool on: {false, true}) {
+		Pm4Translator t;
+		t.SeedPs5Defaults();
+		t.SetTypedBaseElision(on);
+		const auto r = t.Translate(dcb);
+		Check(r.ok && ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx), "typed-base stream validates");
+		uint64_t                                   actual = 0;
+		std::vector<std::pair<uint32_t, uint64_t>> consumers;
+		for (const auto& p: Decode(r.ib)) {
+			if (p.op == 0x11u && p.body.size() == 3 && p.body[0] == 1) {
+				actual = static_cast<uint64_t>(p.body[1]) | (static_cast<uint64_t>(p.body[2]) << 32u);
+			}
+			if (p.op == 0x25u || p.op == 0x16u) {
+				consumers.emplace_back(p.op, actual);
+			}
+		}
+		Check(consumers.size() == 72, "all indirect consumers retained");
+		if (!on) {
+			oracle = consumers;
+		} else {
+			Check(consumers == oracle, "every indirect consumer sees exactly the reference hardware base");
+		}
+		Check(r.stats.set_base_proven >= 64 && r.stats.set_base_elided == (on ? r.stats.set_base_proven : 0u),
+		      "repeated restores proven without losing switches");
+		for (const auto& [op, va]: consumers) {
+			Check(va == (op == 0x25u ? draw : dispatch), "separate guest bases preserved");
+		}
+	}
+	Pm4Translator t;
+	t.SeedPs5Defaults();
+	t.SetTypedBaseElision(true);
+	std::vector<uint32_t> unsafe;
+	Append(unsafe, 0x11u, {1u, static_cast<uint32_t>(draw), static_cast<uint32_t>(draw >> 32u)}, false);
+	Append(unsafe, 0x25u, {0x40u, 0u, 0u, 0u}, false);
+	Append(unsafe, 0x25u, {0x40u, 0u, 0u, 0u}, false);
+	unsafe[9] |= 1u;
+	Append(unsafe, 0x25u, {0x40u, 0u, 0u, 0u}, false);
+	const auto r = t.Translate(unsafe);
+	Check(r.ok && r.stats.set_base_elided == 1, "predicate invalidates local hardware base proof");
+	std::vector<uint32_t> later;
+	Append(later, 0x25u, {0x40u, 0u, 0u, 0u}, false);
+	const auto second = t.Translate(later);
+	Check(second.ok && second.stats.set_base_typed == 1 && second.stats.set_base_elided == 0,
+	      "next submission restores its own base");
+}
+
 void TestTypedIndirectBases() {
 	Pm4Translator         t;
 	std::vector<uint32_t> dcb;
@@ -1087,6 +1207,14 @@ bool IsTrackerPacket(const std::vector<uint32_t>& ib, uint32_t dw) {
 // labels before the segment's tracker release); one with CP_SYNC, none, and KYTY_NATIVE_GPU_CP_DMA_IDLE=0 none.
 // SetDisplayCopies: a video-out buffer's plain copy is filled right before the buffer's flip.
 void TestDisplayCopy() {
+	using Libs::Graphics::NativeGpu::NativeDisplaySurface;
+	const NativeDisplaySurface surface {0x4000, 0x10000, 0x20000, 0x1000, 0x30000, 0x3f000, 128, 128, 4, 2};
+	auto registered_again = surface;
+	registered_again.plain += 0x10000;
+	registered_again.label += 8;
+	Check(surface.SameDccLayout(registered_again), "same render surface can retain DCC across re-registration");
+	registered_again.metadata += 0x1000;
+	Check(!surface.SameDccLayout(registered_again), "changed DCC metadata invalidates learned state");
 	constexpr uint64_t kCode   = 0x400003fed000ull;
 	constexpr uint64_t kTable  = 0x400003fed100ull;
 	constexpr uint64_t kLabel  = 0x7000001000ull;
@@ -1335,7 +1463,8 @@ void TestDirectRuns() {
 		Pm4Translator t;
 		t.SetDirectRuns(1000);
 		t.SetSource({{0u, static_cast<uint32_t>(dcb.size()), kVa}});
-		Check(t.Translate(dcb).stats.direct_ib2 == 0, "a stretch under the minimum is copied");
+		const auto r = t.Translate(dcb);
+		Check(r.stats.direct_ib2 == 0 && r.stats.direct_short_dw == run_dw, "a stretch under the minimum is counted and copied");
 	}
 	{
 		// Two pieces: dwords [0, 150) at kVa, the rest at another address.
@@ -1345,6 +1474,24 @@ void TestDirectRuns() {
 		auto r = t.Translate(dcb);
 		Check(r.ok && r.stats.direct_ib2 == 2 && has_ib2(r.ib, kVa, 150u) && has_ib2(r.ib, 0x200000000ull, run_dw - 150u),
 		      "the stretch is split where its guest memory is");
+	}
+	{
+		Pm4Translator t;
+		t.SetDirectRuns(64);
+		t.SetSource({{0u, 150u, kVa}, {150u, run_dw - 150u, 0x200000000ull, false}});
+		const auto r      = t.Translate(dcb);
+		const auto copied = Pm4Translator {}.Translate(dcb);
+		Check(r.ok && r.stats.direct_ib2 == 0 && r.ib == copied.ib,
+		      "a source address retained for packet matching cannot make ineligible memory executable");
+	}
+	{
+		Pm4Translator t;
+		t.SetDirectRuns(64);
+		t.SetSource({{0u, 151u, kVa}, {151u, run_dw - 151u, 0x200000000ull}});
+		const auto r      = t.Translate(dcb);
+		const auto copied = Pm4Translator {}.Translate(dcb);
+		Check(r.ok && r.stats.direct_ib2 == 0 && r.stats.direct_source_dw == run_dw && r.ib == copied.ib,
+		      "a GPU source split inside a packet takes the exact copied path");
 	}
 	{
 		// Native labels: the segment's tracker store after the run still holds its points.
@@ -3263,6 +3410,17 @@ void TestFlattenIndirectBuffers() {
 	buf = branch(called, 3);
 	out.clear();
 	Check(!FlattenIndirectBuffers(buf, &out), "a branch on memory is not inlined");
+	// End-to-end branches replace the current buffer, so they do not consume call depth.
+	std::array<std::vector<uint32_t>, 20> jumps;
+	for (size_t i = jumps.size(); i-- > 0;) {
+		const auto& target = i + 1 == jumps.size() ? called : jumps[i + 1];
+		jumps[i] = branch(target, 0);
+		jumps[i].push_back(0x80000000u); // type-2 padding after a terminal branch
+	}
+	out.clear();
+	Check(FlattenIndirectBuffers(jumps.front(), &out) && out == called,
+	      "terminal branches must flatten beyond the nested-call depth");
+
 
 	// SetFlattenBranchLog (KYTY_NATIVE_GPU_LOG_BRANCHES=1): a line per always-taken branch, once, saying what the parent
 	// runs after it and where the target ends; the flattening is the same.
@@ -4272,6 +4430,77 @@ void TestCpShadowClearState() {
 	Check(LoadRanges(Decode(r2.ib), IT_LOAD_CX, false) == decltype(LoadRanges(p1, 0, false)) {{0x10u, 1u}}, "the next restore LOADs the defaults only");
 	cp.Job(AsJob(r2.ib));
 	Check(cp.cx[0x30] == ToyCp::Csb(0x30u) && cp.cx[0x10] == 1u, "so the cleared register stays at the clear state, as today");
+}
+
+void TestGraphicsRestoreRuns() {
+	Pm4Translator t;
+	Start(t, {{0x10u, 11u}, {0x11u, 12u}, {0x13u, 13u}}, {{0x1feu, 21u}, {0x1ffu, 22u}, {0x200u, 23u}, {0x201u, 24u}},
+	      {{0x242u, 4u}, {0x243u, 0x480u}, {0x24eu, 31u}, {0x24fu, 32u}, {0x250u, 33u}});
+	std::vector<uint32_t> dcb;
+	Append(dcb, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+	auto r = t.Translate(dcb);
+	Check(r.ok, "graphics restore translates");
+	auto                                      pkts = Decode(r.ib);
+	std::vector<std::pair<uint32_t, uint32_t>> cx, sh;
+	unsigned                                   cx_packets = 0;
+	for (auto& p: pkts) {
+		if (p.op == IT_DRAW_INDEX_AUTO) {
+			break;
+		}
+		if (p.op == IT_SET_CONTEXT_REG && p.body[0] >= 0x10u && p.body[0] <= 0x13u) {
+			++cx_packets;
+			for (size_t i = 1; i < p.body.size(); ++i) {
+				cx.emplace_back(p.body[0] + static_cast<uint32_t>(i) - 1u, p.body[i]);
+			}
+		}
+		if (p.op == IT_SET_SH_REG && p.body[0] >= 0x1feu && p.body[0] <= 0x201u) {
+			for (size_t i = 1; i < p.body.size(); ++i) {
+				const uint32_t off = p.body[0] + static_cast<uint32_t>(i) - 1u;
+				Check(p.compute == (off >= 0x200u), "SH class boundary stays separate");
+				sh.emplace_back(off, p.body[i]);
+			}
+		}
+	}
+	Check(cx == Regs {{0x10u, 11u}, {0x11u, 12u}, {0x13u, 13u}}, "same ordered context writes and holes");
+	Check(sh == Regs {{0x1feu, 21u}, {0x1ffu, 22u}, {0x200u, 23u}, {0x201u, 24u}}, "same ordered shader writes");
+	const char* e = std::getenv("KYTY_NATIVE_GPU_PACK_RESTORE");
+	Check(cx_packets == (e != nullptr && e[0] == '0' ? 3u : 2u), "pack only adjacent context registers");
+}
+
+void TestComputeRestoreRuns() {
+	Pm4Translator t;
+	t.SetComputeQueue(true);
+	t.SetComputeRing(true);
+	t.SetComputeCuClamp({0x55u, 0x33u, 0u, 0xf0u});
+	std::vector<uint32_t> seed;
+	Append(seed, IT_SET_SH_REG, {0x216u, 0xffu, 0xffu}, true);
+	Append(seed, IT_SET_SH_REG, {0x219u, 0x1234u, 0xffu}, true);
+	Append(seed, IT_SET_SH_REG, {0x240u, 0xabcdu, 0x9876u, 0x1122u}, true);
+	Append(seed, IT_DISPATCH_DIRECT, {1u, 1u, 1u, 1u}, true);
+	Check(t.Translate(seed).ok, "seed compute restore state");
+	std::vector<uint32_t> acb;
+	Append(acb, IT_DISPATCH_DIRECT, {1u, 1u, 1u, 1u}, true);
+	auto r = t.Translate(acb);
+	Check(r.ok && r.stats.preamble_sh == 7, "restore seven registers");
+	std::vector<std::vector<uint32_t>> runs;
+	for (const auto& pkt: Decode(r.ib)) {
+		if (pkt.op == IT_DISPATCH_DIRECT) {
+			break;
+		}
+		if (pkt.op == IT_SET_SH_REG) {
+			Check(pkt.compute, "MEC run compute bit");
+			runs.push_back(pkt.body);
+		}
+	}
+	const char* pack_env = std::getenv("KYTY_NATIVE_GPU_PACK_RESTORE");
+	const bool  packed   = pack_env == nullptr || pack_env[0] != '0';
+	const std::vector<std::vector<uint32_t>> expected =
+	    packed ? std::vector<std::vector<uint32_t>> {{0x216u, 0x55u, 0x33u}, {0x219u, 0x1234u, 0xf0u}, {0x240u, 0xabcdu, 0x9876u, 0x1122u}}
+	           : std::vector<std::vector<uint32_t>> {{0x216u, 0x55u}, {0x217u, 0x33u}, {0x219u, 0x1234u}, {0x21au, 0xf0u},
+	                                                 {0x240u, 0xabcdu}, {0x241u, 0x9876u}, {0x242u, 0x1122u}};
+	Check(runs == expected, "restore runs preserve order, values, clamps and gaps");
+	uint32_t bad = 0;
+	Check(ValidateNativeIb(r.ib, false, &bad, NativeIbKind::Compute), "batched restore passes MEC validator");
 }
 
 // A compute ring never shadows: MEC has no CONTEXT_CONTROL.
@@ -7312,6 +7541,7 @@ int main() {
 	TestIndirectContextExpansion();
 	TestIndirectShComputeBit();
 	TestComputeCuClamp();
+	TestRegisterRangeIdentity();
 	TestUconfigWhitelist();
 	TestUconfigProbed();
 	TestIndirectTablesVerbatim();
@@ -7335,6 +7565,7 @@ int main() {
 	TestCpDmaIdle();
 	TestIndirectDraws();
 	TestTypedIndirectBases();
+	TestTypedBaseElision();
 	TestIndirectArgumentResidency();
 	TestIndirectMultiDraws();
 	TestContextStatePushPop();
@@ -7393,6 +7624,8 @@ int main() {
 	TestCpShadowKeepsFirstSegment();
 	TestCpShadowResume();
 	TestCpShadowClearState();
+	TestGraphicsRestoreRuns();
+	TestComputeRestoreRuns();
 	TestCpShadowComputeRing();
 	TestCpShadowClasses();
 	TestCpShadowCompare();

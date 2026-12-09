@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+pids=()
+cleanup() {
+    rm -f "$XDG_RUNTIME_DIR/ps5-minimal-ready"
+    if (( ${#pids[@]} )); then kill "${pids[@]}" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+# Audio runs inside this login, without a shared systemd user manager.
+/usr/bin/pipewire & pids+=("$!")
+for ((i=0; i<100; i++)); do
+    [[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] && break
+    kill -0 "${pids[0]}"
+    sleep 0.05
+done
+[[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]]
+/usr/bin/pipewire-pulse & pids+=("$!")
+/usr/bin/wireplumber & pids+=("$!")
+# Default to fixed-refresh DRM output without forced --adaptive-sync: the static, event-driven
+# Avalonia launcher GUI can trigger VRR/LFC re-sync or cursor/plane transitions (black screen on
+# mouse/keyboard input) on some HDMI/DP displays when adaptive sync is forced unconditionally.
+# Users can opt in via --install-gaming-mode --adaptive-sync / --force-composition, or via
+# /etc/ps5-minimal/compositor.conf or ~/.config/KytyPS5-Beta/gaming-mode.conf.
+read_conf() {
+    local file="$1" key val
+    [[ -r "$file" ]] || return 0
+    while IFS='=' read -r key val; do
+        key="${key%%#*}"; key="${key//[[:space:]]/}"
+        [[ -n "$key" ]] || continue
+        val="${val%%#*}"; val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+        case "$key" in
+            PS5_MINIMAL_ADAPTIVE_SYNC) [[ "$val" == 0 || "$val" == 1 ]] && adaptive_sync="$val" ;;
+            PS5_MINIMAL_FORCE_COMPOSITION) [[ "$val" == 0 || "$val" == 1 ]] && force_composition="$val" ;;
+            PS5_MINIMAL_DISABLE_LAYERS) [[ "$val" == 0 || "$val" == 1 ]] && disable_layers="$val" ;;
+            PS5_MINIMAL_OUTPUT_WIDTH) [[ "$val" =~ ^[0-9]{3,5}$ ]] && out_w="$val" ;;
+            PS5_MINIMAL_OUTPUT_HEIGHT) [[ "$val" =~ ^[0-9]{3,5}$ ]] && out_h="$val" ;;
+            PS5_MINIMAL_REFRESH) [[ "$val" =~ ^[0-9]{2,3}$ ]] && out_r="$val" ;;
+        esac
+    done < "$file"
+}
+adaptive_sync="${PS5_MINIMAL_ADAPTIVE_SYNC:-0}"
+force_composition="${PS5_MINIMAL_FORCE_COMPOSITION:-0}"
+disable_layers="${PS5_MINIMAL_DISABLE_LAYERS:-0}"
+out_w="${PS5_MINIMAL_OUTPUT_WIDTH:-}"
+out_h="${PS5_MINIMAL_OUTPUT_HEIGHT:-}"
+out_r="${PS5_MINIMAL_REFRESH:-}"
+read_conf /etc/ps5-minimal/compositor.conf
+read_conf "${XDG_CONFIG_HOME:-$HOME/.config}/KytyPS5-Beta/gaming-mode.conf"
+
+gs_args=(--backend drm --expose-wayland --xwayland-count 1)
+[[ -n "$out_w" && -n "$out_h" ]] && gs_args+=(-W "$out_w" -H "$out_h")
+[[ -n "$out_r" ]] && gs_args+=(-r "$out_r")
+[[ "$adaptive_sync" == 1 ]] && gs_args+=(--adaptive-sync)
+[[ "$force_composition" == 1 ]] && gs_args+=(--force-composition)
+[[ "$disable_layers" == 1 ]] && gs_args+=(--disable-layers)
+printf '[ps5-minimal-compositor] launching gamescope %s\n' "${gs_args[*]}" >&2
+/usr/bin/gamescope "${gs_args[@]}" -- /usr/local/libexec/ps5-minimal-launcher

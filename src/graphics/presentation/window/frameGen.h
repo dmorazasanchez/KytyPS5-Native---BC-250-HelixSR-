@@ -45,6 +45,9 @@ public:
 	// The colour encoding of the frames that follow: PQ (BT.2100 HDR) or SDR. FSR reads them with that transfer
 	// function; a change re-creates its contexts (and so resets the history) on the next frame.
 	void SetHdr(bool pq);
+	// Output extent for `generated`: working resolution when KYTY_FRAMEGEN_WORKING_HEIGHT downscales below `real`
+	// (eliminates an intermediate 4K blit + working_output image; Swapchain blits directly to the swapchain).
+	[[nodiscard]] vk::Extent2D OutputExtent(vk::Extent2D real) const;
 
 	// Step 1, with `real` in TRANSFER_SRC_OPTIMAL: takes this flip's guides and makes the half-size copy for
 	// optical flow. False when there is nothing to interpolate with (no guides, unsupported frame): present

@@ -1,5 +1,7 @@
 #include "kernel/syncOnAddress.h"
 
+#include "diagnostics/criticalPath.h"
+
 #include "common/threads.h"
 #include "libs/errno.h"
 
@@ -24,7 +26,10 @@ namespace Libs::LibKernel::SyncOnAddress {
 
 namespace {
 
-constexpr uint32_t SIGNAL_POLL_MICROS = 10000;
+// Between looks for a pending guest signal (Common::GuestWaitSliceMicros).
+static uint32_t SignalPollMicros() {
+	return Common::GuestWaitSliceMicros();
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -56,7 +61,7 @@ struct WaitDeadline {
 
 [[nodiscard]] uint32_t GetWaitSliceMicros(const WaitDeadline& deadline, bool first_wait) {
 	if (!deadline.finite) {
-		return SIGNAL_POLL_MICROS;
+		return SignalPollMicros();
 	}
 
 	const auto now = Clock::now();
@@ -66,7 +71,7 @@ struct WaitDeadline {
 
 	const auto remaining =
 	    std::chrono::ceil<std::chrono::microseconds>(deadline.end - now).count();
-	return static_cast<uint32_t>(std::min<int64_t>(remaining, SIGNAL_POLL_MICROS));
+	return static_cast<uint32_t>(std::min<int64_t>(remaining, SignalPollMicros()));
 }
 
 void PollSignals(signal_poll_func_t signal_poll) {
@@ -126,7 +131,14 @@ int WaitLinux(volatile T* address, T expected, const WaitDeadline& deadline,
 			timeout           = &remaining;
 		}
 
-		const long result = syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, word_value, timeout, nullptr, 0);
+		long result;
+		{
+			Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Futex);
+			result = syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, word_value, timeout, nullptr, 0);
+			if (result < 0 && errno == EAGAIN) {
+				p0_wait.NoBlock();
+			}
+		}
 		if (result == 0) {
 			return OK;
 		}

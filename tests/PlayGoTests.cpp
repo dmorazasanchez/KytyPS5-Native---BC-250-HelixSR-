@@ -22,7 +22,6 @@ struct PlayGoInitParams {
 	uint32_t    reserved;
 };
 
-constexpr int      PLAYGO_ERROR_BAD_CHUNK_ID = static_cast<int>(0x80B2000Cu);
 constexpr int8_t   PLAYGO_LOCUS_LOCAL_FAST   = 3;
 constexpr uint32_t PLAYGO_BUFFER_SIZE        = 2u * 1024u * 1024u;
 
@@ -72,8 +71,8 @@ private:
 	Loader::SymbolDatabase m_symbols;
 };
 
-TEST_F(PlayGo, PackageWithoutChunkMetadataHasOnlyChunkZeroInstalled) {
-	ASSERT_EQ(OpenAndCountChunks(false), 1u);
+TEST_F(PlayGo, PackageWithoutChunkMetadataReportsAllChunksInstalled) {
+	ASSERT_EQ(OpenAndCountChunks(false), 1000u);
 
 	const auto get_locus =
 	    Find<int(KYTY_SYSV_ABI*)(int, const uint16_t*, uint32_t, int8_t*)>("uWIYLFkkwqk");
@@ -82,7 +81,8 @@ TEST_F(PlayGo, PackageWithoutChunkMetadataHasOnlyChunkZeroInstalled) {
 	EXPECT_EQ(get_locus(1, &chunk_zero, 1, &locus), 0);
 	EXPECT_EQ(locus, PLAYGO_LOCUS_LOCAL_FAST);
 	const uint16_t chunk_one = 1;
-	EXPECT_EQ(get_locus(1, &chunk_one, 1, &locus), PLAYGO_ERROR_BAD_CHUNK_ID);
+	EXPECT_EQ(get_locus(1, &chunk_one, 1, &locus), 0);
+	EXPECT_EQ(locus, PLAYGO_LOCUS_LOCAL_FAST);
 }
 
 TEST_F(PlayGo, PlayGoHackReportsDefaultChunksWithoutMetadata) {

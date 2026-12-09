@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -29,6 +30,10 @@ static constexpr uint64_t PLAYGO_LANGUAGE_MASK_ALL      = 0xffffffffffffffffull;
 static constexpr uint64_t PLAYGO_SCENARIO_MASK_ALL      = 0x1full;
 
 static uint32_t g_chunks_num = 0;
+// No chunk list came with the game (a dump without sce_sys/playgo-chunk.dat): all of the game is on disk, so
+// every chunk a title names is there, and the title is given PLAYGO_DEFAULT_CHUNKS_NUM chunks when it asks for the
+// list (Ghost of Yotei loads its speech only when its language chunk is in that list).
+static bool g_chunks_unknown = false;
 
 struct PlayGoInitParams {
 	const void* buf_addr;
@@ -54,7 +59,7 @@ union PlayGoOptionalChunk {
 };
 
 static bool is_valid_chunk(uint16_t chunk_id) {
-	return chunk_id < g_chunks_num;
+	return g_chunks_unknown || chunk_id < g_chunks_num;
 }
 
 static bool is_valid_locus(int8_t locus) {
@@ -96,7 +101,9 @@ int KYTY_SYSV_ABI PlayGoInitialize(const PlayGoInitParams* init) {
 
 	// An application package always has chunk 0, which holds its file system.
 	if (!Loader::SystemContentGetChunksNum(&g_chunks_num)) {
-		g_chunks_num = Config::PlayGoHackEnabled() ? PLAYGO_DEFAULT_CHUNKS_NUM : 1;
+		g_chunks_num = PLAYGO_DEFAULT_CHUNKS_NUM;
+		g_chunks_unknown = true;
+		std::printf("PlayGo: no chunk list with the game: %u chunks listed, each reported installed\n", g_chunks_num);
 	}
 
 	return OK;

@@ -102,13 +102,29 @@ FetchContent_Declare(
 	GIT_SHALLOW FALSE
 	SOURCE_SUBDIR build/cmake
 )
+set(kyty_archive_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(kyty_archive_default ON)
+endif()
+option(KYTY_ZARCHIVE_LZ4 "Enable KYL4 archive reading" ${kyty_archive_default})
+option(KYTY_ZARCHIVE_FAST "Use bounded parallel archive reader with coalesced reads" ${kyty_archive_default})
+set(kyty_zarchive_patch_command "${GIT_EXECUTABLE}" apply --ignore-whitespace
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-reader.patch")
+if(KYTY_ZARCHIVE_FAST AND KYTY_ZARCHIVE_LZ4)
+    set(kyty_zarchive_patch_command "${GIT_EXECUTABLE}" apply --ignore-whitespace
+        "${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-fast-kyl4.patch")
+elseif(KYTY_ZARCHIVE_LZ4)
+    list(APPEND kyty_zarchive_patch_command COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
+        "${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-kyl4.patch"
+        COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
+        "${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-io-profile.patch")
+endif()
 FetchContent_Declare(
 	zarchive_source
 	GIT_REPOSITORY https://github.com/Exzap/ZArchive.git
 	GIT_TAG d2c717730092c7bf8cbb033b12fd4001b7c4d932
 	GIT_SHALLOW FALSE
-	PATCH_COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
-		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-reader.patch"
+	PATCH_COMMAND ${kyty_zarchive_patch_command}
 	SOURCE_SUBDIR kyty-library-only
 )
 FetchContent_MakeAvailable(zstd zarchive_source)
@@ -125,9 +141,19 @@ add_library(zarchive STATIC
 	"${zarchive_source_SOURCE_DIR}/src/sha_256.c"
 )
 add_library(ZArchive::zarchive ALIAS zarchive)
+if(KYTY_ZARCHIVE_FAST AND KYTY_ZARCHIVE_LZ4)
+    target_compile_definitions(zarchive INTERFACE KYTY_ZARCHIVE_FAST_ENABLED=1)
+endif()
 target_include_directories(zarchive SYSTEM PUBLIC "${zarchive_source_SOURCE_DIR}/include")
 target_include_directories(zarchive PRIVATE "${zstd_SOURCE_DIR}/lib")
 target_link_libraries(zarchive PRIVATE libzstd_static)
+if(KYTY_ZARCHIVE_LZ4)
+    find_path(KYTY_LZ4_INCLUDE_DIR NAMES lz4.h REQUIRED)
+    find_library(KYTY_LZ4_LIBRARY NAMES lz4 REQUIRED)
+    target_include_directories(zarchive PRIVATE "${KYTY_LZ4_INCLUDE_DIR}")
+    target_link_libraries(zarchive PRIVATE "${KYTY_LZ4_LIBRARY}")
+endif()
+
 target_compile_features(zarchive PRIVATE cxx_std_20)
 if(MSVC)
 	target_compile_options(zarchive PRIVATE /W0)

@@ -35,6 +35,7 @@ public:
 	int  SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handle, int index, int flip_mode,
 	                       int64_t flip_arg, uint64_t& request_id);
 	void PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
+	bool PrepareFlipAhead(uint32_t ctx, Graphics::CommandBuffer& buffer);
 	void CompleteFlip(uint64_t request_id);
 	// `on_gpu_thread`: the GPU thread waits (PrepareVideoOutFlip), where a port full of CPU flips
 	// that only it can prepare is a deadlock; another thread just waits.
@@ -131,10 +132,22 @@ KYTY_SYSV_ABI int VideoOutConfigureOutput(int handle, uint64_t mode,
                                           const VideoOutOutputOptions* options, void* reserved_ptr,
                                           uint64_t reserved);
 KYTY_SYSV_ABI int VideoOutSetWindowModeMargins(int handle, int top, int bottom);
-KYTY_SYSV_ABI int VideoOutLatencyControlWaitBeforeInput(int handle);
+struct VideoOutLatencyControlWaitParam {
+	uint32_t mode; // 0: by the pending flip count, 1: by the flipArg on screen
+	uint32_t reserved0;
+	int64_t  value;
+	uint32_t delay_us;
+	uint32_t reserved1;
+	uint64_t reserved2;
+};
+static_assert(sizeof(VideoOutLatencyControlWaitParam) == 0x20);
+
+KYTY_SYSV_ABI int VideoOutLatencyControlWaitBeforeInput(int handle, const VideoOutLatencyControlWaitParam* param,
+                                                        const uint32_t* timeout_us);
 KYTY_SYSV_ABI int VideoOutLatencyMeasureSetStartPoint(int handle, uint32_t point);
 KYTY_SYSV_ABI int VideoOutColorSettingsSetGamma(VideoOutColorSettings* settings, float gamma);
 KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* settings);
+KYTY_SYSV_ABI int VideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_t option);
 
 } // namespace Libs::VideoOut
 

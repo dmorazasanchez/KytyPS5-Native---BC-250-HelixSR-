@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVEPM4_H_
 
 #include <array>
+#include <atomic>
 #include <string>
 #include <bit>
 #include <bitset>
@@ -170,6 +171,10 @@ struct Pm4TranslateStats {
 	uint32_t loads_verbatim    = 0; // 0x63/0x64/0x9F run by the CP as written (their pairs counted above too)
 	uint32_t direct_ib2        = 0; // SetDirectRuns: INDIRECT_BUFFER calls into the guest's buffer
 	uint32_t direct_dw         = 0; // ... and the dwords they run in place
+	uint32_t direct_short_dw   = 0; // compatible dwords in runs below the IB2 threshold
+	uint32_t direct_source_dw  = 0; // unavailable source or a split inside a packet
+	uint32_t direct_cond_dw    = 0; // compatible dwords kept inline inside COND_EXEC
+	uint32_t direct_chosen_dw  = 0; // includes selected runs in subsequently discarded segments
 	uint32_t draws             = 0; // IT_DRAW_INDEX_2
 	uint32_t dispatches        = 0; // IT_DISPATCH_DIRECT / IT_DISPATCH_INDIRECT
 	uint32_t num_instances     = 0; // IT_NUM_INSTANCES passed through
@@ -186,6 +191,8 @@ struct Pm4TranslateStats {
 	uint32_t packets_skipped   = 0; // packets left out (SetSkippedOpcodes)
 	uint32_t set_base          = 0; // IT_SET_BASE passed through (indirect argument base)
 	uint32_t set_base_typed    = 0; // SET_BASE put before an indirect draw or dispatch (Pm4CpDrawState::dispatch_base)
+	uint32_t set_base_proven   = 0; // redundant typed SET_BASE proven locally on gfx CP
+	uint32_t set_base_elided   = 0; // proven redundant typed SET_BASE actually elided
 	uint32_t pfp_sync_me       = 0; // IT_PFP_SYNC_ME passed through
 	uint32_t acquire_mem       = 0; // IT_ACQUIRE_MEM
 	uint32_t event_write       = 0; // IT_EVENT_WRITE
@@ -564,6 +571,7 @@ struct WaitCond {
 	bool     wide     = false; // WAIT_REG_MEM_64
 	bool     pfp      = false; // ENGINE_SEL = PFP
 
+	[[nodiscard]] bool ReadsMemory() const { return function != 0 && mask != 0; }
 	[[nodiscard]] bool Met(uint64_t value) const;
 };
 
@@ -771,6 +779,7 @@ struct SourcePiece {
 	uint32_t dw  = 0;
 	uint32_t len = 0;
 	uint64_t va  = 0;
+	bool     direct = true; // whether the GPU can fetch these commands in place
 };
 // `pieces`, when given, gets where each stretch of `out` came from; `marks`, where in `out` each buffer the
 // top level calls or chains to begins and ends (the title's own segments of the command buffer).
@@ -794,12 +803,22 @@ struct RewindStop {
 	const uint32_t* next      = nullptr;
 	uint32_t        next_size = 0;
 	bool            call      = false;
+	// A stop in a buffer the top one chains to: the buffer runs, chains included, up to `deep` (SetFlattenStop), and
+	// the rest is `deep_size` dwords from `deep`, which start with the REWIND (or the call that reaches one).
+	const uint32_t* deep      = nullptr;
+	uint32_t        deep_size = 0;
 };
 bool FindRewindStop(std::span<const uint32_t> in, RewindStop* out);
+// The calling thread's inlining ends where the top level's chain reaches `at` (RewindStop::deep); nullptr: no stop.
+void SetFlattenStop(const uint32_t* at);
 // A line in `f` for each always-taken AgcCbBranch (COND_INDIRECT_BUFFER) FlattenIndirectBuffers inlines as a call, once
 // per branch, target and tail: where the target ends (a chain back to the parent's tail, elsewhere, none) and what the
 // parent runs after it. nullptr: KYTY_NATIVE_GPU_LOG_BRANCHES=1 decides (to stderr; off by default). Logging only.
 void SetFlattenBranchLog(std::FILE* f);
+
+// The inlining's waits for a REWIND's valid bit (WaitRewindValid): how many, their time and the longest, in us.
+extern std::atomic<uint64_t> g_flatten_rewind_waits, g_flatten_rewind_us, g_flatten_rewind_max_us;
+extern std::atomic<double>   g_flatten_rewind_seen; // CLOCK_MONOTONIC s when the last waited-on REWIND was seen valid
 
 // What the backend knows about labels beyond the buffer being translated.
 class LabelOracle {
@@ -1153,15 +1172,18 @@ public:
 	void SetDirectRuns(uint32_t min_dw) { m_direct_min_dw = min_dw; }
 	void SetSource(std::vector<SourcePiece> source) { m_source = std::move(source); }
 
-	// GPU timing (KYTY_NATIVE_GPU_FLIP_TRACE): each gfx buffer is bracketed by GPU clocks (the micro
-	// engine at its start, end of pipe at its end) in `span_va`, each GPU wait by two micro-engine
-	// clocks in `wait_va`; each is a ring of `pairs` 16-byte (begin, end) pairs, used in order.
-	// GpuTimesNext says how many pairs of each ring were handed out so far. 0 turns it off.
-	void SetGpuTimes(uint64_t span_va, uint64_t wait_va, uint32_t pairs) {
-		m_time_span_va = span_va;
-		m_time_wait_va = wait_va;
+	// GPU timing (KYTY_NATIVE_GPU_FLIP_TRACE): each buffer is bracketed by GPU clocks (the micro engine,
+	// or MEC on a compute ring, at its start, end of pipe at its end) in `span_va`, each GPU wait by two
+	// clocks of the engine in `wait_va`; each is a ring of `pairs` 16-byte (begin, end) pairs, used in
+	// order. GpuTimesNext says how many pairs of each ring were handed out so far. 0 turns it off.
+	// `after_va` (0: none): a third ring, indexed as the waits, of (right after the wait, past Kyty's packets behind it).
+	void SetGpuTimes(uint64_t span_va, uint64_t wait_va, uint32_t pairs, uint64_t after_va = 0) {
+		m_time_span_va  = span_va;
+		m_time_wait_va  = wait_va;
+		m_time_after_va = after_va;
 		m_time_pairs   = pairs;
 		m_time_wait_info.assign(pairs, {});
+		m_time_span_info.assign(pairs, {});
 	}
 	[[nodiscard]] uint64_t GpuSpansNext() const { return m_time_spans; }
 	[[nodiscard]] uint64_t GpuWaitsNext() const { return m_time_waits; }
@@ -1174,6 +1196,12 @@ public:
 		bool     met   = false;
 	};
 	[[nodiscard]] const GpuWaitInfo& GpuWait(uint64_t i) const { return m_time_wait_info[i % m_time_pairs]; }
+	// The timed GPU waits inside the `i`th timed buffer: wait pairs [waits_from, waits_to).
+	struct GpuSpanInfo {
+		uint64_t waits_from = 0;
+		uint64_t waits_to   = 0;
+	};
+	[[nodiscard]] const GpuSpanInfo& GpuSpan(uint64_t i) const { return m_time_span_info[i % m_time_pairs]; }
 
 	// Lets DMA_DATA read or write GDS and RELEASE_MEM write GDS data: when every submission owns a GDS partition
 	// (NativeSubmitter::HasGds, 48 KiB in every mode unless KYTY_NATIVE_GPU_GDS=0), as the PS5's jobs do; without one
@@ -1305,6 +1333,8 @@ public:
 	}
 	// PFP_SYNC_ME before indirect draws and dispatches (on by default).
 	void SetPfpSyncIndirect(bool on) { m_pfp_sync_indirect = on; }
+	// Local physical CP base proof: elides redundant injected SET_BASE packets within one gfx segment.
+	void SetTypedBaseElision(bool on) { m_typed_base_elision = on; }
 	// A zero-byte DMA_DATA with CP_SYNC before a job ends after a DMA_DATA without CP_SYNC (on by default).
 	void SetCpDmaIdle(bool on) { m_cp_dma_idle = on; }
 	// Guest WAIT_REG_MEM / WAIT_REG_MEM_64 on the gfx ring as written, CACHE_POLICY and poll interval included: the
@@ -1452,10 +1482,12 @@ private:
 	uint32_t                     m_direct_min_dw  = 0;
 	uint64_t                     m_time_span_va   = 0;
 	uint64_t                     m_time_wait_va   = 0;
+	uint64_t                     m_time_after_va  = 0;
 	uint32_t                     m_time_pairs     = 0;
 	uint64_t                     m_time_spans     = 0;
 	uint64_t                     m_time_waits     = 0;
 	std::vector<GpuWaitInfo>     m_time_wait_info;
+	std::vector<GpuSpanInfo>     m_time_span_info;
 	std::vector<SourcePiece>     m_source;
 	uint64_t                     m_fence_va       = 0;
 	uint64_t                     m_exit_abort_va  = 0; // SetExitGuard
@@ -1492,7 +1524,8 @@ private:
 	uint64_t                     m_inject_wait_va        = 0;     // SetInjectWait
 	bool                         m_inject_wait_bare      = false;
 	uint64_t                     m_inject_shader_va      = 0;     // SetInjectShader
-	bool                         m_pfp_sync_indirect = false;
+	bool                         m_pfp_sync_indirect  = false;
+	bool                         m_typed_base_elision = false;
 	bool                         m_cp_dma_idle       = true;
 	bool                         m_waits_verbatim    = false;
 	bool                         m_gds_dma_sync      = false;

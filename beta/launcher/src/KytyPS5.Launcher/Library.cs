@@ -16,6 +16,8 @@ internal sealed class Preferences
     public string LastGame { get; set; } = "";
     public bool GridView { get; set; }
     public AudioPreferences Audio { get; set; } = new();
+    public UpdatePreferences Updates { get; set; } = new();
+    public HardwarePreferences Hardware { get; set; } = new();
     [System.Text.Json.Serialization.JsonExtensionData]
     public Dictionary<string, JsonElement>? AdditionalProperties { get; set; }
 
@@ -26,7 +28,10 @@ internal sealed class Preferences
             if (File.Exists(FilePath))
             {
                 var loaded = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(FilePath)) ?? new();
-                loaded.Audio ??= new(); loaded.Audio.Normalize(); return loaded;
+                loaded.Audio ??= new(); loaded.Audio.Normalize();
+                loaded.Updates ??= new();
+                loaded.Hardware ??= new();
+                return loaded;
             }
             var result = new Preferences();
             var legacy = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -55,6 +60,25 @@ internal sealed class Preferences
         File.WriteAllText(FilePath + ".new", JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(FilePath + ".new", FilePath, true);
     }
+}
+
+internal sealed class UpdatePreferences
+{
+    public bool CheckOnStartup { get; set; } = true;
+    public bool AutoApplyKytyUpdates { get; set; }
+    public bool AutoUpdateHelixFsr4 { get; set; }
+    public bool IncludePrereleases { get; set; }
+    public bool HelixDlssVulkan { get; set; } = true;
+}
+
+internal sealed class HardwarePreferences
+{
+    // Read-only by default; user must explicitly opt in to bounded governor D-Bus controls.
+    public bool AllowGovernorControl { get; set; }
+    // Opt-in low-overhead performance telemetry log during gameplay.
+    public bool TelemetryLogEnabled { get; set; }
+    // Opt-in FrameGen Vulkan GPU timestamp queries for the overlay.
+    public bool FrameGenGpuTiming { get; set; }
 }
 
 internal sealed record Game(string Name, string TitleId, string Version, string Path, string? Icon, string? Background)

@@ -48,7 +48,7 @@ struct Settings {
 	UpscalerKind upscaler = UpscalerKind::Game;
 	Preset       preset   = Preset::Dynamic;
 	int          level    = -1; // -1: the title's own dynamic resolution
-	int          output_h = 0;  // HLX's output resolution: 1800 (3200x1800) or 1440 (2560x1440); 0 the title's (4K)
+	int          output_h = 0;  // HLX's output resolution: 1800 (3200x1800), 1440 (2560x1440), or 1080 (1920x1080); 0 the title's (4K)
 };
 // True when the running executable is the one its title profile describes (checked in guest memory).
 bool                          TitleSupported();
@@ -62,6 +62,8 @@ std::pair<uint32_t, uint32_t> OutputSize();           // the title's output (its
 // The upscaler's own output: HLX's output resolution setting with a fixed preset at 4K output (then scaled into
 // the title's output), else OutputSize().
 std::pair<uint32_t, uint32_t> TargetSize();
+// Last successful final-composite Helix dispatch; independent of the title TAA texture.
+bool CompletedCompositeSize(uint32_t& rw, uint32_t& rh, uint32_t& ow, uint32_t& oh);
 std::string                   Status(); // one line for the menu
 
 bool Enabled();
@@ -70,6 +72,8 @@ bool Enabled();
 void CaptureHost(uint64_t pc, uint64_t frame, uint64_t packet);
 // A TAA title's profile (adapter taa_paths_v1) is loaded: the translator calls TaaCapture at every DISPATCH_DIRECT.
 bool TaaWanted();
+// Lock-free fast filter before copying COMPUTE_USER_DATA_0..15 in the translator's DISPATCH_DIRECT hot path.
+bool TaaDispatchInterested(uint64_t shader, bool compute_ring = false);
 // From the translator at a DISPATCH_DIRECT (gfx ring), before TakeBoundary: `packet` its guest address, `shader` the
 // compute program, `ud` COMPUTE_USER_DATA_0..15 (bit i of `ud_have`: register i was written). When the shader is the
 // profile's TAA pass, its inputs are read through the profile's paths and queued for TakeBoundary.
@@ -95,6 +99,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 // draw of `count` vertices can be that composite.
 uint32_t CompositeUserData();
 bool     CompositeDrawCount(uint32_t count);
+bool     CompositeShaderMatch(uint64_t ps);
 // Startup TAA presets: upscale the post-processed scene at its final UI composite.
 // Returns a boundary to execute before that draw and a private replacement for PS user data CompositeUserData():+1.
 bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud_have,
@@ -104,6 +109,12 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 bool SkipFsr3Dispatch(uint64_t packet);
 // From the label tracker once the boundary EOP has passed (`reached`) or was abandoned (drain/stop).
 void GpuComplete(uint64_t id, bool reached);
+// KYTY_HLX_EARLY_START=1: the boundary's job was submitted; `fence_fd` (a sync_file of that job, or -1; taken) lets the
+// HLX helper's job start on the GPU when the title's work up to the boundary has ended, without a CPU round trip.
+bool EarlyStartWanted();
+void BoundarySubmitted(uint64_t id, int fence_fd);
+// True when boundary `id` is gated (the rest of its frame waits for the HLX helper).
+bool BoundaryGated(uint64_t id);
 // KYTY_NATIVE_UPSCALER_STALL=1 (diagnostic): where the translator writes the GPU clock at a gated boundary's end
 // (`which` 0) and where the frame resumes after the gate (1), to measure the whole stall; 0 when off.
 uint64_t StallStampAddr(uint64_t id, unsigned which);
@@ -121,6 +132,7 @@ enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Count };
 // set from its flip until the generator has read it: 4 recycled a set still waiting for its flip every other frame.
 constexpr int kFgSets = 6;
 FrameGenMode FrameGen();
+bool         FgHasHudless();
 // FidelityFX frame interpolation context flags for the title's depth: bit 0 inverted, bit 1 infinite far plane
 // (FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED / _INFINITE). Yotei: inverted, finite; a TAA profile: from its HLX
 // depth flags (Demon's Souls: inverted, infinite).
@@ -178,6 +190,9 @@ void     FgNoteFlip(int index);
 // VideoOut, as it copies display buffer `index` for a flip: that flip's boundary (0: none known).
 uint64_t FgFlipBoundary(int index);
 // VideoOut, as the title registers a display buffer.
+// videoOut: whether the title was told its display is HDR (picks the profile's HDR final composite pass).
+void NoteTitleHdr(bool hdr);
+int RenderSizeRestart();
 void FgAddDisplayBuffer(uint64_t addr, uint64_t size);
 // The translator, before each draw: whether to report colour targets (frame generation is on, buffers are known).
 bool FgWatchDisplay();

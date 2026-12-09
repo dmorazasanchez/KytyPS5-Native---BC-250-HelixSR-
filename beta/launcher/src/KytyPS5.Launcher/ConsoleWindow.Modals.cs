@@ -238,6 +238,11 @@ internal sealed partial class ConsoleWindow
     {
         var stack = BeginModal("Control centre", _gameProcess is null ? "KytyPS5  /  Ready to play" : "A game session is running.");
         var items = new List<(string, Action)> { ("Back", CloseModal), ("Global settings", () => { CloseModal(); ShowSettings(null); }),
+            ("Hardware Centre", () => { CloseModal(); ShowSettings(null, "Hardware"); }),
+            ("Archive Converter", () => { CloseModal(); ShowSettings(Selected, "Converter"); }),
+            ("Patches & Recovery", () => { CloseModal(); ShowSettings(Selected, "Recovery"); }),
+            ("AutoTune & Graphics Lab", () => { CloseModal(); ShowSettings(Selected, "Lab"); }),
+            ("Updates & HelixSR", () => { CloseModal(); ShowSettings(null, "Updates"); }),
             ("Session log", ShowLog), ("Open terminal", () => { CloseModal(); StartTool("/usr/bin/konsole"); }) };
         if (_gameProcess is not null) items.Add(("Stop game", () => Confirm("Stop game?", "Unsaved game progress may be lost.", "Stop game", () => StopGame())));
         foreach (var item in items) ModalButtons(stack, item);

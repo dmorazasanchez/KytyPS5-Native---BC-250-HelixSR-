@@ -1,0 +1,227 @@
+{
+  "name": "Ghost of Yōtei 02.002.000: 11 cheats and patches (all off)",
+  "id": "PPSA26344",
+  "version": "02.002.000",
+  "process": "eboot.bin",
+  "credits": [
+    "Yharnam",
+    "ToKaMaK0 / Codex (independent Ghost of Yotei weapon and stealth bonus research and implementation)"
+  ],
+  "notes": "Source: HEN-Cheats-Collection MC4 bb231811; converted to Kyty GoldHEN-style memory JSON. Section 0 executable writes. All off by default; not runtime tested on BC-250. Requires game restart to apply. Do not mix versions or execute all at once without validation. Uncapped FPS: tested against exact EBOOT bytes only; runtime validation pending. Makes rate selection request flip_rate 0 in all recognized original branches, no VRR mode changes; restart needed for multi-write patch. Bundled with KytyPS5 Native BC-250. Every entry starts off; turn entries on in the launcher's Cheats tab or with PS / F10 in game, then restart the game. Entries with a \"conflicts\" list write the same bytes: enable only one of them. Entries marked with an author come from the community collections listed in \"sources\".",
+  "verified_executable_sha256": "0c5377bb5fa74e80d57d4d9589430550721cac658ee4f259b837e371b2c99ca6",
+  "sources": [
+    {
+      "file": "curated/PPSA26344_02.002.000.json",
+      "author": "Yharnam",
+      "mods_kept": 4,
+      "sha256": "4596546071898251d68a0a547731e1211f09ff82f255889fc237033d65499aa1"
+    },
+    {
+      "file": "hen-cheats-collection/PPSA26344_02.002.000_07b0221d.json",
+      "author": "ToKaMaK0 / Codex (independent Ghost of Yotei weapon and stealth bonus research and implementation)",
+      "mods_kept": 7,
+      "sha256": "8bbc91684b66585327dc2fca69e39b95a976cdab16f872d20a990b0528337dc4",
+      "source": "https://github.com/TeeKay87/HEN-Cheats-Collection/tree/master/cheats"
+    },
+    {
+      "file": "hen-cheats-collection/PPSA26344_02.002.000_bb231811.mc4",
+      "author": "Yharnam",
+      "mods_kept": 0,
+      "sha256": "a3e67b36da15d49e3ad3e8520399ba20943669f824548c4ba681de3a7439c9e9",
+      "source": "https://github.com/TeeKay87/HEN-Cheats-Collection/tree/master/cheats"
+    }
+  ],
+  "mods": [
+    {
+      "name": "Infinite Health",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17E8E00",
+          "on": "813F58C60D02751183BF28010000007508C5FA108714180000C5FA118718180000E9EC9CCCFF",
+          "off": "0000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "14B2B0A",
+          "on": "E9F1623300909090",
+          "off": "C5FA118718180000"
+        }
+      ]
+    },
+    {
+      "name": "One-Hit Kill",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17E9E00",
+          "on": "664181FEF8B575030F57C0C5FA108F18180000E9F28CCCFF",
+          "off": "000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "14B2B02",
+          "on": "E9F9723300909090",
+          "off": "C5FA108F18180000"
+        }
+      ]
+    },
+    {
+      "name": "Max All Resources",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17E9F00",
+          "on": "41BE9F860100478974BD20E9F3CE5AFF",
+          "off": "00000000000000000000000000000000"
+        },
+        {
+          "offset": "D96DFE",
+          "on": "E9FD30A500",
+          "off": "478974BD20"
+        }
+      ]
+    },
+    {
+      "name": "Uncapped FPS (Quality/Performance, 60 Hz)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "DE0723",
+          "on": "BEFFFFFFFF9090",
+          "off": "0FB6B3E7EA3200"
+        },
+        {
+          "offset": "DE0782",
+          "on": "31F69090",
+          "off": "8D740001"
+        },
+        {
+          "offset": "DE0790",
+          "on": "BE00000000",
+          "off": "BE01000000"
+        },
+        {
+          "offset": "DE079F",
+          "on": "BE00000000",
+          "off": "BE02000000"
+        },
+        {
+          "offset": "DE07AE",
+          "on": "31F69090909090",
+          "off": "0FB6B3E7EA3200"
+        }
+      ]
+    },
+    {
+      "name": "Fire Bombs - Full Capacity (ToKaMaK0)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17EBB00",
+          "on": "9C5083FE0D75404585F6783B48B808437C0500000000488B004885C0742983B874300000017C2081B874300000E80300007F14443BB0743000007D0B448BB074300000448975C8589D4585F60F8E97B25AFFE954B25AFF",
+          "off": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "D96DA6",
+          "on": "E9554DA500",
+          "off": "4585F67E3E"
+        }
+      ]
+    },
+    {
+      "name": "Blinding Bombs - Full Capacity (ToKaMaK0)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17EBC00",
+          "on": "9C5083FE1375404585F6783B48B808437C0500000000488B004885C0742983B88C300000017C2081B88C300000E80300007F14443BB08C3000007D0B448BB08C300000448975C8589D807A02000F8432B15AFFE917B15AFF",
+          "off": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "D96D69",
+          "on": "E9924EA50090",
+          "off": "807A02007416"
+        }
+      ]
+    },
+    {
+      "name": "Stealth - Fox Tails Armor Bonus (ToKaMaK0)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17EBE00",
+          "on": "C4C17A108D3C3400009C5048B808437C0500000000488B004C39E87514C5F97EC83D4CA62A3F7309B84CA62A3FC5F96EC8589DE94E2920FF",
+          "off": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "9EE77D",
+          "on": "E97ED6DF0090909090",
+          "off": "C4C17A108D3C340000"
+        }
+      ]
+    },
+    {
+      "name": "Kunai - Full Capacity (ToKaMaK0)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17EB700",
+          "on": "9C504183FF1775454585F6784048B808437C0500000000488B004885C0742E83B89C300000017C2581B89C300000E80300007F19443BB09C3000007D10448BB09C300000478974BD20448975C8589D410FB64500E9AFB65AFF",
+          "off": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "D96E03",
+          "on": "E9F848A500",
+          "off": "410FB64500"
+        }
+      ]
+    },
+    {
+      "name": "Bullets - Full Capacity (ToKaMaK0)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17EB900",
+          "on": "9C504183FF0A75454585F6784048B808437C0500000000488B004885C0742E83B868300000017C2581B868300000E80300007F19443BB0683000007D10448BB068300000478974BD20448975C8589D84C00F84D0B45AFF80BBD8C2090000E9B0B45AFF",
+          "off": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "D96E08",
+          "on": "E9F34AA500909090909090",
+          "off": "84C0741B80BBD8C2090000"
+        }
+      ]
+    },
+    {
+      "name": "Shrapnel - Full Capacity (ToKaMaK0)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17EBF00",
+          "on": "9C504183FF0B75454585F6784048B808437C0500000000488B004885C0742E83B86C300000017C2581B86C300000E80300007F19443BB06C3000007D10448BB06C300000478974BD20448975C8589D0FB6D04889DFE9D3AE5AFF",
+          "off": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "D96E27",
+          "on": "E9D450A50090",
+          "off": "0FB6D04889DF"
+        }
+      ]
+    },
+    {
+      "name": "Pistol Ammo - Full Capacity (ToKaMaK0)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "17EAE80",
+          "on": "9C504183FF0C75454585F6784048B808437C0500000000488B004885C0742E83B870300000017C2581B870300000E80300007F19443BB0703000007D10448BB070300000478974BD20448975C8589D488D45C048BFE809190700000000E95DBF5AFF",
+          "off": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "D96E34",
+          "on": "E94740A500909090909090",
+          "off": "488D45C0488D3DA99BFF05"
+        }
+      ]
+    }
+  ]
+}

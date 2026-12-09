@@ -20,6 +20,7 @@
 #include "libs/ime.h"
 #include "libs/imeDialog.h"
 #include "loader/systemContent.h"
+#include "loader/basicMenuOverlay.h"
 #include "stb_image.h"
 
 #include <SDL3/SDL.h>
@@ -28,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cfloat>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -737,10 +739,10 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
-	            cursor.enabled || GameMenuOpen(),
+	            cursor.enabled || GameMenuOpen() || Loader::BasicMenuOverlay::active.load(std::memory_order_acquire),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
-	            PerformanceOverlayRevision() + GameMenuRevision()};
+	            PerformanceOverlayRevision() + GameMenuRevision() + Loader::BasicMenuOverlay::revision.load(std::memory_order_acquire)};
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
@@ -770,7 +772,7 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 		}
 		return true;
 	}
-	if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+	if (event.type == SDL_EVENT_GAMEPAD_REMOVED || event.type == SDL_EVENT_GAMEPAD_REMAPPED) {
 		if (g_input_active && g_input_controller) {
 			QueueInput({InputKind::ResetController, g_input_session, 0, 0.0f, 0.0f});
 		}
@@ -1836,7 +1838,8 @@ struct SystemOverlay::Impl {
 		const auto now = Clock::now();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen()) {
+		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen() && !Loader::BasicMenuOverlay::active.load(std::memory_order_acquire)) {
+			PerformanceOverlayTickTelemetry(graphics);
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1878,6 +1881,39 @@ struct SystemOverlay::Impl {
 		}
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
+        // Original Basic Menu input and actions remain in the PRX. Draw its
+        // published state as a final host overlay, not in the title's tiled buffer.
+        if (Loader::BasicMenuOverlay::active.load(std::memory_order_acquire)) {
+            const auto menu = Loader::BasicMenuOverlay::Read();
+            if (menu.open && !GameMenuOpen()) {
+                const float scale = std::min(frame_extent.width/3840.f,frame_extent.height/2160.f);
+                const float width=1100.f*scale, row=60.f*scale;
+                const float font=34.f*scale, pad=24.f*scale;
+                const float left=frame_extent.width-width-90.f*scale;
+                const float top=240.f*scale;
+                auto* draw=ImGui::GetForegroundDrawList();
+                const float bottom=top+(130.f+60.f*menu.count+64.f)*scale;
+                draw->AddRectFilled({left,top},{left+width,bottom},IM_COL32(10,12,16,248),12.f*scale);
+                draw->AddText(nullptr,44.f*scale,{left+pad,top+24.f*scale},IM_COL32(240,245,248,255),menu.title);
+                draw->AddRectFilled({left,top+94.f*scale},{left+width,top+102.f*scale},IM_COL32(0,200,120,255));
+                for (int i=0;i<menu.count;++i) {
+                    const auto& item=menu.items[i];
+                    const float y=top+112.f*scale+i*row;
+                    const bool selected=menu.first+i==menu.selected;
+                    draw->AddRectFilled({left,y},{left+width,y+row},selected?IM_COL32(0,200,120,255):(i%2?IM_COL32(28,30,35,255):IM_COL32(22,24,29,255)));
+                    const auto color=item.disabled?IM_COL32(135,135,145,255):(selected?IM_COL32(5,8,12,255):IM_COL32(235,235,240,255));
+                    const float text_width=ImGui::GetFont()->CalcTextSizeA(font,FLT_MAX,0,item.value).x;
+                    const float value_x=left+width-pad-text_width;
+                    draw->PushClipRect({left+pad,y},{std::max(left+pad,value_x-pad),y+row},true);
+                    draw->AddText(nullptr,font,{left+pad,y+(row-font)*0.5f},color,item.text);
+                    draw->PopClipRect();
+                    draw->PushClipRect({left+pad,y},{left+width-pad,y+row},true);
+                    draw->AddText(nullptr,font,{std::max(left+pad,value_x),y+(row-font)*0.5f},color,item.value);
+                    draw->PopClipRect();
+                }
+                draw->AddText(nullptr,28.f*scale,{left+pad,bottom-44.f*scale},IM_COL32(180,185,195,255),menu.footer);
+            }
+        }
 		DrawGameMenu(frame_extent);
 		ImGui::Render();
 		extent = frame_extent;

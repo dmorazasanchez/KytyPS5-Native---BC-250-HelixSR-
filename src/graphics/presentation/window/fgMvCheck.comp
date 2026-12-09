@@ -11,12 +11,15 @@
 //   pass 1: zero verdicts spread over their own object (neighbours at the same depth: textureless parts of a
 //           character); flagged vectors become zero; the others take the median of the 3x3 offsets (isolated picks
 //           drop out).
-// Tuned offline on Demon's Souls frame-generation dumps (experiments/auto-upscaler/fg_dump_view.py).
+// Optimized for BC-250 / RDNA2:
+//   - Pass 0 caches the 12x12 workgroup tile of u_cur and u_prev luma in LDS (zero redundant u_cur fetches,
+//     zero texture fetches for mean/contrast/e_zero, early-out on smooth patches before sampling u_prev, and
+//     exact branch-and-bound pruning in the coarse/fine search).
+//   - Pass 1 skips median sorting when all 3x3 corrections are zero and uses a branchless 19-op median-of-9
+//     network (eliminating dynamically-indexed array spills to scratch memory).
 // Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kFgMvCheckSpv -o fgMvCheck.spv.h fgMvCheck.comp
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// Reads through samplers and format-less write-only stores (shaderStorageImageWriteWithoutFormat; Kyty's device does
-// not enable the extended storage formats). Each invocation writes only its own pixel.
 layout(binding = 0) uniform sampler2D u_cur;    // this real frame at guide size
 layout(binding = 1) uniform sampler2D u_prev;   // the previous real frame at guide size
 layout(binding = 2) uniform sampler2D u_motion; // the title's vectors (GENERAL)
@@ -44,9 +47,18 @@ layout(push_constant) uniform Pc {
 	int   refine_range; // search: +- guide pixels
 	float con_min;      // no verdict on a patch with less texture than this (mean absolute deviation)
 	float k_mv;         // zero: the vector's error is above this times the local texture
-	float refine_k;     // search: the vector's error is above this times the local texture
-	float refine_max;   // search: only vectors up to this long (guide pixels: in fast motion the frames are blurred)
+	float refine_k;       // search: the vector's error is above this times the local texture
+	float refine_max;     // search: only vectors up to this long (guide pixels: in fast motion the frames are blurred)
+	int   depth_boundary; // 1 = require center evidence + same-depth neighbors for median refinement (opt-in)
+	int   no_zero;        // 1 = skip zeroing verdicts (opt-in; keep refinement only)
 } pc;
+
+// Pass 0: 12x12 tile = 8x8 workgroup + 2-pixel apron on all sides (1152 bytes).
+// Pass 1: 16x16 mask tile (8x8 + 4-pixel apron for -4..+4 spread) + workgroup bitmask flags.
+shared float s_cur[12][12];
+shared float s_prev0[12][12];
+shared float s_mask[16][16];
+shared uint  s_p1_flags; // bit 0: any zero verdict (>0.5) in 16x16 tile; bit 1: any refine verdict (0.25..0.75) in 10x10 tile
 
 float luma(vec3 c) {
 	return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -54,86 +66,143 @@ float luma(vec3 c) {
 float at(sampler2D s, ivec2 p) {
 	return luma(texelFetch(s, clamp(p, ivec2(0), pc.size - 1), 0).rgb);
 }
-// Mean absolute luma difference over a 5x5 patch (step 1) or its 3x3 corners (step 2).
-float patch_err(ivec2 p, ivec2 d, int step) {
-	float e = 0.0, n = 0.0;
-	for (int y = -2; y <= 2; y += step) {
-		for (int x = -2; x <= 2; x += step) {
-			const ivec2 q = p + ivec2(x, y);
-			e += abs(at(u_cur, q) - at(u_prev, q + d));
-			n += 1.0;
+// Mean absolute luma difference over a 5x5 patch (step 1) or its 3x3 corners (step 2),
+// reading u_cur from LDS and pruning early if the running sum already exceeds `limit_sum`.
+float patch_err_lds(ivec2 p, ivec2 lp, ivec2 d, int step, float limit_sum) {
+	if (any(lessThan(p + d - ivec2(2), ivec2(0))) ||
+	    any(greaterThanEqual(p + d + ivec2(2), pc.size)) ||
+	    any(lessThan(p - ivec2(2), ivec2(0))) ||
+	    any(greaterThanEqual(p + ivec2(2), pc.size))) return 1e6;
+	float e = 0.0;
+	if (d.x == 0 && d.y == 0) {
+		for (int y = -2; y <= 2; y += step) {
+			for (int x = -2; x <= 2; x += step) {
+				e += abs(s_cur[lp.y + y][lp.x + x] - s_prev0[lp.y + y][lp.x + x]);
+			}
+			if (e >= limit_sum) return 1e6;
+		}
+	} else {
+		for (int y = -2; y <= 2; y += step) {
+			for (int x = -2; x <= 2; x += step) {
+				const ivec2 q = p + ivec2(x, y);
+				e += abs(s_cur[lp.y + y][lp.x + x] - luma(texelFetch(u_prev, q + d, 0).rgb));
+			}
+			if (e >= limit_sum) return 1e6;
 		}
 	}
-	return e / n;
+	return e * (step == 1 ? (1.0 / 25.0) : (1.0 / 9.0));
 }
 bool moving(ivec2 p) {
 	const vec2 d = texelFetch(u_motion, p, 0).xy * pc.mv_scale;
 	return length(d) >= pc.min_px; // (false for NaN)
 }
 
+#define SWAP_F(a, b) { float _t = min(a, b); b = max(a, b); a = _t; }
+float median9(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, float v8) {
+	SWAP_F(v1, v2); SWAP_F(v0, v1); SWAP_F(v1, v2);
+	SWAP_F(v4, v5); SWAP_F(v3, v4); SWAP_F(v4, v5);
+	SWAP_F(v7, v8); SWAP_F(v6, v7); SWAP_F(v7, v8);
+	v0 = max(max(v0, v3), v6);
+	v2 = min(min(v2, v5), v8);
+	SWAP_F(v1, v4); SWAP_F(v4, v7); SWAP_F(v1, v4);
+	SWAP_F(v0, v4); SWAP_F(v4, v2); SWAP_F(v0, v4);
+	return v4;
+}
+
 void main() {
 	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (p.x >= pc.size.x || p.y >= pc.size.y) {
-		return;
-	}
 	if (pc.pass == 0) {
-		// Every threshold is relative to the patch's own texture: a dark, smooth or motion-blurred patch gets no verdict
-		// and keeps the title's vector (the safe default).
+		if (pc.prev_valid != 0) {
+			const ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+			const uint  lid     = gl_LocalInvocationIndex;
+			for (uint i = lid; i < 144u; i += 64u) {
+				const int   ty = int(i / 12u);
+				const int   tx = int(i - uint(ty) * 12u);
+				const ivec2 gp = clamp(wg_base + ivec2(tx, ty), ivec2(0), pc.size - 1);
+				s_cur[ty][tx]   = luma(texelFetch(u_cur, gp, 0).rgb);
+				s_prev0[ty][tx] = luma(texelFetch(u_prev, gp, 0).rgb);
+			}
+			barrier();
+		}
+		if (p.x >= pc.size.x || p.y >= pc.size.y) {
+			return;
+		}
 		float verdict = 0.0;
 		ivec2 off     = ivec2(0);
 		if (pc.prev_valid != 0) {
-			const vec2  d    = texelFetch(u_motion, p, 0).xy * pc.mv_scale;
-			const ivec2 di   = ivec2(round(d));
-			const float len  = length(d);
-			const float e_mv = patch_err(p, di, 1);
-			float       mean = 0.0, con = 0.0;
+			const vec2 d = texelFetch(u_motion, p, 0).xy * pc.mv_scale;
+			if (any(isnan(d)) || any(isinf(d)) || any(greaterThan(abs(d), vec2(pc.size)))) {
+				imageStore(u_mask_out, p, vec4(0.0));
+				imageStore(u_corr_out, p, vec4(0.0));
+				return;
+			}
+			const ivec2 lp = ivec2(gl_LocalInvocationID.xy) + ivec2(2);
+			// Compute mean and local contrast from LDS first: smooth patches exit before any u_prev fetches.
+			float mean = 0.0;
 			for (int y = -2; y <= 2; y++) {
 				for (int x = -2; x <= 2; x++) {
-					mean += at(u_cur, p + ivec2(x, y));
+					mean += s_cur[lp.y + y][lp.x + x];
 				}
 			}
 			mean *= 1.0 / 25.0;
+			float con = 0.0;
 			for (int y = -2; y <= 2; y++) {
 				for (int x = -2; x <= 2; x++) {
-					con += abs(at(u_cur, p + ivec2(x, y)) - mean);
+					con += abs(s_cur[lp.y + y][lp.x + x] - mean);
 				}
 			}
 			con *= 1.0 / 25.0;
-			if (con > pc.con_min && len >= pc.min_px && e_mv > max(pc.floor_err, pc.k_mv * con)) {
-				const float e_zero = patch_err(p, ivec2(0), 1);
-				if (e_zero < e_mv * pc.ratio && e_zero < pc.k_zero * con) {
-					verdict = 1.0;
-				}
-			}
-			if (verdict == 0.0 && con > pc.con_min && len <= pc.refine_max && e_mv > max(pc.refine_floor, pc.refine_k * con) &&
-			    pc.refine_range > 0) {
-				float best = 1e9;
-				ivec2 b    = ivec2(0);
-				for (int y = -pc.refine_range; y <= pc.refine_range; y += 2) {
-					for (int x = -pc.refine_range; x <= pc.refine_range; x += 2) {
-						const float e = patch_err(p, di + ivec2(x, y), 2) + pc.refine_cost * length(vec2(x, y));
-						if (e < best) {
-							best = e;
-							b    = ivec2(x, y);
+			if (con > pc.con_min) {
+				const float len        = length(d);
+				const bool  want_zero  = pc.no_zero == 0 && len >= pc.min_px;
+				const bool  want_ref   = len <= pc.refine_max && pc.refine_range > 0;
+				if (want_zero || want_ref) {
+					const ivec2 di   = ivec2(round(d));
+					const float e_mv = patch_err_lds(p, lp, di, 1, 1e9);
+					if (want_zero && e_mv < 1e5 && e_mv > max(pc.floor_err, pc.k_mv * con)) {
+						const float zero_lim = min(e_mv * pc.ratio, pc.k_zero * con);
+						const float e_zero   = patch_err_lds(p, lp, ivec2(0), 1, zero_lim * 25.0);
+						if (e_zero < zero_lim) {
+							verdict = 1.0;
 						}
 					}
-				}
-				ivec2 fine = b;
-				best       = patch_err(p, di + b, 1) + pc.refine_cost * length(vec2(b));
-				for (int y = -1; y <= 1; y++) {
-					for (int x = -1; x <= 1; x++) {
-						if (x == 0 && y == 0) continue;
-						const ivec2 c = b + ivec2(x, y);
-						const float e = patch_err(p, di + c, 1) + pc.refine_cost * length(vec2(c));
-						if (e < best) {
-							best = e;
-							fine = c;
+					if (want_ref && e_mv < 1e5 && verdict == 0.0 && e_mv > max(pc.refine_floor, pc.refine_k * con)) {
+						float best = 1e9;
+						ivec2 b    = ivec2(0);
+						for (int y = -pc.refine_range; y <= pc.refine_range; y += 2) {
+							for (int x = -pc.refine_range; x <= pc.refine_range; x += 2) {
+								const float pen = pc.refine_cost * length(vec2(x, y));
+								const float lim = best < 1e8 ? (best - pen) * 9.0 : 1e9;
+								if (lim <= 0.0) continue;
+								const float e = patch_err_lds(p, lp, di + ivec2(x, y), 2, lim) + pen;
+								if (e < best) {
+									best = e;
+									b    = ivec2(x, y);
+								}
+							}
+						}
+						ivec2 fine      = b;
+						const float cap = pc.refine_ratio * e_mv;
+						best            = patch_err_lds(p, lp, di + b, 1, 1e9) + pc.refine_cost * length(vec2(b));
+						for (int y = -1; y <= 1; y++) {
+							for (int x = -1; x <= 1; x++) {
+								if (x == 0 && y == 0) continue;
+								const ivec2 c   = b + ivec2(x, y);
+								const float pen = pc.refine_cost * length(vec2(c));
+								const float lim = (min(best, cap) - pen) * 25.0;
+								if (lim <= 0.0) continue;
+								const float e = patch_err_lds(p, lp, di + c, 1, lim) + pen;
+								if (e < best) {
+									best = e;
+									fine = c;
+								}
+							}
+						}
+						if (best < cap) {
+							verdict = 0.5;
+							off     = fine; // (from the rounded vector)
 						}
 					}
-				}
-				if (best < pc.refine_ratio * e_mv) {
-					verdict = 0.5;
-					off     = fine; // (from the rounded vector)
 				}
 			}
 		}
@@ -144,52 +213,94 @@ void main() {
 	if (pc.prev_valid == 0) {
 		return;
 	}
-	bool flag = texelFetch(u_mask, p, 0).x > 0.5;
-	if (!flag && moving(p)) {
-		const float z   = texelFetch(u_depth, p, 0).x;
-		float       cnt = 0.0, tot = 0.0;
-		for (int y = -4; y <= 4; y += 2) {
-			for (int x = -4; x <= 4; x += 2) {
-				const ivec2 q    = clamp(p + ivec2(x, y), ivec2(0), pc.size - 1);
-				const float same = float(abs(texelFetch(u_depth, q, 0).x - z) <= pc.depth_tol * abs(z));
-				tot += same;
-				cnt += same * float(texelFetch(u_mask, q, 0).x > 0.5);
-			}
-		}
-		flag = cnt >= pc.frac * max(tot, 1.0);
+	// Pass 1: cache 16x16 u_mask tile (covers -4..+4 depth-spread apron) and compute workgroup-wide
+	// early-out flags. ~95% of 8x8 workgroups have neither zero nor refine verdicts and exit in 4 fetches.
+	const ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(4);
+	const uint  lid     = gl_LocalInvocationIndex;
+	if (lid == 0u) {
+		s_p1_flags = 0u;
 	}
-	if (flag) {
-		imageStore(u_motion_out, p, vec4(0.0));
+	barrier();
+	uint local_flags = 0u;
+	for (uint i = lid; i < 256u; i += 64u) {
+		const int   ty = int(i >> 4u);
+		const int   tx = int(i & 15u);
+		const ivec2 gp = clamp(wg_base + ivec2(tx, ty), ivec2(0), pc.size - 1);
+		const float mv = texelFetch(u_mask, gp, 0).x;
+		s_mask[ty][tx] = mv;
+		if (mv > 0.5) {
+			local_flags |= 1u;
+		} else if (mv > 0.25 && tx >= 3 && tx <= 12 && ty >= 3 && ty <= 12) {
+			// Refine verdict (0.5) inside the 10x10 tile (-1..+1 around 8x8 workgroup).
+			local_flags |= 2u;
+		}
+	}
+	if (local_flags != 0u) {
+		atomicOr(s_p1_flags, local_flags);
+	}
+	barrier();
+	if (p.x >= pc.size.x || p.y >= pc.size.y) {
 		return;
 	}
-	// The median of the 3x3 offsets (pixels without one count as 0), per axis.
-	float ox[9], oy[9];
-	int   n = 0;
-	for (int y = -1; y <= 1; y++) {
-		for (int x = -1; x <= 1; x++) {
-			const ivec2 q = clamp(p + ivec2(x, y), ivec2(0), pc.size - 1);
-			const vec2  o = texelFetch(u_corr, q, 0).xy;
-			ox[n]         = o.x;
-			oy[n]         = o.y;
-			n++;
+	const uint  wg_flags = s_p1_flags;
+	if (wg_flags == 0u) {
+		return;
+	}
+	const ivec2 lp1 = ivec2(gl_LocalInvocationID.xy) + ivec2(4);
+	if (pc.no_zero == 0 && (wg_flags & 1u) != 0u) {
+		bool flag = s_mask[lp1.y][lp1.x] > 0.5;
+		if (!flag && moving(p)) {
+			const float z   = texelFetch(u_depth, p, 0).x;
+			float       cnt = 0.0, tot = 0.0;
+			for (int y = -4; y <= 4; y += 2) {
+				for (int x = -4; x <= 4; x += 2) {
+					const ivec2 q    = clamp(p + ivec2(x, y), ivec2(0), pc.size - 1);
+					const float same = float(abs(texelFetch(u_depth, q, 0).x - z) <= pc.depth_tol * abs(z));
+					tot += same;
+					cnt += same * float(s_mask[lp1.y + y][lp1.x + x] > 0.5);
+				}
+			}
+			flag = cnt >= pc.frac * max(tot, 1.0);
+		}
+		if (flag) {
+			imageStore(u_motion_out, p, vec4(0.0));
+			return;
 		}
 	}
-	for (int i = 1; i < 9; i++) { // (insertion sorts of nine)
-		const float vx = ox[i], vy = oy[i];
-		int         j  = i - 1;
-		while (j >= 0 && ox[j] > vx) {
-			ox[j + 1] = ox[j];
-			j--;
-		}
-		ox[j + 1] = vx;
-		j         = i - 1;
-		while (j >= 0 && oy[j] > vy) {
-			oy[j + 1] = oy[j];
-			j--;
-		}
-		oy[j + 1] = vy;
+	if ((wg_flags & 2u) == 0u) {
+		return;
 	}
-	const vec2 m = vec2(ox[4], oy[4]);
+	vec2 o0, o1, o2, o3, o4, o5, o6, o7, o8;
+	if (pc.depth_boundary != 0) {
+		const float cm = s_mask[lp1.y][lp1.x];
+		if (cm < 0.25 || cm > 0.75) return;
+		const float center_z = texelFetch(u_depth, p, 0).x;
+		if (isnan(center_z) || isinf(center_z) || center_z <= 0.0) return;
+		#define FETCH_DB(dst, dx, dy) { \
+			const ivec2 _q  = clamp(p + ivec2(dx, dy), ivec2(0), pc.size - 1); \
+			const float _qz = texelFetch(u_depth, _q, 0).x; \
+			const float _qm = s_mask[lp1.y + (dy)][lp1.x + (dx)]; \
+			const bool  _ok = abs(_qz - center_z) <= pc.depth_tol * min(abs(center_z), abs(_qz)) && _qm > 0.25 && _qm < 0.75; \
+			dst             = _ok ? texelFetch(u_corr, _q, 0).xy : vec2(0.0); \
+		}
+		FETCH_DB(o0, -1, -1); FETCH_DB(o1, 0, -1); FETCH_DB(o2, 1, -1);
+		FETCH_DB(o3, -1,  0); FETCH_DB(o4, 0,  0); FETCH_DB(o5, 1,  0);
+		FETCH_DB(o6, -1,  1); FETCH_DB(o7, 0,  1); FETCH_DB(o8, 1,  1);
+		#undef FETCH_DB
+	} else {
+		#define FETCH_C(dst, dx, dy) dst = texelFetch(u_corr, clamp(p + ivec2(dx, dy), ivec2(0), pc.size - 1), 0).xy
+		FETCH_C(o0, -1, -1); FETCH_C(o1, 0, -1); FETCH_C(o2, 1, -1);
+		FETCH_C(o3, -1,  0); FETCH_C(o4, 0,  0); FETCH_C(o5, 1,  0);
+		FETCH_C(o6, -1,  1); FETCH_C(o7, 0,  1); FETCH_C(o8, 1,  1);
+		#undef FETCH_C
+	}
+	// Fast skip when no neighbour has a non-zero correction (~95% of pixels).
+	const vec2 any_nz = abs(o0) + abs(o1) + abs(o2) + abs(o3) + abs(o4) + abs(o5) + abs(o6) + abs(o7) + abs(o8);
+	if (any_nz.x == 0.0 && any_nz.y == 0.0) {
+		return;
+	}
+	const vec2 m = vec2(median9(o0.x, o1.x, o2.x, o3.x, o4.x, o5.x, o6.x, o7.x, o8.x),
+	                    median9(o0.y, o1.y, o2.y, o3.y, o4.y, o5.y, o6.y, o7.y, o8.y));
 	if (m != vec2(0.0)) {
 		const vec2 d = round(texelFetch(u_motion, p, 0).xy * pc.mv_scale) + m;
 		imageStore(u_motion_out, p, vec4(d / pc.mv_scale, 0.0, 0.0));

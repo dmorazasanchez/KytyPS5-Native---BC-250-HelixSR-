@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GPUMAPPINGINDEX_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GPUMAPPINGINDEX_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <iterator>
@@ -70,7 +71,31 @@ public:
 		return m_generation.load(std::memory_order_acquire);
 	}
 
-    void Confirm(uint64_t point) {
+	[[nodiscard]] bool ContainsReadyRange(uint64_t begin, uint64_t size) const {
+		if (!size || size > UINT64_MAX - begin) {
+			return false;
+		}
+		const uint64_t end = begin + size;
+		std::lock_guard lock(m_mutex);
+		while (begin < end) {
+			if (const auto* direct = Find(m_direct, begin)) {
+				if (!direct->writable || !Ready(direct->wait_point)) {
+					return false;
+				}
+				begin = direct->end;
+			} else {
+				const auto* external = Find(m_external, begin);
+				if (!external || !Ready(external->wait_point)) {
+					return false;
+				}
+				const auto next = m_direct.upper_bound(begin);
+				begin = next == m_direct.end() ? external->end : std::min(external->end, next->first);
+			}
+		}
+		return true;
+	}
+
+    void Confirm(uint64_t point) const {
         auto old=m_completed.load(std::memory_order_acquire);
         while(old<point && !m_completed.compare_exchange_weak(old,point,std::memory_order_acq_rel)) {}
     }
@@ -115,7 +140,7 @@ private:
 	Ranges                m_direct;
 	Ranges                m_external;
 	std::atomic<uint64_t> m_generation {0};
-    std::atomic<uint64_t> m_completed{0};
+    mutable std::atomic<uint64_t> m_completed{0};
 };
 
 } // namespace Libs::Graphics::NativeGpu

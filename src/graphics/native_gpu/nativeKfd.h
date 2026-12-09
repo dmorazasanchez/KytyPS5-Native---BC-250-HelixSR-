@@ -132,6 +132,7 @@ public:
 	}
 
 	~KfdQueue() {
+		KfdBusy::Remove(m_busy_slot);
 		if (m_has_queue) {
 			struct kfd_ioctl_destroy_queue_args d {};
 			d.queue_id = m_queue_id;
@@ -180,6 +181,7 @@ public:
 			::sched_yield();
 		}
 		const uint64_t s = ++m_seq;
+		KfdBusy::Note(m_busy_slot, s);
 		// Before every IB, what amdgpu puts before every IB of a CS (gfx_v10_0_emit_mem_sync): an ACQUIRE_MEM
 		// that writes back and invalidates GL2, GLM, GL1, GLV, GLK and GLI. GL2 caches guest memory (GTT,
 		// MTYPE NC) and does not see the title's CPU stores, so without it a dispatch read descriptors the
@@ -236,6 +238,7 @@ public:
 	// EOP log (KfdEopLog) shows which hardware queue (me, pipe, queue) this queue runs on.
 	void RaiseCalibration(uint32_t ctx) {
 		const uint64_t s = ++m_seq;
+		KfdBusy::Note(m_busy_slot, s);
 		Push(Pkt3(0x49, 7));
 		Push(0x28u | (5u << 8u) | (3u << 25u)); // bottom of pipe, as Submit's fence
 		Push((1u << 29u) | (2u << 24u));        // 32-bit data, INT_SEL 2
@@ -260,6 +263,7 @@ public:
 			return false;
 		}
 		const uint64_t s = ++m_seq;
+		KfdBusy::Note(m_busy_slot, s);
 		Push(Pkt3(0x3c, 6));
 		Push(5u | (1u << 4u)); // greater or equal, memory
 		Push(static_cast<uint32_t>(va) & ~3u);
@@ -282,6 +286,13 @@ public:
 		return true;
 	}
 
+	// A queue that runs the title's work: its unfinished submissions count for KfdBusy (the relay queue's do not: it
+	// waits on Kyty's own memory).
+	void TrackBusy() {
+		if (m_busy_slot < 0) {
+			m_busy_slot = KfdBusy::Add(reinterpret_cast<volatile const uint32_t*>(static_cast<uint8_t*>(m_ptrs.cpu) + kFenceOffset), m_seq);
+		}
+	}
 	// The last sequence number the queue has finished (32-bit wrap-around compare with Reached).
 	[[nodiscard]] uint32_t Fence() const { return *reinterpret_cast<volatile const uint32_t*>(static_cast<uint8_t*>(m_ptrs.cpu) + kFenceOffset); }
 	[[nodiscard]] bool     Reached(uint64_t seq) const { return static_cast<int32_t>(Fence() - static_cast<uint32_t>(seq)) >= 0; }
@@ -313,6 +324,23 @@ public:
 		uint32_t cu = 0, cwsr = 0, ctl = 0, counted = 0;
 		ReadTopology(gpu_id, &cu, &cwsr, &ctl, &counted);
 		return cu > counted;
+	}
+
+	// The CUs KFD sized a queue's wave save area for, from its topology: cwsr_size is the control stack plus 0x55000
+	// bytes of wave state per CU (gfx10: VGPRs, SGPRs, LDS, hardware registers), the control stack 12 bytes for each of
+	// 32 waves per CU plus a 48-byte header, page aligned and at most 0x7000. The control stack alone does not tell 36,
+	// 38 and 40 CUs apart (16 KiB each), and a save area sized for 40 on a 36-CU board is a page too big: KFD refuses
+	// the queue. Neither formula matching (another chip): the control stack decides between `physical` and `counted`.
+	static uint32_t SaveAreaCus(uint32_t counted, uint32_t physical, uint32_t cwsr, uint32_t ctl) {
+		const auto ctl_for = [](uint32_t cus) { return std::min<uint32_t>((cus * 32 * 12 + 48 + 4095) & ~4095u, 0x7000); };
+		constexpr uint32_t kWaveStatePerCu = 0x55000;
+		if (cwsr > ctl && (cwsr - ctl) % kWaveStatePerCu == 0) {
+			const uint32_t cus = (cwsr - ctl) / kWaveStatePerCu;
+			if (cus != 0 && cus <= std::max(counted, physical) && ctl == ctl_for(cus)) {
+				return cus;
+			}
+		}
+		return physical > counted && ctl == ctl_for(physical) ? physical : counted;
 	}
 
 	// True when KFD never saves a queue's waves (amdgpu.cwsr_enable=0, a stock option): a preempted
@@ -473,14 +501,12 @@ private:
 				std::sscanf(line, "ctl_stack_size %u", ctl);
 			}
 			std::fclose(f);
-			// The CUs KFD sized the save area for: the ones amdgpu counted at init, or every CU the chip
-			// has (the BC-250's patched amdgpu: 40, of which bc250-cu-live-manager enables 16 after
-			// init). The control stack, 12 bytes for each of 32 waves per CU plus a 48-byte header,
-			// page aligned, tells which; the debug area the queue's buffer also holds follows from it.
+			// The CUs KFD sized the save area for (SaveAreaCus): the ones amdgpu counted at init, or every
+			// CU the chip has (the BC-250's patched amdgpu: 40, of which bc250-cu-live-manager enables 16
+			// after init); the debug area the queue's buffer also holds follows from it.
 			const uint32_t counted  = per_cu != 0 ? simd / per_cu : 0;
 			const uint32_t physical = arrays * cu_per_array;
-			const auto     ctl_for  = [](uint32_t cus) { return std::min<uint32_t>((cus * 32 * 12 + 48 + 4095) & ~4095u, 0x7000); };
-			*cu                     = physical > counted && *ctl == ctl_for(physical) ? physical : counted;
+			*cu                     = SaveAreaCus(counted, physical, *cwsr, *ctl);
 			if (counted_out != nullptr) {
 				*counted_out = counted;
 			}
@@ -500,6 +526,7 @@ private:
 	volatile uint64_t* m_doorbell = nullptr;
 	uint64_t          m_wptr      = 0;
 	uint64_t          m_seq       = 0;
+	int               m_busy_slot = -1; // TrackBusy
 };
 
 // The end-of-pipe interrupt of the tracker's releases: a KFD signal event whose id they carry as

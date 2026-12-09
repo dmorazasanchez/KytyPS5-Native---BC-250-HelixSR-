@@ -1,5 +1,5 @@
 {
-  "upscaler": "hlx_fsr4",
+  "upscaler": "hlx_dlss_e",
   "upscale_preset": "performance",
   "upscale_output": "3840x2160",
   "framegen": "fsr3",

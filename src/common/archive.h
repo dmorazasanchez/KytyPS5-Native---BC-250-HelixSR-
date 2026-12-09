@@ -12,8 +12,6 @@
 namespace Common {
 
 class ArchiveReader;
-// Set only on emulator-owned host-stack threads; guest threads must use the worker pool.
-void SetArchiveHostWorker(bool enabled);
 
 class ArchiveFile {
 public:

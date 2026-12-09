@@ -975,6 +975,11 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
     contextPrivate->constants.backBufferTransferFunction = params->backBufferTransferFunction;
     contextPrivate->constants.minMaxLuminance[0]         = params->minMaxLuminance[0];
     contextPrivate->constants.minMaxLuminance[1]         = params->minMaxLuminance[1];
+    // kyty: the fallbacks' parameters, in the debug bar's slot (the tear line debug flags are not used).
+    if (params->kytyLocal[0] > 0.0f)
+        memcpy(contextPrivate->constants.debugBarColor, params->kytyLocal, sizeof(params->kytyLocal));
+    else
+        memset(contextPrivate->constants.debugBarColor, 0, sizeof(contextPrivate->constants.debugBarColor));
     // kyty: the generated frame's phase (the shaders' fKytyPhase, in this slot); FSR's 0.5 when unset.
     contextPrivate->constants._pad1 = (params->kytyPhase > 0.0f && params->kytyPhase < 1.0f) ? params->kytyPhase : 0.5f;
 
