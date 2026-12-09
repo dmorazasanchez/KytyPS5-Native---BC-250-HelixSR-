@@ -1,22 +1,31 @@
-# KytyPS5 Native BC-250 0.1.0 source provenance
+# 0.1.3 source provenance reconciliation
 
-KytyPS5-Native traces back to Superkeka's native project and the original Kyty contributors. Version 0.1.0 packages the Beta 16 development line and retains the public project history.
+The public source snapshot has exactly the packaged Git tree. Its public commit is `08b86013e07a2db140496ecc42521472880746fb`; local packaging commit `3cebecd200cab577ee6be4efd724725b7a48ba50`, tree `35667e9737163ce97bd7b2cfa97b7c5f3c029700`. Core and launcher compiled from `c034ab98a3c27dca5dfde60b439c3e346e8c46ee`. The public snapshot is a new commit with identical tree and previous public main as parent, avoiding unrelated private history.
 
-| Component | Origin |
-|---|---|
-| Beta 16 source baseline | `110a59c61bb666f887bb7d3009a1c9bb400f0840` |
-| Beta 12 public baseline | `b5fb2729e5cb3c2a9535a68b1655fe3974e528a2` |
-| Consolidated Neon object build base | `a5473df171b1e1214ceffca48a323fb89121c0bc`, with selected object substitutions carried forward from Beta 12–16 |
-| MastaG integrations | The Beta 12 snapshot includes `018752a7bed2ad154c16e2c5e899d44349afcaf8`. Beta 15 incorporates APR defaults from `5ced39cff` |
-| ZArchive | Exzap/ZArchive `d2c717730092c7bf8cbb033b12fd4001b7c4d932` with the reader patches under `3rdparty/patches` |
-| Zstandard | facebook/zstd `f8745da6ff1ad1e7bab384bd1f9d742439278e99` |
-| MastaG reference input | Package `kytyps5-native-git` version `20261203.r4809.ga579aaa-90`, MastaG revision `a579aaad790ee358f6e4a08728199330058b937c`, packaging revision `619879d6a58cfeb745812da66d81bb11f69bf5bc` |
-| Superkeka Dev reference input | Upstream nightly `nightly-2026-12-01-6291131`, revision `62911313d595505aef5b58e40dbbd35911b81d5a` |
-| Unchanged legacy audio and Fast inputs | The candidate audio, guard, Fast and Fast Guard hashes match the manifest from the public Beta 11 release. Its source archive carries the prior packaging and integration records. |
-| Compatibility upscaler and Astro input | Relink from compatibility build base `5d25be8f968319feb85494cb97bdf9547cd21bf0` and menu worktree at `c66e93212f045bfee97c4cb510e2c8cd59f74fe3`, with additional working-tree modifications |
-| Launcher | SharpEmu-derived source under `beta/launcher` |
-| Runtime registry and odes | `beta/packaging/runtime-settings.json` and `beta/packaging/tributes` |
+## Byte-identical inherited executables
 
-The release source contains the current consolidated code, launcher, settings registry, build switches, staging scripts, and unmodified contributor odes. For the supplied incremental native build, some older objects precede the source baseline and the Beta 16 compatibility graphics relink used several local worktrees and earlier objects. The exact source-to-object mapping and link recipe for that relink still need reconciliation before public binary publication. [Beta 11 binaries and corresponding source archive](https://github.com/dmorazasanchez/KytyPS5-Native-beta/releases/tag/2026.11.28-beta11) The MastaG reference package build-rule hash matches the upstream PKGBUILD template at the recorded packaging revision after resolving the commit, branch and package version. [MastaG package recipe](https://github.com/MastaG/bc250-emulators/blob/619879d6a58cfeb745812da66d81bb11f69bf5bc/packages/kytyps5-native-git/PKGBUILD.in) See the candidate build manifest for exact binary hashes.
+| Component | SHA-256 | Previously published matching releases |
+|---|---|---|
+| `kyty_emulator_archive_compat` | `5f6d76fc3c33ddae07382dd723c3eedd1611e44025e7e348a3d933d3837bed62` | Rebuilt from current source |
+| `kyty_emulator_astro` | `ce11e3343764e3539d1a78f7d469c98a5a2d5b4aac44d368aaf2e7a4098cb624` | 0.1.0, 0.1.1 |
+| `kyty_emulator_audio` | `8523b837ec208019712982991b20b3e4c30d6818d563f531b4c4a004fe8bb661` | 0.1.0, 0.1.1 |
+| `kyty_emulator_auto_upscaler` | `ce11e3343764e3539d1a78f7d469c98a5a2d5b4aac44d368aaf2e7a4098cb624` | 0.1.0, 0.1.1 |
+| `kyty_emulator_fast` | `2328fcf519c33f9c744a8c994ddb5f8a6e48f5fbc605c72e725bef2882e63941` | 0.1.0, 0.1.1 |
+| `kyty_emulator_fast_guard` | `69bf77dea5556cd8f16a33326b1c1bc4f2fe5cf261420b0667bab72d16ea97c7` | 0.1.0, 0.1.1 |
+| `kyty_emulator_gta_vi` | `3dae28f72a147fab119ee5fd96072089ae3c5cf1cd34b16aeedc546414425470` | Rebuilt from current source |
+| `kyty_emulator_guard` | `8523b837ec208019712982991b20b3e4c30d6818d563f531b4c4a004fe8bb661` | 0.1.0, 0.1.1 |
+| `kyty_emulator_launcher_taa_fg` | `ce11e3343764e3539d1a78f7d469c98a5a2d5b4aac44d368aaf2e7a4098cb624` | 0.1.0, 0.1.1 |
+| `kyty_emulator_mastag_reference` | `2c5b466a4d04331f4353b22ceb9b72da8173b552252f2373afea60e9d8374b71` | 0.1.0, 0.1.1 |
+| `kyty_emulator_native` | `3dae28f72a147fab119ee5fd96072089ae3c5cf1cd34b16aeedc546414425470` | Rebuilt from current source |
+| `kyty_emulator_native_upscaler` | `ce11e3343764e3539d1a78f7d469c98a5a2d5b4aac44d368aaf2e7a4098cb624` | 0.1.0, 0.1.1 |
+| `kyty_emulator_superkeka-dev_reference` | `2cf92da659348016451ae491a6529dbe871339cc92f24073903d8102902ceb97` | 0.1.0, 0.1.1 |
+| `kyty_emulator_upscaling` | `ce11e3343764e3539d1a78f7d469c98a5a2d5b4aac44d368aaf2e7a4098cb624` | 0.1.0, 0.1.1 |
 
-[CachyOS Proton](https://github.com/CachyOS/proton-cachyos) supplied the legacy D3D12/DXGI bridge copies in the staging input. The verified official HelixSR ZIP and Proton runtime are user-supplied for the candidate. The selected Proton bridge files are discovered from that runtime. [Superkeka upstream](https://github.com/superkeka/KytyPS5-Native) · [MastaG upstream](https://github.com/MastaG/KytyPS5-Native) · [HelixSR](https://github.com/lonewolf0622/HelixSR)
+## Corresponding source and build records
+
+- Current exact source: https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/tree/v0.1.3 and attached source archive. The 14 gitlinks pin the dependency revisions; build scripts and original license notices are retained.
+- Historical source and build records: https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/download/v0.1.0/KytyPS5-Native-BC-250-0.1.0-source-and-build-records.tar.gz — SHA-256 `3fde2c20a1d9ee0ca645da931871e7edb40cccdd7718f77d06cc4b4076f4e129`.
+- Prior published audit: https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/download/v0.1.0/SOURCE-PROVENANCE.md. It records the recovered original compatibility link, reproduced executable byte for byte, all 244 link inputs hashed, eight exact targeted object matches and two matching after debug metadata removal. Historical snapshots, patches, pinned submodule sources and earlier archives accompany that release. Not every inherited object or third-party binary has independently been rebuilt cleanly.
+- The unchanged helper identities match 0.1.1; see https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.1 and its source attachment. Reference package versions and recipes are preserved in original provenance records.
+
+This reconciliation supersedes older pending-provenance language inside the previously tested AppImage and TAR. No executable changed after validation. The original BasicMenu release is downloaded separately and verified, with its authors terms retained. Third-party patch metadata preserves original credits and source links; the project maintainer confirmed the earlier redistribution review. The two main upstream patch repositories do not specify standard SPDX licenses, so no additional license grant is asserted.
