@@ -84,6 +84,7 @@ struct TitleProfile {
 	bool     taa_display_mirror_x = false; // final composite reverses X; FG's colour, guides and jitter use display coordinates
 	bool     taa_has_startup_presets = false;
 	bool     taa_startup_presets = false; // the launcher applied the profile's render constants before title initialization
+	int      taa_preset_reference_height = 2160; // output reference used when the startup plan was generated
 	uint64_t taa_composite_hash = 0; // optional lower-resolution scene/UI composite to replace with HLX's output
 	Path     taa_composite_scene;
 	// upscale_composite kind "table_bicubic_v1" (Grand Theft Auto VI): the composite reads its scene T# from a table
@@ -198,6 +199,30 @@ inline float JFloat(const Json* v, float def) {
 // runtime.taa: {"shader_hash": "0x..", "color": [ud, off...], "depth": [...], "motion": [...], "output": [...],
 //               "jitter": {"path": [...], "units": "uv"|"pixels", "sign": [x, y]}, "motion_vectors": "uv_current_minus_previous",
 //               "formats": {"color": 71, ...}, "camera": {"near":, "far":, "fov":}, "hlx_flags": n}
+// Legacy static plans use the title's 4K reference. This fork also generates plans
+// against the selected HLX output, so recover the reference from the actual plan.
+inline int StartupPresetReferenceHeight(const char* path) {
+    std::ifstream in(path);
+    if (!in) return 2160;
+    const Json plan = Json::parse(in, nullptr, false);
+    if (!plan.is_object()) return 2160;
+    uint64_t explicit_h = 0;
+    if (JU64(JGet(&plan, "render_preset_reference_height"), &explicit_h) &&
+        (explicit_h == 1080 || explicit_h == 1440 || explicit_h == 1800 || explicit_h == 2160)) {
+        return static_cast<int>(explicit_h);
+    }
+    // Older generated plans already record their exact output in the first mod's name.
+    const Json* mods = JGet(&plan, "mods");
+    if (mods && mods->is_array() && !mods->empty()) {
+        const std::string name = JStr(JGet(&(*mods)[0], "name"));
+        for (const int h : {1080, 1440, 1800, 2160}) {
+            const std::string suffix = " -> HLX " + std::to_string(h * 16 / 9) + "x" + std::to_string(h);
+            if (name.ends_with(suffix)) return h;
+        }
+    }
+    return 2160;
+}
+
 inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_route = false) {
 	const Json* t = JGet(r, "taa");
 	if (t == nullptr || !t->is_object()) {
@@ -285,6 +310,7 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 	const char* preset_plan = std::getenv("KYTY_RENDER_PRESET_PATCH");
 	p.taa_startup_presets = preset_plan != nullptr && *preset_plan != '\0' &&
 	                        JGet(t, "startup_render_presets") != nullptr;
+	if (p.taa_startup_presets) p.taa_preset_reference_height = StartupPresetReferenceHeight(preset_plan);
 	if (const Json* composite = JGet(t, "upscale_composite"); composite != nullptr && JStr(JGet(composite, "kind")) == "scene_ui_bicubic_v1") {
 		const std::string hash = JStr(JGet(composite, "shader_hash"));
 		if (!hash.empty() && JPath(JGet(composite, "scene"), &p.taa_composite_scene)) {

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <cstdio>
 #include "common/abi.h"
 #include "common/assert.h"
@@ -58,8 +59,15 @@ union PlayGoOptionalChunk {
 	uint64_t scenarios;
 };
 
+// KYTY_PLAYGO_UNKNOWN_IDS (no chunk list with the game only): 1 (default) every chunk id a title names is installed;
+// 0 only the PLAYGO_DEFAULT_CHUNKS_NUM ids it is given, so a title that counts its chunks by asking for ids until
+// one is refused stops there (Destruction AllStars asks one id at a time up to 53248, then aborts: #19).
 static bool is_valid_chunk(uint16_t chunk_id) {
-	return g_chunks_unknown || chunk_id < g_chunks_num;
+	static const bool any_id = [] {
+		const char* v = std::getenv("KYTY_PLAYGO_UNKNOWN_IDS");
+		return v == nullptr || v[0] != '0';
+	}();
+	return (g_chunks_unknown && any_id) || chunk_id < g_chunks_num;
 }
 
 static bool is_valid_locus(int8_t locus) {

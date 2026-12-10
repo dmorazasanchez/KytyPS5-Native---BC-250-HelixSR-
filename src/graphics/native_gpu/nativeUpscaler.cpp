@@ -2910,6 +2910,9 @@ int PresetTargetHeight(UpscalerKind u, int output_h) {
 // 15 (1920x1080, 2.0x), Ultra Performance 20 (1280x720, 3.0x). At 1440p: 10, 15, 17 (1664x936), 18, 20, 23.
 int PresetLevelFor(Preset p, int target_h) {
 	if (!Prof().drs && !Prof().taa_startup_presets) return -1;
+	// Static upstream patches use 2160, but our generated plans can use a smaller
+	// output reference. Keep the actual plan's reference when calculating its level.
+	if (Prof().taa_startup_presets) target_h = Prof().taa_preset_reference_height;
 	double ratio = 0;
 	switch (p) {
 		case Preset::Dlaa: ratio = 1.0; break;

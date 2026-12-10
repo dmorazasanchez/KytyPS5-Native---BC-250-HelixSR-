@@ -2,6 +2,7 @@
 #include "kernel/memoryBudget.h"
 
 #include "common/assert.h"
+#include "common/liveFlags.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -1514,10 +1515,9 @@ bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
 		if ((v && v[0] == '1') || (m && m[0] == '1')) return 2;
 		return m ? 1 : 0;
 	}();
-	static const bool resident_pack = [] {
-		const char* v = std::getenv("KYTY_AMM_RESIDENT_PACK");
-		return v == nullptr || v[0] != '0';
-	}();
+	// Live AMM control: subsequent placements use the current setting.
+	static const Common::Live::Int resident_pack_flag("KYTY_AMM_RESIDENT_PACK", 1);
+	const bool resident_pack = resident_pack_flag.Get() != 0;
 	static const size_t max_resident_pieces_cfg = [] {
 		const char* v = std::getenv("KYTY_AMM_MAX_RESIDENT_PIECES");
 		if (v != nullptr && v[0] != '\0') {
@@ -2600,11 +2600,9 @@ static void UnmapGpuRanges(const std::vector<VirtualRanges::Range>& ranges) {
 // Caller holds g_memory_operation_mutex (and must NOT hold g_memory_state_mutex).
 static void MaybeDemoteUnusedAutomaticBlocks(bool urgent = false) {
 #if KYTY_GEM_BACKING_SUPPORTED
-	static const bool enabled = [] {
-		const char* v = std::getenv("KYTY_AMM_DEMOTE");
-		return v == nullptr || v[0] != '0';
-	}();
-	if (!enabled || g_physical_memory == nullptr) {
+	// Live AMM control: previously demoted blocks stay demoted.
+	static const Common::Live::Int enabled("KYTY_AMM_DEMOTE", 1);
+	if (enabled.Get() == 0 || g_physical_memory == nullptr) {
 		return;
 	}
 	auto* gem = GetGemBacking();
@@ -3654,8 +3652,13 @@ int KYTY_SYSV_ABI KernelVirtualQuery(const void* addr, int flags, VirtualQueryIn
 	info->is_gpu_prt   = prt;
 	CopyVirtualRangeName(info->name, candidate.name);
 
+	// KYTY_LOG_VQUERY_MAX: how many results go to the guest output (default 64; #19 needs the ones before an abort).
+	static const uint32_t log_max = [] {
+		const char* v = std::getenv("KYTY_LOG_VQUERY_MAX");
+		return v != nullptr && v[0] != '\0' ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 64u;
+	}();
 	static std::atomic<uint32_t> log_count {0};
-	if (log_count.fetch_add(1) < 64) {
+	if (log_count.fetch_add(1) < log_max) {
 		LOGF("\t start       = 0x%016" PRIx64 "\n"
 		     "\t end         = 0x%016" PRIx64 "\n"
 		     "\t offset      = 0x%016" PRIx64 "\n"

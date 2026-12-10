@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace Libs {
@@ -83,6 +84,15 @@ TEST_F(PlayGo, PackageWithoutChunkMetadataReportsAllChunksInstalled) {
 	const uint16_t chunk_one = 1;
 	EXPECT_EQ(get_locus(1, &chunk_one, 1, &locus), 0);
 	EXPECT_EQ(locus, PLAYGO_LOCUS_LOCAL_FAST);
+	const uint16_t beyond = 50000;
+	const char* strict = std::getenv("KYTY_PLAYGO_UNKNOWN_IDS");
+	const int result = get_locus(1, &beyond, 1, &locus);
+	if (strict && strict[0] == '0') {
+		EXPECT_EQ(result, -2135818228); // PLAYGO_ERROR_BAD_CHUNK_ID
+	} else {
+		EXPECT_EQ(result, 0);
+		EXPECT_EQ(locus, PLAYGO_LOCUS_LOCAL_FAST);
+	}
 }
 
 TEST_F(PlayGo, PlayGoHackReportsDefaultChunksWithoutMetadata) {

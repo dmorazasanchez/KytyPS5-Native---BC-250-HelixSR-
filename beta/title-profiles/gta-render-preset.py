@@ -120,6 +120,7 @@ def build_plan(preset: str, output_h: int, jitter32: bool):
         'mods': mods,
         'source_base': '0',
         'restart_only': True,
+        'render_preset_reference_height': out_h,
         'relocate_console_immediates': False,
     }
     return plan, w, h, out_w, out_h
