@@ -1,3 +1,7 @@
+# v0.1.5 upstream integration
+
+The consolidated fast and serial cores were compiled from ec216b253a2d24816de677b8a3df8cfbbf6f5f08 (Git tree 95e6137e15b30843fe08ff71aaedfb65907aa84a) with Clang Release, native upscaler and portable libm enabled, ZAR LZ4 enabled, and KYTY_ZARCHIVE_FAST respectively ON and OFF. The final source snapshot adds release metadata only. The previous v0.1.4 package supplies the unchanged launcher, compatibility routes, dependencies and helpers. MastaG upstream changes 03b3005f, 084f2a0d, 2c9c6ec9 and 16d6306e are cherry-picked or adapted with attribution in the integration history. The original trainer plugin is not redistributed; the existing verified official download and offline checks are retained. The source archive includes integrated source, build scripts and pinned gitlinks; earlier inherited binary provenance follows.
+
 # v0.1.4 hotfix
 
 The fast and serial consolidated cores are rebuilt from d910b180e8d91334cef3f2377730459879ed2ee2. Historical compatibility executables and helpers are unchanged from v0.1.3. Original dependency and license information follows.
