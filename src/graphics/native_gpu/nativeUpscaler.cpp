@@ -295,6 +295,26 @@ using Profiles::Json;
 using Profiles::JGet;
 using Profiles::JStr;
 using Profiles::TitleProfile;
+// `${KYTY_UPSCALER_PROFILE_DIR}` (else ~/.config/KytyPS5-Native/upscaler-profiles): the scanner writes profiles
+// there, but only KYTY_UPSCALER_PROFILE selects one. Say when the running title's file exists unselected.
+void NoteUnselectedProfile(const std::string& title_id) {
+	if (title_id.empty()) return;
+	const char* env  = std::getenv("KYTY_UPSCALER_PROFILE_DIR");
+	const char* home = std::getenv("HOME");
+	std::string dir  = env != nullptr && *env != 0 ? std::string(env)
+	                  : std::string(home != nullptr ? home : "/tmp") + "/.config/KytyPS5-Native/upscaler-profiles";
+	DIR* d = opendir(dir.c_str());
+	if (d == nullptr) return;
+	while (dirent* e = readdir(d)) {
+		const std::string name = e->d_name;
+		if (name.size() <= title_id.size() || name.compare(0, title_id.size(), title_id) != 0 || name[title_id.size()] != '-' ||
+		    !name.ends_with(".json") || name.ends_with(".runtime.json") || name.ends_with(".calibration.json")) continue;
+		LogJson("{\"event\":\"profile_available\",\"title\":\"%s\",\"path\":\"%s\",\"set\":\"KYTY_UPSCALER_PROFILE\"}",
+		        title_id.c_str(), (dir + "/" + name).c_str());
+		break;
+	}
+	closedir(d);
+}
 // Without KYTY_UPSCALER_PROFILE only the title the built-in profile was made for gets it; any other title runs with
 // no profile (no upscaler), instead of checking another title's addresses and logging its name.
 TitleProfile LoadProfile() {
@@ -302,6 +322,7 @@ TitleProfile LoadProfile() {
 	if (path != nullptr && path[0] != 0) return Profiles::LoadProfileFile(path);
 	std::string title_id;
 	Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id);
+	NoteUnselectedProfile(title_id);
 	if (title_id.empty() || title_id == "PPSA26344") return Profiles::BuiltinYotei();
 	TitleProfile none;
 	none.title = title_id + " (no profile)";
@@ -3341,6 +3362,15 @@ void LoadSettings() {
 	if (Prof().taa_dynamic_framegen_only && g_framegen.load() == static_cast<int>(FrameGenMode::Fsr3)) {
 		g_framegen = static_cast<int>(FrameGenMode::Fsr3Dynamic);
 	}
+	// A preset alone cannot move the title's render size: without the plan the composite route stays off and the
+	// title's own TAA runs, which used to be invisible.
+	if (const char* preset = std::getenv("KYTY_UPSCALE_PRESET"); preset != nullptr && preset[0] != 0) {
+		const char* plan = std::getenv("KYTY_RENDER_PRESET_PATCH");
+		if (plan == nullptr || plan[0] == 0) {
+			LogJson("{\"event\":\"preset_patch_mismatch\",\"why\":\"patch absent\",\"preset\":\"%s\",\"level\":%d,"
+			        "\"effect\":\"composite route off, title TAA\"}", preset, g_level.load());
+		}
+	}
 	if (!Prof().drs && !Prof().taa_startup_presets) { // otherwise the title keeps its own dynamic resolution
 		if (g_level.load() >= 0 || g_preset.load() != static_cast<int>(Preset::Dynamic)) {
 			LogJson("{\"event\":\"settings\",\"preset_ignored\":\"%s\",\"why\":\"render-resolution controller not mapped for this executable\"}",
@@ -6362,8 +6392,11 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 		    !g_hlx_healthy.load() || g_hlx_retire.load() || !DeviceReady(*s)) {
 			static std::atomic<unsigned> told {0};
 			if (RuntimeVerified() && (w != level.first || h != level.second) && told.fetch_add(1) < 3) {
-				LogJson("{\"event\":\"composite_route_waits\",\"why\":\"render size is not the preset's\",\"render\":[%u,%u],\"preset\":[%u,%u]}", w, h,
-				        level.first, level.second);
+				const int patch_level = h >= 432 && h <= 2160 && (2160 - h) % 72 == 0 && (3840 - w) % 128 == 0
+				                            ? static_cast<int>((2160 - h) / 72) : -1;
+				LogJson("{\"event\":\"composite_route_waits\",\"why\":\"preset level vs patch level\",\"preset\":\"%s\","
+				        "\"preset_level\":%d,\"patch_level\":%d,\"render\":[%u,%u],\"preset_render\":[%u,%u]}",
+				        PresetName(static_cast<Preset>(g_preset.load())), g_level.load(), patch_level, w, h, level.first, level.second);
 			}
 			return false;
 		}
