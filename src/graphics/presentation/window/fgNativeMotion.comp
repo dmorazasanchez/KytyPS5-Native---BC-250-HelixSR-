@@ -112,7 +112,13 @@ vec3 interpolate(vec2 uv, vec3 base, vec3 scene) {
     // A followed character can have camera vectors. Prefer the stationary
     // explanation if the resolved surface stays put despite large motion.
     float still = delta(scene, textureLod(previousScene, uv, 0).rgb);
-    if (still < 0.022 && still + 0.012 < max(disagreement, delta(scene, now))) return base;
+    if (still < 0.022 && still + 0.012 < max(disagreement, delta(scene, now))) {
+        // A flat patch also looks static when a moving edge crosses it.
+        // Check for stationary detail near both ends of the trajectory.
+        float s1 = delta(now, textureLod(previousScene, a, 0).rgb);
+        float s2 = delta(old, textureLod(currentScene, b, 0).rgb);
+        if (min(s1,s2) < 0.022) return base;
+    }
     if (pc.search != 0 && disagreement > 0.085 && surface(here, there)) {
         halfStep = refine(uv, halfStep);
         a = uv - halfStep;

@@ -401,7 +401,7 @@ void run(int frames, int speed, float period, bool verify) {
             mark(cmd, "inputs");
             if (stress && n == 4) fg.Reset();
             if (stress && (n == 7 || n == 10)) fg.SetHdr(n == 7);
-            bool rejected = faults && (n==2 || n==4 || n==6);
+            bool rejected = faults && (n==2 || n==4 || n==6 || n==16);
             check(fg.Begin(cmd, a) == !rejected, "Begin");
             if (rejected) {
                 check(!held[slot] && fg.Quiescent(), "rejected hold");
@@ -412,7 +412,7 @@ void run(int frames, int speed, float period, bool verify) {
             transit(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             transit(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             check(fg.Record(cmd, a, b) == (n != 0 && !(stress && (n == 4 || n == 7 || n == 10)) &&
-                  !(faults && (n==3 || n==5 || n==7 || n==9 || n==10 || n==12 || n==14 || n==15))), "Record/reset");
+                  !(faults && (n==3 || n==5 || n==7 || n==9 || n==10 || n==12 || n==14 || n==15 || n==17))), "Record/reset");
             mark(cmd, "stop");
             double record = ms(start, Clock::now());
             transit(cmd, src.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

@@ -1202,7 +1202,8 @@ struct Generator::Impl {
 			reset = true;
 			return false;
 		}
-		if (f.depth.width != f.motion.width || f.depth.height != f.motion.height || !History::Valid(f)) {
+		if (f.depth.width != f.motion.width || f.depth.height != f.motion.height || !History::Valid(f) ||
+		    (NativeWanted() && (std::abs(f.jitter[0]) > 2.0f || std::abs(f.jitter[1]) > 2.0f))) {
 			NativeUpscaler::FgRelease(f.set);
 			reset = true;
 			return false;
@@ -1213,6 +1214,7 @@ struct Generator::Impl {
 			std::fprintf(stderr, "[frame generation] native-motion DMA import failed, retrying transfer-only FSR3\n");
 			imported = EnsureBuffer(f);
 		}
+		if (!imported && strict) failed = true;
 		if (!imported || !History::Fits(f.depth, buffer_size) || !History::Fits(f.motion, buffer_size) ||
 		    (f.hudless_ok && !History::Fits(f.hudless, buffer_size)) || (strict && f.seq != source_frame.guides)) {
 			NativeUpscaler::FgRelease(f.set);
