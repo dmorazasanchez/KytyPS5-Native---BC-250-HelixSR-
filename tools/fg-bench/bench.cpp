@@ -3,6 +3,8 @@
 #include "graphics/presentation/window/frameGen.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include <bit>
+#include <cmath>
+#include "graphics/native_gpu/upscaler/fgQuality.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -140,9 +142,14 @@ int FgBufferFd(const FgFrame &, uint64_t *size) {
     *size = bytes;
     return fd;
 }
-void FgRelease(int) {}
-bool FgTake(uint64_t after, FgFrame *f, uint64_t) {
-    f->seq = after + 1;
+void FgRelease(int set) {
+    check(set>=0 && set<int(N) && held[set], "release");
+    held[set] = false;
+}
+bool FgTake(uint64_t after, FgFrame *f, uint64_t want) {
+    check(!held[slot] && want > after, "pairing");
+    held[slot] = true;
+    f->seq = want;
     f->buffer_generation = 1;
     f->set = slot;
     f->capacity_w = f->render_w = GW;
@@ -153,6 +160,14 @@ bool FgTake(uint64_t after, FgFrame *f, uint64_t) {
     f->motion = {(2 * slot + 1) * gplane, GW, GH, GW};
     f->hudless = {2 * N * gplane + slot * hplane, FW, FH, FW};
     f->hudless_ok = true;
+    if (faults) {
+        if (want == 3) f->motion.offset = bytes - 4;
+        if (want == 5) f->hudless_ok = false;
+        if (want == 7) f->seq--;
+        if (want == 10) f->buffer_generation++;
+        if (want == 13) f->reset = true;
+        if (want == 15) f->render_h--;
+    }
     f->jitter[0] = (int(slot % 3) - 1) * 0.25f;
     f->jitter[1] = slot % 2 ? 0.25f : -0.25f;
     f->mv_scale[0] = f->mv_scale[1] = 1;
@@ -213,7 +228,38 @@ uint32_t encode(uint32_t c) {
     }
     return out;
 }
-// Periodic textured pan, moving foreground, static occluder, HUD only on the composite.
+// Analytic layers at arbitrary times, in 1080p reference coordinates.
+// A tracked subject with deliberately wrong camera vectors, a picket
+// moving independently of the pan, textured background and thin HUD.
+struct Sample {
+    uint32_t color;
+    float z, dx;
+    int region;
+};
+Sample scene(float x, float y, float t, int speed) {
+    float u = x + t * speed;
+    int phase = speed ? 6 * speed : 72;
+    int a = int(u) % phase, b = int(y);
+    auto rgb = [](int r, int g, int b) {
+        return 0xff000000u | (r & 255) | ((g & 255) << 8) | ((b & 255) << 16);
+    };
+    float cx = (x - 930) / 108, cy = (y - 786) / 324;
+    if (cx * cx + cy * cy < 1)
+        return {rgb(60 + int(x) % 80, 31 + b % 100, int(x+y) % 90), .14f, float(speed), 1};
+    int edge = int(x + 8*t) % 48;
+    if (y > 460 && y < 880 && edge < 12)
+        return {rgb(172, 113 + b % 80, 54 + edge), .04f, 8, 2};
+    return {rgb(25+(3*a+b/4)%190, 32+(a/9*11+b/2)%198, 12+(7*a+b/5)%225),
+            .001f + .000007f*b, float(speed), edge < 20 && y > 460 && y < 880 ? 2 : 0};
+}
+bool hud(float x, float y) {
+    return x > 75 && x < 475 && y > 75 && y < 116 && (int(x) % 11 < 3 || y < 80);
+}
+uint32_t pixel(float x, float y, float time, int speed, bool ui) {
+    if (ui && hud(x,y)) return 0xffffffff;
+    if (cuts && time >= 3) return 0xfffefefe;
+    return encode(scene(x,y,time,speed).color);
+}
 void fill(uint32_t s, uint32_t *data, uint32_t *composite, int speed) {
     auto *depth = data + 2 * s * gplane / 4;
     auto *mv = depth + gplane / 4;
@@ -251,6 +297,20 @@ void fill(uint32_t s, uint32_t *data, uint32_t *composite, int speed) {
                 c = encode(0xffffffff);
             composite[y * SW + x] = c;
         }
+        for (int c=0; c<24; c+=8) {
+            int target = (ref >> c)&255;
+            int e = int((got >> c)&255)-target;
+            squared += e*e;
+            real += std::abs(int((now >> c)&255)-target);
+            sum[region] += std::abs(e);
+            ++count[region];
+        }
+    }
+    const double n = 3.0*fw*fh;
+    fprintf(stderr,"truth slot=%u cut=%d mae=%.5f hold=%.5f psnr=%.3f bg=%.4f subject=%.4f edges=%.4f hud=%.4f filtered=%.4f changed=%u\n",
+            slot, cut, (sum[0]+sum[1]+sum[2]+sum[3])/n,real/n,10*std::log10(255*255*n/squared),
+            sum[0]/count[0],sum[1]/count[1],sum[2]/count[2],sum[3]/count[3],hudFiltered/count[3],changed);
+    if (cut && fw == full.width && std::getenv("KYTY_FRAMEGEN_BACKEND")) check(!changed,"scene cut");
 }
 void transit(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -319,10 +379,17 @@ void run(int frames, int speed, float period, bool verify) {
         for (const auto &hw : std::filesystem::directory_iterator("/sys/class/drm/card1/device/hwmon"))
             if (std::filesystem::exists(hw.path() / "freq1_input"))
                 freq = hw.path() / "freq1_input";
-        FrameGen::Generator fg(ctx);
-        fg.SetHdr(hdr);
+        FrameGen::Generator first(ctx), second(ctx);
+        first.SetHdr(hdr);
         MasterSemaphore timeline;
-        for (int n = 0; n < frames; n++) {
+        // Two independent histories. Submit the same pair on each backend
+        // in alternating order so both see the same governor state.
+        const int stride = paired ? 2 : 1;
+        for (int job = 0; job < frames*stride; ++job) {
+            const int n = job / stride;
+            bool native = paired && ((job ^ n) & 1);
+            if (paired) setenv("KYTY_FRAMEGEN_BACKEND", native ? "native-motion" : "fsr3", 1);
+            auto& fg = native ? second : first;
             slot = n % N;
             auto &src = real[slot];
             FrameGen::Target a{src.image, format, {SW, SH}, src.usage, uint64_t(n + 1)};
@@ -332,10 +399,20 @@ void run(int frames, int speed, float period, bool verify) {
             vkCmdResetQueryPool(cmd, pool, 0, std::size(jobs));
             auto start = Clock::now();
             mark(cmd, "inputs");
-            check(fg.Begin(cmd, a), "Begin");
+            if (stress && n == 4) fg.Reset();
+            if (stress && (n == 7 || n == 10)) fg.SetHdr(n == 7);
+            bool rejected = faults && (n==2 || n==4 || n==6);
+            check(fg.Begin(cmd, a) == !rejected, "Begin");
+            if (rejected) {
+                check(!held[slot] && fg.Quiescent(), "rejected hold");
+                finish();
+                continue;
+            }
+            check(!fg.Quiescent(), "pending hold");
             transit(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             transit(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            check(fg.Record(cmd, a, b) == (n != 0), "Record/reset");
+            check(fg.Record(cmd, a, b) == (n != 0 && !(stress && (n == 4 || n == 7 || n == 10)) &&
+                  !(faults && (n==3 || n==5 || n==7 || n==9 || n==10 || n==12 || n==14 || n==15))), "Record/reset");
             mark(cmd, "stop");
             double record = ms(start, Clock::now());
             transit(cmd, src.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -347,15 +424,19 @@ void run(int frames, int speed, float period, bool verify) {
             }
             finish();
             auto end = Clock::now();
-            fg.Submitted(n + 1);
-            timeline.completed = n + 1;
+            fg.Submitted(job + 1);
+            fg.Retire(timeline);
+            check(held[slot] && !fg.Quiescent(), "early retirement");
+            timeline.completed = job + 1;
             total = 0;
             fg.Retire(timeline);
+            check(!held[slot], "completed hold");
             check(plain || total > 0, "timing");
             uint64_t ticks[std::size(jobs)];
             VK(vkGetQueryPoolResults(dev, pool, 0, count, sizeof(ticks), ticks, sizeof(uint64_t),
                                      VK_QUERY_RESULT_64_BIT));
-            if (n == 1) {
+            if (job == stride) {
+                if (paired) printf("native,");
                 printf("frame,mhz,gpu,fg,of,fi,record,submit,wall,barriers,images");
                 if (detail)
                     for (unsigned j = 0; j < count - 1; j++)
@@ -365,6 +446,7 @@ void run(int frames, int speed, float period, bool verify) {
             if (n) {
                 long long hz = 0;
                 std::ifstream(freq) >> hz;
+                if (paired) printf("%d,", int(native));
                 printf("%d,%lld,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u", n, hz / 1000000,
                        (ticks[count - 1] - ticks[0]) * period * 1e-6, total, flow, interp, record, submit_ms,
                        ms(start, end), barriers, images);
@@ -377,11 +459,13 @@ void run(int frames, int speed, float period, bool verify) {
                 uint64_t h = 14695981039346656037ull;
                 for (unsigned i = 0; i < FW * FH; i++)
                     h = (h ^ staging.data[i]) * 1099511628211ull;
+                if (!hdr) score(staging.data, speed);
                 fprintf(stderr, "hash %d %016llx\n", n, (unsigned long long)h);
             }
         }
-        check(fg.Quiescent(), "retirement");
-        fg.ReleaseQuiescent();
+        check(first.Quiescent() && second.Quiescent(), "retirement");
+        first.ReleaseQuiescent();
+        second.ReleaseQuiescent();
     }
     for (auto &im : real)
         ctx.DeleteImage(im);
@@ -396,6 +480,7 @@ int main(int argc, char **argv) {
     int frames = !probe && argc > 1 ? atoi(argv[1]) : 180;
     int speed = argc > 2 ? atoi(argv[2]) : 12;
     bool verify = false;
+    bool chosen = false;
     for (int i = 3; i < argc; i++) {
         const char *f = argv[i];
         bool known = true;
@@ -422,8 +507,8 @@ int main(int argc, char **argv) {
     if (hdr)
         format = vk::Format::eA2B10G10R10UnormPack32;
     check(!(detail && plain), "jobs needs timing (not plain)");
-    check(frames >= 18 && frames <= 1200 && (speed == 0 || speed == 4 || speed == 12 || speed == 24),
-          "frames [18..1200], pan [0,4,12,24]");
+    check(frames >= 18 && frames <= 6000 && (speed == 0 || speed == 4 || speed == 12 || speed == 24),
+          "frames [18..6000], pan [0,4,12,24]");
     for (auto key : {"KYTY_FRAMEGEN_CAMERA_NEAR", "KYTY_FRAMEGEN_CAMERA_FAR", "KYTY_FRAMEGEN_CAMERA_FOV_DEG",
                      "KYTY_FRAMEGEN_DEPTH_INFINITE", "KYTY_FRAMEGEN_DUMP", "KYTY_FRAMEGEN_DEBUG_VIEW"})
         unsetenv(key);
@@ -450,6 +535,11 @@ int main(int argc, char **argv) {
     ctx.physical_device = gpu;
     ctx.physical_device_memory_properties = ctx.physical_device.getMemoryProperties();
     auto props = ctx.physical_device.getProperties();
+    ctx.physical_device_properties = props;
+    VkPhysicalDevicePushDescriptorPropertiesKHR push{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &push};
+    vkGetPhysicalDeviceProperties2(gpu, &p2);
+    ctx.max_push_descriptors = missingPush ? 0 : push.maxPushDescriptors;
     auto q = ctx.physical_device.getQueueFamilyProperties()[0];
     check(strstr(props.deviceName, "BC-250") && q.timestampValidBits == 64 &&
               (q.queueFlags & vk::QueueFlagBits::eGraphics),
@@ -465,6 +555,7 @@ int main(int argc, char **argv) {
             props.limits.timestampPeriod, anti.antiLag, id.presentId, wait.presentWait);
     const char *extensions[] = {"VK_EXT_external_memory_dma_buf",
                                 "VK_KHR_external_memory_fd",
+                                "VK_KHR_push_descriptor",
                                 "VK_KHR_swapchain",
                                 "VK_KHR_present_id",
                                 "VK_KHR_present_wait",
@@ -474,7 +565,7 @@ int main(int argc, char **argv) {
     if (!probe)
         v13.pNext = nullptr;
     VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,         &features, 0, 1, &queue, 0, nullptr,
-                          probe ? uint32_t(std::size(extensions)) : 2u, extensions};
+                          probe ? uint32_t(std::size(extensions)) : 3u, extensions};
     VK(vkCreateDevice(gpu, &dc, nullptr, &dev));
     ctx.device = dev;
     d.init(ctx.device);

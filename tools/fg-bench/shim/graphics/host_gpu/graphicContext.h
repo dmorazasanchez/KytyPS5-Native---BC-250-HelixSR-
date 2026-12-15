@@ -19,6 +19,8 @@ struct GraphicContext {
     vk::Device device;
     vk::Queue queue;
     std::mutex queue_mutex;
+    vk::PhysicalDeviceProperties physical_device_properties{};
+    uint32_t max_push_descriptors{};
     bool dma_buf_import_enabled = true;
     bool CreateImage(const vk::ImageCreateInfo &, VulkanImage &);
     void DeleteImage(VulkanImage &);
