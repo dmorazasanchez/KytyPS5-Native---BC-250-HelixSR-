@@ -1,56 +1,136 @@
 #version 450
 // SPDX-License-Identifier: GPL-2.0-only
-// Experimental Kyty native-guide interpolation, independent implementation.
-// Motion is current -> previous, expressed in guide pixels after scale.
-layout(local_size_x=8, local_size_y=8) in;
+// Fixed 2x. Scene colours are resolved (unjittered). Lookup in each
+// raster guide uses its own projection offset, never add it to velocity.
 layout(binding=0) uniform sampler2D currentScene;
 layout(binding=1) uniform sampler2D previousScene;
-layout(binding=2) uniform sampler2D currentComposited;
-layout(binding=3) uniform sampler2D motion;
-layout(binding=4) uniform sampler2D depth;
-layout(binding=5) writeonly uniform image2D outputFrame;
+layout(binding=2) uniform sampler2D composite;
+layout(binding=3, std430) readonly buffer Motion { uint vectors[]; };
+layout(binding=4) uniform sampler2D currentDepth;
+layout(binding=5) uniform sampler2D previousDepth;
+layout(binding=6, r32ui) uniform uimage2D cut;
+layout(binding=7) writeonly uniform image2D result;
 layout(push_constant) uniform Params {
-    ivec2 outputSize;
-    ivec2 guideSize;
-    vec2 mvScale;
+    ivec2 size;
+    ivec2 guide;
+    vec2 scale;
     float hudThreshold;
     int linearInput;
+    vec2 jitter;
+    vec2 oldJitter;
+    int pitch;
+    int inverted;
+    int search;
 } pc;
-ivec2 guideAt(vec2 uv) {
-    return clamp(ivec2(uv*vec2(pc.guideSize)),ivec2(0),pc.guideSize-1);
+
+ivec2 cell(vec2 uv, vec2 jitter) {
+    return clamp(ivec2(uv * pc.guide + jitter), ivec2(0), pc.guide - 1);
 }
-vec2 displacement(vec2 uv) {
-    return texelFetch(motion,guideAt(uv),0).xy * pc.mvScale / vec2(pc.guideSize);
+vec2 motionAt(vec2 uv) {
+    ivec2 p = cell(uv, pc.jitter);
+    return unpackHalf2x16(vectors[p.y * pc.pitch + p.x]) * pc.scale;
 }
-float difference(vec3 a,vec3 b) { return max(max(abs(a.r-b.r),abs(a.g-b.g)),abs(a.b-b.b)); }
-bool outside(vec2 uv) { return any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(1))); }
-vec3 decodeSRGB(vec3 x) { return mix(x/12.92,pow((x+0.055)/1.055,vec3(2.4)),greaterThan(x,vec3(0.04045))); }
-vec3 encodeSRGB(vec3 x) { return mix(x*12.92,1.055*pow(max(x,vec3(0)),vec3(1.0/2.4))-0.055,greaterThan(x,vec3(0.0031308))); }
+bool valid(vec2 v) { return all(lessThanEqual(abs(v), vec2(0.5))); }
+bool inside(vec2 uv) { return all(lessThan(abs(uv - 0.5), vec2(0.5))); }
+float delta(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return max(d.x, max(d.y, d.z));
+}
+
+#ifdef CLASSIFY
+// A single workgroup votes across the screen. A pan that reprojects well
+// must not look like a cut. Exclude samples that left the field of view.
+layout(local_size_x=16, local_size_y=16) in;
+shared uint votes[256];
 void main() {
-    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
-    if(any(greaterThanEqual(p,pc.outputSize))) return;
-    vec2 uv=(vec2(p)+0.5)/vec2(pc.outputSize);
-    vec4 base=texelFetch(currentComposited,p,0);
-    vec4 scene=texelFetch(currentScene,p,0);
-    if(difference(base.rgb,scene.rgb)>pc.hudThreshold) { imageStore(outputFrame,p,base); return; }
-    vec2 mv=displacement(uv);
-    if(any(isnan(mv))||any(isinf(mv))||any(greaterThan(abs(mv),vec2(0.5)))) { imageStore(outputFrame,p,base); return; }
-    vec2 cur=uv-0.5*mv;
-    if(outside(cur)) { imageStore(outputFrame,p,base); return; }
-    vec2 refined=displacement(cur);
-    if(any(isnan(refined))||any(isinf(refined))||any(greaterThan(abs(refined),vec2(0.5)))) { imageStore(outputFrame,p,base); return; }
-    cur=uv-0.5*refined;
-    vec2 prev=cur+refined;
-    if(outside(cur)||outside(prev)) { imageStore(outputFrame,p,base); return; }
-    float z0=texelFetch(depth,guideAt(uv),0).r;
-    float z1=texelFetch(depth,guideAt(cur),0).r;
-    if(isnan(z0)||isnan(z1)||isinf(z0)||isinf(z1)) { imageStore(outputFrame,p,base); return; }
-    vec3 a=textureLod(currentScene,cur,0).rgb;
-    vec3 b=textureLod(previousScene,prev,0).rgb;
-    // Reject disocclusion / inconsistent warps. Do not blend unrelated surfaces.
-    float agreement=difference(a,b);
-    float depthJump=abs(z0-z1);
-    if(agreement>0.16 || (depthJump>0.015 && agreement>0.035)) { imageStore(outputFrame,p,base); return; }
-    vec3 color=pc.linearInput!=0 ? mix(a,b,0.5) : encodeSRGB(mix(decodeSRGB(a),decodeSRGB(b),0.5));
-    imageStore(outputFrame,p,vec4(color,base.a));
+    uint i = gl_LocalInvocationIndex;
+    vec2 uv = (vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0;
+    vec2 mv = motionAt(uv);
+    vec3 c = textureLod(currentScene, uv, 0).rgb;
+    float error = delta(c, textureLod(previousScene, uv, 0).rgb);
+    if (valid(mv) && inside(uv + mv))
+        error = min(error, delta(c, textureLod(previousScene, uv + mv, 0).rgb));
+    votes[i] = uint(error > 0.18);
+    for (uint step = 128; step > 0; step >>= 1) {
+        barrier();
+        if (i < step) votes[i] += votes[i + step];
+    }
+    if (i == 0) imageStore(cut, ivec2(0), uvec4(uint(votes[0] >= 144)));
 }
+#else
+layout(local_size_x=8, local_size_y=8) in;
+float closeness(float z) { return pc.inverted != 0 ? z : 1.0 - z; }
+bool surface(float a, float b) {
+    return abs(a-b) <= max(0.00005, 0.18 * max(a, b));
+}
+// Optional sparse local flow. Only pay for a patch search when the supplied
+// vector misses. Require support on both sides to reject isolated matches.
+float cost(vec2 a, vec2 b, vec2 stepUV) {
+    return delta(textureLod(currentScene, a, 0).rgb, textureLod(previousScene, b, 0).rgb)
+      + 0.5 * (delta(textureLod(currentScene, a+stepUV, 0).rgb, textureLod(previousScene, b+stepUV, 0).rgb)
+             + delta(textureLod(currentScene, a-stepUV, 0).rgb, textureLod(previousScene, b-stepUV, 0).rgb));
+}
+vec2 refine(vec2 uv, vec2 v) {
+    vec2 d = 1.0 / vec2(pc.size);
+    vec2 best = v;
+    float score = cost(uv-v, uv+v, d) * 0.7;
+    for (int i=0; i<4; ++i) {
+        vec2 t = v + d * vec2((i==0 ? 1 : i==1 ? -1 : 0), (i==2 ? 1 : i==3 ? -1 : 0));
+        float e = cost(uv-t, uv+t, d);
+        if (e < score) { best = t; score = e; }
+    }
+    return best;
+}
+vec3 interpolate(vec2 uv, vec3 base, vec3 scene) {
+    vec2 v = motionAt(uv);
+    if (!valid(v)) return base;
+    vec2 src = uv - 0.5 * v;
+    if (!inside(src)) return base;
+    vec2 m = motionAt(src);
+    if (!valid(m)) return base;
+    float here = closeness(texelFetch(currentDepth, cell(uv,pc.jitter), 0).r);
+    float there = closeness(texelFetch(currentDepth, cell(src,pc.jitter), 0).r);
+    if (!(here >= 0 && here <= 1 && there >= 0 && there <= 1)) return base;
+    // At a silhouette don't drag background over a nearer subject.
+    if (!surface(here, there) && here > there) return base;
+    vec2 halfStep = 0.5 * m;
+    vec2 a = uv - halfStep, b = uv + halfStep;
+    if (!inside(a) || !inside(b)) return base;
+    vec3 now = textureLod(currentScene, a, 0).rgb;
+    vec3 old = textureLod(previousScene, b, 0).rgb;
+    float disagreement = delta(now, old);
+    // A followed character can have camera vectors. Prefer the stationary
+    // explanation if the resolved surface stays put despite large motion.
+    float still = delta(scene, textureLod(previousScene, uv, 0).rgb);
+    if (still < 0.022 && still + 0.012 < max(disagreement, delta(scene, now))) return base;
+    if (pc.search != 0 && disagreement > 0.085 && surface(here, there)) {
+        halfStep = refine(uv, halfStep);
+        a = uv - halfStep;
+        b = uv + halfStep;
+        if (!inside(a) || !inside(b)) return base;
+        now = textureLod(currentScene, a, 0).rgb;
+        old = textureLod(previousScene, b, 0).rgb;
+        disagreement = delta(now, old);
+    }
+    float z = closeness(texelFetch(currentDepth, cell(a,pc.jitter), 0).r);
+    float prior = closeness(texelFetch(previousDepth, cell(b,pc.oldJitter), 0).r);
+    if (!(z >= 0 && z <= 1 && prior >= 0 && prior <= 1)) return base;
+    // Uncovered background has no corresponding colour behind the old
+    // foreground. Use the visible endpoint instead of blending through it.
+    if (!surface(z,prior)) return prior > z ? now : old;
+    if (disagreement > 0.16) return base;
+    if (pc.linearInput != 0) return 0.5 * (now + old);
+    // Gamma 2 approximation for already closely matching SDR samples.
+    return sqrt(0.5 * (now*now + old*old));
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p,pc.size))) return;
+    vec2 uv = (vec2(p)+0.5) / vec2(pc.size);
+    vec4 base = textureLod(composite, uv, 0);
+    vec3 scene = texelFetch(currentScene, p, 0).rgb;
+    if (imageLoad(cut, ivec2(0)).r == 0 && delta(base.rgb,scene) <= pc.hudThreshold)
+        base.rgb = interpolate(uv, base.rgb, scene);
+    imageStore(result,p,base);
+}
+#endif

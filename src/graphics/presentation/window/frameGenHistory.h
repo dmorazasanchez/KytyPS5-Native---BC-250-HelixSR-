@@ -5,6 +5,16 @@
 
 namespace Libs::Graphics::FrameGen::History {
 
+// Four bytes per guide element. Validate the last accessed byte before
+// recording either an image copy or a storage-buffer descriptor.
+inline uint64_t Bytes(const NativeUpscaler::FgPlane& p) {
+	return ((uint64_t(p.height) - 1) * p.pitch + p.width) * 4;
+}
+inline bool Fits(const NativeUpscaler::FgPlane& p, uint64_t size) {
+	return p.width && p.height && p.width <= p.pitch && p.pitch <= 65536 && p.height <= 16384 &&
+	       p.offset % 4 == 0 && p.offset <= size && Bytes(p) <= size - p.offset;
+}
+
 // Never interpolate with malformed temporal metadata. Reverse/infinite depth
 // can legitimately use unusual near/far values, so leave camera policy alone.
 inline bool Valid(const NativeUpscaler::FgFrame& f) {

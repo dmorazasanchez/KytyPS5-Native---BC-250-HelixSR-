@@ -197,8 +197,11 @@ struct Generator::Impl {
 	VkDeviceContext                          device_context {};
 	std::unique_ptr<uint8_t, AlignedFree>    scratch;
 	FfxInterface                             backend {};
-	alignas(64) FfxOpticalflowContext        optical_flow {};
-	alignas(64) FfxFrameInterpolationContext interpolation {};
+	struct SdkContexts {
+		alignas(64) FfxOpticalflowContext optical_flow {};
+		alignas(64) FfxFrameInterpolationContext interpolation {};
+	};
+	std::unique_ptr<SdkContexts> sdk;
 	uint32_t                                 shared = 0;
 	FfxResourceInternal                      flow_vectors {}, scene_change {}, dilated_depth {}, dilated_motion {}, previous_depth {};
 	bool                                     created = false, failed = false;
@@ -220,119 +223,233 @@ struct Generator::Impl {
 		return linear_source ? 80.0f : 1.0f;
 	}
 
-	// Experimental direct-Vulkan motion-vector backend, enabled only for strict HUD-less SDR history.
-	vk::Pipeline native_pipeline {};
+	// Both pipelines share one descriptor set. Only the borrowed presenter
+	// views change every frame. History belongs to the generator.
+	vk::Pipeline native_pipeline {}, native_cut_pipeline {};
 	vk::PipelineLayout native_layout {};
 	vk::DescriptorSetLayout native_set_layout {};
 	vk::Sampler native_sampler {}, native_nearest {};
-	bool native_disabled = false, native_prepared = false, native_history = false;
-	using NativeViews = std::array<vk::ImageView, 6>;
+	bool native_disabled = false, native_prepared = false;
+	float previous_jitter[2] {};
+	OwnedImage native_depth[2], native_cut;
+	std::array<vk::ImageView, 5> native_views {};
+	using NativeViews = std::array<vk::ImageView, 2>;
 	NativeViews native_pending {};
 	std::deque<std::pair<uint64_t, NativeViews>> native_inflight;
 	static bool NativeWanted() {
 		const char* value = std::getenv("KYTY_FRAMEGEN_BACKEND");
 		return value && std::strcmp(value, "native-motion") == 0;
 	}
-	void NativeFreeViews(NativeViews& views) {
+	template<size_t N> void NativeFreeViews(std::array<vk::ImageView, N>& views) {
 		for (auto& view: views) {
 			if (view) g.device.destroyImageView(view);
 			view = nullptr;
 		}
 	}
 	void NativeDestroy() {
-		native_prepared = native_history = false;
+		native_prepared = false;
 		NativeFreeViews(native_pending);
 		for (auto& entry: native_inflight) NativeFreeViews(entry.second);
 		native_inflight.clear();
+		NativeFreeViews(native_views);
+		for (auto& image: native_depth) DestroyImage(image);
+		DestroyImage(native_cut);
 		if (native_pipeline) g.device.destroyPipeline(native_pipeline);
+		if (native_cut_pipeline) g.device.destroyPipeline(native_cut_pipeline);
 		if (native_layout) g.device.destroyPipelineLayout(native_layout);
 		if (native_set_layout) g.device.destroyDescriptorSetLayout(native_set_layout);
 		if (native_sampler) g.device.destroySampler(native_sampler);
 		if (native_nearest) g.device.destroySampler(native_nearest);
-		native_pipeline = nullptr; native_layout = nullptr;
-		native_set_layout = nullptr; native_sampler = nullptr; native_nearest = nullptr;
+		native_pipeline = nullptr;
+		native_cut_pipeline = nullptr;
+		native_layout = nullptr;
+		native_set_layout = nullptr;
+		native_sampler = nullptr;
+		native_nearest = nullptr;
 	}
-	bool NativeCreate() {
-		if (native_pipeline) return true;
-		if (g.max_push_descriptors < 6) return false;
-		std::array<vk::DescriptorSetLayoutBinding, 6> bindings {};
-		for (uint32_t n = 0; n < bindings.size(); ++n) {
-			bindings[n] = vk::DescriptorSetLayoutBinding {n, n == 5 ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eCombinedImageSampler,
-			               1, vk::ShaderStageFlagBits::eCompute};
-		}
-		vk::DescriptorSetLayoutCreateInfo sl {};
-		sl.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
-		sl.bindingCount = bindings.size(); sl.pBindings = bindings.data();
-		const auto set = g.device.createDescriptorSetLayout(sl);
-		if (set.result != vk::Result::eSuccess) return false;
-		native_set_layout = set.value;
-		const vk::PushConstantRange range {vk::ShaderStageFlagBits::eCompute, 0, 32};
-		vk::PipelineLayoutCreateInfo pl {};
-		pl.setLayoutCount = 1; pl.pSetLayouts = &native_set_layout;
-		pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &range;
-		const auto layout = g.device.createPipelineLayout(pl);
-		if (layout.result != vk::Result::eSuccess) return false;
-		native_layout = layout.value;
-		vk::SamplerCreateInfo si {};
-		si.magFilter = vk::Filter::eLinear; si.minFilter = vk::Filter::eLinear;
-		si.addressModeU = si.addressModeV = si.addressModeW = vk::SamplerAddressMode::eClampToEdge;
-		const auto sampler = g.device.createSampler(si);
-		if (sampler.result != vk::Result::eSuccess) return false;
-		native_sampler = sampler.value;
-		si.magFilter = vk::Filter::eNearest; si.minFilter = vk::Filter::eNearest;
-		const auto nearest = g.device.createSampler(si);
-		if (nearest.result != vk::Result::eSuccess) return false;
-		native_nearest = nearest.value;
+	struct NativeParams {
+		int32_t out[2], guide[2];
+		float scale[2], hud_threshold;
+		int32_t linear;
+		float jitter[2], previous[2];
+		int32_t pitch, inverted, search;
+	};
+	static_assert(sizeof(NativeParams) == 60);
+	static vk::DescriptorType NativeType(uint32_t n) {
+		if (n == 3) return vk::DescriptorType::eStorageBuffer;
+		return n >= 6 ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eCombinedImageSampler;
+	}
+	bool NativePipeline(const uint32_t* code, size_t size, vk::Pipeline& pipeline) {
 		vk::ShaderModuleCreateInfo sm {};
-		sm.codeSize = sizeof(kFgNativeMotionSpv); sm.pCode = kFgNativeMotionSpv;
+		sm.codeSize = size;
+		sm.pCode = code;
 		const auto module = g.device.createShaderModule(sm);
 		if (module.result != vk::Result::eSuccess) return false;
 		vk::ComputePipelineCreateInfo ci {};
 		ci.stage.stage = vk::ShaderStageFlagBits::eCompute;
-		ci.stage.module = module.value; ci.stage.pName = "main"; ci.layout = native_layout;
-		const auto result = g.device.createComputePipelines(nullptr, 1, &ci, nullptr, &native_pipeline);
+		ci.stage.module = module.value;
+		ci.stage.pName = "main";
+		ci.layout = native_layout;
+		const auto result = g.device.createComputePipelines(nullptr, 1, &ci, nullptr, &pipeline);
 		g.device.destroyShaderModule(module.value);
-		if (result != vk::Result::eSuccess) return false;
-		Report("experimental direct Vulkan native-motion backend initialized (SDR, fixed 2x)\n");
+		return result == vk::Result::eSuccess;
+	}
+	bool NativeCreate(vk::Extent2D extent, vk::Extent2D render, vk::Format color) {
+		if (g.max_push_descriptors < 8) return false;
+		std::array<vk::DescriptorSetLayoutBinding, 8> bindings {};
+		for (uint32_t n = 0; n < bindings.size(); ++n) {
+			bindings[n] = vk::DescriptorSetLayoutBinding {n, NativeType(n), 1, vk::ShaderStageFlagBits::eCompute};
+		}
+		vk::DescriptorSetLayoutCreateInfo sl {};
+		sl.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		sl.bindingCount = bindings.size();
+		sl.pBindings = bindings.data();
+		const auto set = g.device.createDescriptorSetLayout(sl);
+		if (set.result != vk::Result::eSuccess) return false;
+		native_set_layout = set.value;
+		const vk::PushConstantRange range {vk::ShaderStageFlagBits::eCompute, 0, sizeof(NativeParams)};
+		vk::PipelineLayoutCreateInfo pl {};
+		pl.setLayoutCount = 1;
+		pl.pSetLayouts = &native_set_layout;
+		pl.pushConstantRangeCount = 1;
+		pl.pPushConstantRanges = &range;
+		const auto layout = g.device.createPipelineLayout(pl);
+		if (layout.result != vk::Result::eSuccess) return false;
+		native_layout = layout.value;
+		vk::SamplerCreateInfo si {};
+		si.magFilter = si.minFilter = vk::Filter::eLinear;
+		si.addressModeU = si.addressModeV = si.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+		const auto sampler = g.device.createSampler(si);
+		if (sampler.result != vk::Result::eSuccess) return false;
+		native_sampler = sampler.value;
+		si.magFilter = si.minFilter = vk::Filter::eNearest;
+		const auto nearest = g.device.createSampler(si);
+		if (nearest.result != vk::Result::eSuccess) return false;
+		native_nearest = nearest.value;
+		if (!NativePipeline(kFgNativeCutSpv, sizeof(kFgNativeCutSpv), native_cut_pipeline) ||
+		    !NativePipeline(kFgNativeMotionSpv, sizeof(kFgNativeMotionSpv), native_pipeline)) return false;
+		const auto read = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+		for (unsigned i = 0; i < 2; ++i) {
+			if (!MakeImage(hudless_images[i], color, extent, read) ||
+			    !MakeImage(native_depth[i], vk::Format::eR32Sfloat, render, read)) return false;
+			native_views[i] = MakeView(hudless_images[i].image.image, color);
+			native_views[i+2] = MakeView(native_depth[i].image.image, vk::Format::eR32Sfloat);
+			if (!native_views[i] || !native_views[i+2]) return false;
+		}
+		if (!MakeImage(native_cut, vk::Format::eR32Uint, {1, 1}, vk::ImageUsageFlagBits::eStorage)) return false;
+		native_views[4] = MakeView(native_cut.image.image, vk::Format::eR32Uint);
+		return bool(native_views[4]);
+	}
+	bool NativePrepare(vk::CommandBuffer command, const Target& real, vk::Extent2D render) {
+		using S = vk::PipelineStageFlagBits2;
+		using A = vk::AccessFlagBits2;
+		using L = vk::ImageLayout;
+		const vk::Extent2D extent {frame.hudless.width, frame.hudless.height};
+		if (!native_pipeline || display != extent || format != real.format || render != max_render) {
+			Destroy(false);
+			sdk.reset();
+			scratch.reset();
+			backend = {};
+			DestroyImage(working_current);
+			DestroyImage(working_output);
+			if (!NativeCreate(extent, render, real.format)) {
+				Destroy(false);
+				return false;
+			}
+			created = external_history = true;
+			display = extent;
+			format = real.format;
+			hdr = false;
+			max_render = render;
+			reset = true;
+			const auto bytes = MeasuredBytes();
+			NativeUpscaler::FgNotePresenterMemory(display.width, display.height, bytes);
+			std::fprintf(stderr, "[frame generation] native-motion SDR 2x %ux%u, %llu MiB, direct DMA-BUF motion\n",
+			             display.width, display.height, static_cast<unsigned long long>(bytes >> 20));
+		}
+		if (linear_source != real.linear) reset = true;
+		linear_source = real.linear;
+		hudless_previous_valid = hudless_valid;
+		hudless_index ^= 1u;
+		auto& z = native_depth[hudless_index];
+		// Native writers are complete at EOP. Keep this exact set held until
+		// the consumer's timeline tick, including the shader read of motion.
+		vk::BufferMemoryBarrier2 bb {};
+		bb.srcStageMask = S::eTransfer | S::eComputeShader;
+		bb.srcAccessMask = A::eMemoryWrite;
+		bb.dstStageMask = S::eTransfer | S::eComputeShader;
+		bb.dstAccessMask = A::eTransferRead | A::eShaderRead;
+		bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		bb.buffer = buffer;
+		bb.size = VK_WHOLE_SIZE;
+		std::array<vk::ImageMemoryBarrier2, 3> pre {};
+		std::array<vk::ImageMemoryBarrier2, 2> post {};
+		unsigned i = 0;
+		for (auto* image: {&Hudless(), &z}) {
+			pre[i] = MakeImageBarrier(image->image.image, L::eUndefined, L::eTransferDstOptimal,
+			                          S::eComputeShader | S::eTransfer, A::eShaderRead | A::eTransferWrite, S::eTransfer, A::eTransferWrite);
+			post[i++] = MakeImageBarrier(image->image.image, L::eTransferDstOptimal, L::eShaderReadOnlyOptimal,
+			                             S::eTransfer, A::eTransferWrite, S::eComputeShader, A::eShaderRead);
+		}
+		pre[2] = MakeImageBarrier(native_cut.image.image, L::eUndefined, L::eGeneral, S::eComputeShader, A::eShaderRead | A::eShaderWrite,
+		                          S::eComputeShader, A::eShaderWrite);
+		BatchBarriers(command, pre.data(), pre.size(), &bb, 1);
+		CopyGuide(command, Hudless(), frame.hudless);
+		CopyGuide(command, z, frame.depth);
+		BatchBarriers(command, post.data(), post.size());
+		TsMark(command, 1);
+		TsMark(command, 2);
+		hudless_valid = native_prepared = true;
 		return true;
 	}
 	bool NativeRecord(vk::CommandBuffer command, const Target& real, const Target& output) {
-		if (native_pending[0] || !NativeCreate()) return false;
-		const std::array<vk::Image, 6> images {Hudless().image.image, PreviousHudless().image.image, real.image,
-		                                     motion.image.image, depth.image.image, output.image};
-		const std::array<vk::Format, 6> formats {real.format, real.format, real.format,
-		                                        vk::Format::eR16G16Sfloat, vk::Format::eR32Sfloat, output.format};
-		for (uint32_t n = 0; n < images.size(); ++n) {
-			native_pending[n] = MakeView(images[n], formats[n]);
-			if (!native_pending[n]) { NativeFreeViews(native_pending); return false; }
+		using S = vk::PipelineStageFlagBits2;
+		using A = vk::AccessFlagBits2;
+		using L = vk::ImageLayout;
+		if (native_pending[0] || output.extent != display || real.guides != frame.seq || real.format != format ||
+		    !(real.usage & vk::ImageUsageFlagBits::eSampled)) return false;
+		native_pending = {MakeView(real.image, format), MakeView(output.image, format)};
+		if (!native_pending[0] || !native_pending[1]) {
+			NativeFreeViews(native_pending);
+			return false;
 		}
-		std::array<vk::DescriptorImageInfo, 6> info {};
-		std::array<vk::WriteDescriptorSet, 6> writes {};
+		const auto k = hudless_index;
+		const std::array<vk::ImageView, 8> views {native_views[k], native_views[k^1u], native_pending[0], {},
+		                                        native_views[2+k], native_views[2+(k^1u)], native_views[4], native_pending[1]};
+		const vk::DescriptorBufferInfo motion_info {buffer, frame.motion.offset, History::Bytes(frame.motion)};
+		std::array<vk::DescriptorImageInfo, 8> info {};
+		std::array<vk::WriteDescriptorSet, 8> writes {};
 		for (uint32_t n = 0; n < info.size(); ++n) {
-			info[n] = vk::DescriptorImageInfo {n == 5 ? vk::Sampler {} : (n >= 3 ? native_nearest : native_sampler), native_pending[n],
-			           n == 5 ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal};
-			writes[n].dstBinding = n; writes[n].descriptorCount = 1;
-			writes[n].descriptorType = n == 5 ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eCombinedImageSampler;
-			writes[n].pImageInfo = &info[n];
+			info[n] = vk::DescriptorImageInfo {n >= 6 ? vk::Sampler {} : (n >= 4 ? native_nearest : native_sampler), views[n],
+			                                   n >= 6 ? L::eGeneral : L::eShaderReadOnlyOptimal};
+			writes[n].dstBinding = n;
+			writes[n].descriptorCount = 1;
+			writes[n].descriptorType = NativeType(n);
+			if (n == 3) writes[n].pBufferInfo = &motion_info;
+			else writes[n].pImageInfo = &info[n];
 		}
-		struct Params { int32_t out[2], guide[2]; float scale[2], hud_threshold; int32_t linear; };
-		static_assert(sizeof(Params) == 32);
-		const Params pc {{static_cast<int32_t>(real.extent.width), static_cast<int32_t>(real.extent.height)},
-		                 {static_cast<int32_t>(frame.depth.width), static_cast<int32_t>(frame.depth.height)},
-		                 {frame.mv_scale[0], frame.mv_scale[1]},
-		                 real.format == vk::Format::eA2B10G10R10UnormPack32 ? 2.0f/1023.0f : 2.0f/255.0f,
-		                 real.linear ? 1 : 0};
-		command.bindPipeline(vk::PipelineBindPoint::eCompute, native_pipeline);
+		const char* search = std::getenv("KYTY_FRAMEGEN_NATIVE_FLOW");
+		const NativeParams pc {{int32_t(display.width), int32_t(display.height)},
+		                       {int32_t(frame.depth.width), int32_t(frame.depth.height)},
+		                       {frame.mv_scale[0] / frame.depth.width, frame.mv_scale[1] / frame.depth.height},
+		                       (real.extent == display ? 0.5f : 2.0f) /
+		                           (format == vk::Format::eA2B10G10R10UnormPack32 ? 1023.0f : 255.0f),
+		                       int32_t(real.linear), {frame.jitter[0], frame.jitter[1]}, {previous_jitter[0], previous_jitter[1]},
+		                       int32_t(frame.motion.pitch), int32_t(NativeUpscaler::FgDepthFlags() & 1u), search && !std::strcmp(search, "1")};
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, native_cut_pipeline);
 		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, native_layout, 0, writes.size(), writes.data());
 		command.pushConstants(native_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
-		command.dispatch((real.extent.width + 7)/8, (real.extent.height + 7)/8, 1);
+		command.dispatch(1, 1, 1);
+		Barrier(command, native_cut.image.image, L::eGeneral, L::eGeneral, S::eComputeShader, A::eShaderWrite, S::eComputeShader, A::eShaderRead);
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, native_pipeline);
+		command.dispatch((display.width + 7)/8, (display.height + 7)/8, 1);
 		return true;
 	}
 
 	// The guide buffer (imported DMA-BUF) and Kyty's own images FidelityFX reads.
 	vk::Buffer       buffer       = nullptr;
 	vk::DeviceMemory memory       = nullptr;
-	uint64_t         buffer_gen   = 0;
+	uint64_t         buffer_gen   = 0, buffer_size = 0;
 	OwnedImage       depth, motion;
 	vk::Extent2D     flow_extent {};
 	bool             direct_working_real = false;
@@ -521,8 +638,8 @@ struct Generator::Impl {
 			}
 			b.fpDestroyBackendContext(&b, shared);
 		}
-		if (interpolation_created) ffxFrameInterpolationContextDestroy(&interpolation);
-		if (flow_created) ffxOpticalflowContextDestroy(&optical_flow);
+		if (interpolation_created) ffxFrameInterpolationContextDestroy(&sdk->interpolation);
+		if (flow_created) ffxOpticalflowContextDestroy(&sdk->optical_flow);
 		created = shared_created = interpolation_created = flow_created = false;
 	}
 	void DestroyImage(OwnedImage& i) {
@@ -530,7 +647,7 @@ struct Generator::Impl {
 		i.layout = vk::ImageLayout::eUndefined;
 	}
 	void Destroy(bool all) {
-		if (!quiescent_release && (created || depth.image.image != nullptr || (all && (buffer || working_current.image.image != nullptr ||
+		if (!quiescent_release && last_submit_tick != 0 && (created || depth.image.image != nullptr || (all && (buffer || working_current.image.image != nullptr ||
 		    working_previous.image.image != nullptr || working_output.image.image != nullptr)))) {
 			WaitIdle();
 		}
@@ -584,7 +701,7 @@ struct Generator::Impl {
 			return false;
 		}
 		if (buffer) {
-			WaitIdle();
+			if (last_submit_tick) WaitIdle();
 			g.device.destroyBuffer(buffer);
 			g.device.freeMemory(memory);
 			buffer = nullptr;
@@ -596,6 +713,7 @@ struct Generator::Impl {
 		info.pNext         = &external;
 		info.size          = size;
 		info.usage         = vk::BufferUsageFlagBits::eTransferSrc;
+		if (NativeWanted() && !native_disabled) info.usage |= vk::BufferUsageFlagBits::eStorageBuffer;
 		info.sharingMode   = vk::SharingMode::eExclusive;
 		const auto created_buffer = g.device.createBuffer(info);
 		if (created_buffer.result != vk::Result::eSuccess) {
@@ -606,10 +724,11 @@ struct Generator::Impl {
 		const auto properties   = g.device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, fd);
 		const uint32_t types =
 		    properties.result == vk::Result::eSuccess ? properties.value.memoryTypeBits & requirements.memoryTypeBits : 0u;
-		if (types == 0) {
+		if (types == 0 || requirements.size > size) {
 			::close(fd);
 			g.device.destroyBuffer(created_buffer.value);
-			Report("guide buffer: no importable memory type; off\n");
+			if (NativeWanted() && !native_disabled) return false;
+			Report("guide buffer: no importable memory type or insufficient size; off\n");
 			failed = true;
 			return false;
 		}
@@ -634,6 +753,7 @@ struct Generator::Impl {
 		buffer     = created_buffer.value;
 		memory     = allocated.value;
 		buffer_gen = frame.buffer_generation;
+		buffer_size = size;
 		Report("guide buffer imported: %llu MiB\n", static_cast<unsigned long long>(size >> 20u));
 		return true;
 	}
@@ -902,7 +1022,7 @@ struct Generator::Impl {
 			reset = true;
 			fi_reset_pending = true;
 		}
-		if (created && (!external_history || fixed_history) && display == real.extent && format == real.format && hdr == hdr_wanted &&
+		if (created && !native_pipeline && (!external_history || fixed_history) && display == real.extent && format == real.format && hdr == hdr_wanted &&
 		    render.width <= max_render.width && render.height <= max_render.height) {
 			return true;
 		}
@@ -918,6 +1038,11 @@ struct Generator::Impl {
 		if (!MakeImage(depth, vk::Format::eR32Sfloat, cap, read) ||
 		    !MakeImage(motion, vk::Format::eR16G16Sfloat, cap, read | vk::ImageUsageFlagBits::eStorage)) {
 			Report("image allocation failed; off\n");
+			failed = true;
+			return false;
+		}
+		if (!sdk) sdk.reset(new (std::nothrow) SdkContexts);
+		if (!sdk) {
 			failed = true;
 			return false;
 		}
@@ -939,7 +1064,7 @@ struct Generator::Impl {
 		FfxOpticalflowContextDescription flow {};
 		flow.backendInterface = b;
 		flow.resolution       = {flow_extent.width, flow_extent.height};
-		KYTY_FG_CHECK(ffxOpticalflowContextCreate(&optical_flow, &flow));
+		KYTY_FG_CHECK(ffxOpticalflowContextCreate(&sdk->optical_flow, &flow));
 		flow_created = true;
 		FfxFrameInterpolationContextDescription description {};
 		// The title's depth convention, from its profile (Yotei: inverted, finite; Demon's Souls: inverted, infinite).
@@ -977,12 +1102,12 @@ struct Generator::Impl {
 		description.backBufferFormat                  = ffxGetSurfaceFormatVK(static_cast<VkFormat>(real.format));
 		description.previousInterpolationSourceFormat = description.backBufferFormat;
 		description.backendInterface                  = b;
-		KYTY_FG_CHECK(ffxFrameInterpolationContextCreate(&interpolation, &description));
+		KYTY_FG_CHECK(ffxFrameInterpolationContextCreate(&sdk->interpolation, &description));
 		interpolation_created = true;
 		KYTY_FG_CHECK(b.fpCreateBackendContext(&b, FFX_EFFECT_SHAREDRESOURCES, nullptr, &shared));
 		shared_created = true;
 		FfxOpticalflowSharedResourceDescriptions flow_resources {};
-		KYTY_FG_CHECK(ffxOpticalflowGetSharedResourceDescriptions(&optical_flow, &flow_resources));
+		KYTY_FG_CHECK(ffxOpticalflowGetSharedResourceDescriptions(&sdk->optical_flow, &flow_resources));
 		const auto& vectors = flow_resources.opticalFlowVector.resourceDescription;
 		if (vectors.width != grid.vectors_w || vectors.height != grid.vectors_h) {
 			Report("unexpected optical flow vector dimensions\n");
@@ -992,7 +1117,7 @@ struct Generator::Impl {
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &flow_resources.opticalFlowVector, shared, &flow_vectors));
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &flow_resources.opticalFlowSCD, shared, &scene_change));
 		FfxFrameInterpolationSharedResourceDescriptions resources {};
-		KYTY_FG_CHECK(ffxFrameInterpolationGetSharedResourceDescriptions(&interpolation, &resources));
+		KYTY_FG_CHECK(ffxFrameInterpolationGetSharedResourceDescriptions(&sdk->interpolation, &resources));
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &resources.dilatedDepth, shared, &dilated_depth));
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &resources.dilatedMotionVectors, shared, &dilated_motion));
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &resources.reconstructedPrevNearestDepth, shared, &previous_depth));
@@ -1021,17 +1146,17 @@ struct Generator::Impl {
 	uint64_t MeasuredBytes() {
 		uint64_t total = 0;
 		FfxEffectMemoryUsage usage {};
-		if (interpolation_created && ffxFrameInterpolationContextGetGpuMemoryUsage(&interpolation, &usage) == FFX_OK) {
+		if (interpolation_created && ffxFrameInterpolationContextGetGpuMemoryUsage(&sdk->interpolation, &usage) == FFX_OK) {
 			total += usage.totalUsageInBytes;
 		}
 		usage = {};
-		if (flow_created && ffxOpticalflowContextGetGpuMemoryUsage(&optical_flow, &usage) == FFX_OK) total += usage.totalUsageInBytes;
+		if (flow_created && ffxOpticalflowContextGetGpuMemoryUsage(&sdk->optical_flow, &usage) == FFX_OK) total += usage.totalUsageInBytes;
 		usage = {};
 		if (shared_created && backend.fpGetEffectGpuMemoryUsage != nullptr &&
 		    backend.fpGetEffectGpuMemoryUsage(&backend, shared, &usage) == FFX_OK) {
 			total += usage.totalUsageInBytes;
 		}
-		for (const OwnedImage* i: {&depth, &motion, &hudless_images[0], &hudless_images[1], &hudless_full, &working_current,
+		for (const OwnedImage* i: {&native_depth[0], &native_depth[1], &native_cut, &depth, &motion, &hudless_images[0], &hudless_images[1], &hudless_full, &working_current,
 		                           &working_previous, &working_output, &mvc_small[0], &mvc_small[1], &mvc_mask, &mvc_corr}) {
 			if (i->image.image != nullptr) total += g.device.getImageMemoryRequirements(i->image.image).size;
 		}
@@ -1040,7 +1165,8 @@ struct Generator::Impl {
 
 	bool Begin(vk::CommandBuffer command, const Target& source_frame, bool working) {
 		native_prepared = false;
-		if (failed || !Supported(source_frame.format) || source_frame.extent.width < 64 || source_frame.extent.height < 64) {
+		if (pending_set >= 0 || failed || !Supported(source_frame.format) || source_frame.extent.width < 64 || source_frame.extent.height < 64) {
+			reset = true;
 			return false;
 		}
 
@@ -1049,7 +1175,9 @@ struct Generator::Impl {
 			reset = true; // a flip without this frame's guides: the history no longer follows the frames
 			return false;
 		}
-		if (!History::Continuous(frame, f)) reset = true;
+		if (!History::Continuous(frame, f) || frame.mv_scale[0] != f.mv_scale[0] || frame.mv_scale[1] != f.mv_scale[1]) reset = true;
+		previous_jitter[0] = frame.jitter[0];
+		previous_jitter[1] = frame.jitter[1];
 		last_seq = f.seq;
 		frame    = f;
 		// The interpolator and its images are sized once, for the largest plane in this guide allocation.
@@ -1061,6 +1189,12 @@ struct Generator::Impl {
 		// display-sized texture) is not made.
 		const bool strict = NativeUpscaler::FgRequiresHudless();
 		const auto lines = WorkingHeight();
+		if (strict && NativeWanted() && !NativeUpscaler::FgQuality::Full(lines)) {
+			std::fprintf(stderr, "[frame generation] unsupported native-motion height %u, real frame only\n", lines);
+			NativeUpscaler::FgRelease(f.set);
+			failed = true;
+			return false;
+		}
 		if (strict && (!NativeUpscaler::FgQuality::MatchesSource(source_frame.extent.width, source_frame.extent.height, lines) ||
 		               !f.hudless_ok || f.hudless.height != lines || f.hudless.width != lines * 16u / 9u ||
 		               render.width > f.hudless.width || render.height > f.hudless.height)) {
@@ -1073,6 +1207,38 @@ struct Generator::Impl {
 			reset = true;
 			return false;
 		}
+		bool imported = EnsureBuffer(f);
+		if (!imported && NativeWanted() && !native_disabled && !failed) {
+			native_disabled = true;
+			std::fprintf(stderr, "[frame generation] native-motion DMA import failed, retrying transfer-only FSR3\n");
+			imported = EnsureBuffer(f);
+		}
+		if (!imported || !History::Fits(f.depth, buffer_size) || !History::Fits(f.motion, buffer_size) ||
+		    (f.hudless_ok && !History::Fits(f.hudless, buffer_size)) || (strict && f.seq != source_frame.guides)) {
+			NativeUpscaler::FgRelease(f.set);
+			reset = true;
+			return false;
+		}
+		if (NativeWanted() && !native_disabled) {
+			const auto& limits = g.physical_device_properties.limits;
+			const char* reason = nullptr;
+			if (hdr_wanted) reason = "HDR/PQ unvalidated";
+			else if (!strict || Dynamic()) reason = "requires strict fixed 2x pairs";
+			else if (DumpWanted()) reason = "SDK diagnostic dump";
+			else if (real.format != vk::Format::eR8G8B8A8Unorm && real.format != vk::Format::eA2B10G10R10UnormPack32)
+				reason = "unsupported SDR format";
+			else if (History::Bytes(f.motion) > limits.maxStorageBufferRange ||
+			         f.motion.offset % limits.minStorageBufferOffsetAlignment != 0) reason = "motion range/alignment";
+			else if (NativePrepare(command, real, render)) {
+				pending_set = f.set;
+				return true;
+			} else {
+				native_disabled = true;
+				reason = "pipeline or resource creation failed";
+			}
+			if (!created || native_pipeline || hdr != hdr_wanted)
+				std::fprintf(stderr, "[frame generation] native-motion unavailable (%s), using FSR3\n", reason);
+		}
 		// In strict HUD-less working mode (e.g. 4K real -> 1440p FG), HUD-less is already natively at working
 		// resolution and only INPAINTING reads the real composite (via bilinear UV in LoadPresentBackbuffer).
 		// Skip allocating and blitting working_current completely.
@@ -1080,7 +1246,7 @@ struct Generator::Impl {
 		if (direct_work) {
 			real.extent = {static_cast<uint32_t>(static_cast<uint64_t>(source_frame.extent.width) * lines / source_frame.extent.height), lines};
 		}
-		if (!EnsureBuffer(f) || (working && !direct_work && !WorkingTarget(source_frame, working_current, &real)) || real.extent.width < 64 ||
+		if ((working && !direct_work && !WorkingTarget(source_frame, working_current, &real)) || real.extent.width < 64 ||
 		    !EnsureResources(real, render, strict)) {
 			if (strict) failed = true;
 			NativeUpscaler::FgRelease(f.set);
@@ -1089,15 +1255,6 @@ struct Generator::Impl {
 		}
 		direct_working_real = direct_work;
 		pending_set = f.set;
-		if (NativeWanted() && !native_disabled && external_history && !hdr && !Dynamic() &&
-		    (real.format == vk::Format::eA2B10G10R10UnormPack32 || real.format == vk::Format::eR8G8B8A8Unorm)) {
-			native_prepared = NativeCreate();
-			if (!native_prepared) {
-				native_disabled = true;
-				Report("native-motion pipeline unavailable; using FSR3\n");
-			}
-		}
-		if (native_history && !native_prepared) { reset = true; native_history = false; }
 		if (working || external_history) {
 			// (Full output and direct strict working: the same copies without a real->working_current blit.)
 			CopyInputs(command, real, f, (working && !direct_work) ? &source_frame : nullptr);
@@ -1431,7 +1588,7 @@ struct Generator::Impl {
 
 	bool Advance(vk::CommandBuffer command, const Target* prev, const Target& real, const NativeUpscaler::FgFrame& f, bool pair_reset) {
 		native_prepared = false;
-		if (native_history) { reset = true; native_history = false; pair_reset = true; }
+		if (native_pipeline) { reset = true; pair_reset = true; }
 		const vk::Extent2D render {std::max(f.capacity_w, f.depth.width), std::max(f.capacity_h, f.depth.height)};
 		if (failed || !Supported(real.format) || real.extent.width < 64 || real.extent.height < 64 || !EnsureBuffer(f) ||
 		    !EnsureResources(real, render) || f.depth.width != f.motion.width || f.depth.height != f.motion.height ||
@@ -1449,7 +1606,7 @@ struct Generator::Impl {
 		if (cont) {
 			const auto pr = hudless_previous_valid ? ToResource(PreviousHudless().image.image, PreviousHudless().info, L"KytyFgPreviousHudless", false)
 			    : ToResource(prev->image, InfoOf(prev->format, prev->extent, prev->usage), L"KytyFgPrevious", false);
-			KYTY_FG_CHECK2(ffxFrameInterpolationKytyStorePrevious(&interpolation, list, &pr));
+			KYTY_FG_CHECK2(ffxFrameInterpolationKytyStorePrevious(&sdk->interpolation, list, &pr));
 		}
 		pair_id = ++frame_id;
 		FfxFrameInterpolationPrepareDescription prepare {};
@@ -1466,7 +1623,7 @@ struct Generator::Impl {
 		prepare.dilatedDepth            = b.fpGetResource(&b, dilated_depth);
 		prepare.dilatedMotionVectors    = b.fpGetResource(&b, dilated_motion);
 		prepare.reconstructedPrevDepth  = b.fpGetResource(&b, previous_depth);
-		KYTY_FG_CHECK2(ffxFrameInterpolationPrepare(&interpolation, &prepare));
+		KYTY_FG_CHECK2(ffxFrameInterpolationPrepare(&sdk->interpolation, &prepare));
 		FfxOpticalflowDispatchDescription flow {};
 		flow.commandList                = list;
 		flow.color                      = hudless_valid ? ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false, true)
@@ -1476,7 +1633,7 @@ struct Generator::Impl {
 		flow.reset                      = !cont;
 		flow.backbufferTransferFunction = TransferFunction();
 		flow.minMaxLuminance            = {0.0f, MaxLuminance()};
-		KYTY_FG_CHECK2(ffxOpticalflowContextDispatch(&optical_flow, &flow));
+		KYTY_FG_CHECK2(ffxOpticalflowContextDispatch(&sdk->optical_flow, &flow));
 		if (!cont) fi_reset_pending = true;
 		reset = false;
 		return true;
@@ -1518,7 +1675,7 @@ struct Generator::Impl {
 		d.kytyPhase                       = std::clamp(phase, 0.01f, 0.99f);
 		d.kytyFlags                       = KYTY_FI_DISPATCH_NO_STORE;
 		SetLocal(d);
-		KYTY_FG_CHECK2(ffxFrameInterpolationDispatch(&interpolation, &d));
+		KYTY_FG_CHECK2(ffxFrameInterpolationDispatch(&sdk->interpolation, &d));
 		if (dump.left != 0) {
 			dump.dispatch_id = d.frameID;
 			dump.phase = d.kytyPhase;
@@ -1531,23 +1688,22 @@ struct Generator::Impl {
 #undef KYTY_FG_CHECK2
 
 	bool Record(vk::CommandBuffer command, const Target& real, const Target& output) {
-		if (failed || !created || output.extent != display || (!hudless_valid && real.extent != display) ||
+		if (failed || !created || output.extent != display || (!native_prepared && !hudless_valid && real.extent != display) ||
 		    (NativeUpscaler::FgRequiresHudless() && !hudless_valid)) { reset = true; return false; }
 		// Native preparation omitted the flow blit. Never run the SDK on that frame.
 		if (native_prepared) {
 			TsMark(command, 3); TsMark(command, 4); TsMark(command, 5);
 			if (reset || !hudless_previous_valid) {
-				reset = false; native_history = true; ++frame_id; TsMark(command, 6); return false;
+				reset = false; ++frame_id; TsMark(command, 6); return false;
 			}
 			if (output.format == real.format && (output.usage & vk::ImageUsageFlagBits::eStorage) &&
 			    NativeRecord(command, real, output)) {
-				native_history = true;
 				dump.dispatch_id = frame_id; dump.phase = 0.5f; dump.debug_view = false;
 				++frame_id; TsMark(command, 6); return true;
 			}
 			// The next frame restores the flow inputs and primes SDK history.
-			native_disabled = true; native_prepared = false; native_history = false; reset = true;
-			Report("native-motion dispatch unavailable; next frame falls back to FSR3\n");
+			native_disabled = true; native_prepared = false; reset = true;
+			std::fprintf(stderr, "[frame generation] native-motion dispatch unavailable; next frame falls back to FSR3\n");
 			TsMark(command, 6);
 			return false;
 		}
@@ -1575,7 +1731,7 @@ struct Generator::Impl {
 		prepare.dilatedMotionVectors    = dm;
 		prepare.reconstructedPrevDepth  = pd;
 		TsMark(command, 3);
-		KYTY_FG_CHECK(ffxFrameInterpolationPrepare(&interpolation, &prepare));
+		KYTY_FG_CHECK(ffxFrameInterpolationPrepare(&sdk->interpolation, &prepare));
 		TsMark(command, 4);
 
 		const auto hudless_res = hudless_valid ? ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false, true) : FfxResource {};
@@ -1587,7 +1743,7 @@ struct Generator::Impl {
 		flow.reset                      = reset;
 		flow.backbufferTransferFunction = TransferFunction();
 		flow.minMaxLuminance            = {0.0f, MaxLuminance()};
-		KYTY_FG_CHECK(ffxOpticalflowContextDispatch(&optical_flow, &flow));
+		KYTY_FG_CHECK(ffxOpticalflowContextDispatch(&sdk->optical_flow, &flow));
 		TsMark(command, 5);
 
 		FfxFrameInterpolationDispatchDescription d {};
@@ -1632,7 +1788,7 @@ struct Generator::Impl {
 		}
 		SetLocal(d);
 		if (output.reconstruct) d.flags |= (1u << 21u);
-		KYTY_FG_CHECK(ffxFrameInterpolationDispatch(&interpolation, &d));
+		KYTY_FG_CHECK(ffxFrameInterpolationDispatch(&sdk->interpolation, &d));
 		TsMark(command, 6);
 		static unsigned logged = 0;
 		if (logged++ < 4 || frame_id % 1800 == 0) {
@@ -2008,7 +2164,7 @@ bool Generator::Begin(vk::CommandBuffer command, const Target& real) {
 	return ok;
 }
 bool Generator::Record(vk::CommandBuffer command, const Target& real, const Target& output) {
-	const bool working = m_impl->UsesWorking(real);
+	const bool working = !m_impl->native_prepared && m_impl->UsesWorking(real);
 	const bool ok = working ? m_impl->WorkingRecord(command, real, output, true) : m_impl->Record(command, real, output);
 	if (!working) m_impl->TsMark(command, 7);
 	if (m_impl->failed) NativeUpscaler::FgPresenterFailed();
@@ -2054,7 +2210,8 @@ void Generator::Reset() {
     m_impl->fi_reset_pending = true;
 }
 bool Generator::Quiescent() const {
-    return m_impl->last_submit_tick == 0 && m_impl->held.empty() && m_impl->pending_set < 0;
+    return m_impl->last_submit_tick == 0 && m_impl->held.empty() && m_impl->pending_set < 0 &&
+           m_impl->native_inflight.empty() && !m_impl->native_pending[0];
 }
 void Generator::ReleaseQuiescent() {
     m_impl->quiescent_release = Quiescent();
