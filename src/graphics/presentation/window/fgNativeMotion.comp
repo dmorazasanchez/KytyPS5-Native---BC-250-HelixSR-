@@ -85,17 +85,27 @@ vec3 interpolate(vec2 uv, vec3 base, vec3 scene) {
     vec2 v = motionAt(uv);
     if (!valid(v)) return base;
     vec2 src = uv - 0.5 * v;
-    if (!inside(src)) return base;
+    if (!inside(src)) {
+        // Only the older frame can see this border after a pan.
+        vec2 past = uv + 0.5 * v;
+        if (!inside(past) || delta(scene, textureLod(previousScene, uv, 0).rgb) < 0.022) return base;
+        return textureLod(previousScene, past, 0).rgb;
+    }
     vec2 m = motionAt(src);
     if (!valid(m)) return base;
     float here = closeness(texelFetch(currentDepth, cell(uv,pc.jitter), 0).r);
     float there = closeness(texelFetch(currentDepth, cell(src,pc.jitter), 0).r);
     if (!(here >= 0 && here <= 1 && there >= 0 && there <= 1)) return base;
-    // At a silhouette don't drag background over a nearer subject.
-    if (!surface(here, there) && here > there) return base;
+    // At a moving silhouette the object at the output pixel now may
+    // have been elsewhere at the midpoint. Evaluate the depth at both
+    // reprojected endpoints before deciding which surface is visible.
     vec2 halfStep = 0.5 * m;
     vec2 a = uv - halfStep, b = uv + halfStep;
-    if (!inside(a) || !inside(b)) return base;
+    if (!inside(a)) return base;
+    if (!inside(b)) {
+        if (delta(scene, textureLod(previousScene, uv, 0).rgb) < 0.022) return base;
+        return textureLod(currentScene, a, 0).rgb;
+    }
     vec3 now = textureLod(currentScene, a, 0).rgb;
     vec3 old = textureLod(previousScene, b, 0).rgb;
     float disagreement = delta(now, old);
