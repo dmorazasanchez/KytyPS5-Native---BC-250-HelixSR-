@@ -1,0 +1,56 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-only
+// Experimental Kyty native-guide interpolation, independent implementation.
+// Motion is current -> previous, expressed in guide pixels after scale.
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D currentScene;
+layout(binding=1) uniform sampler2D previousScene;
+layout(binding=2) uniform sampler2D currentComposited;
+layout(binding=3) uniform sampler2D motion;
+layout(binding=4) uniform sampler2D depth;
+layout(binding=5) writeonly uniform image2D outputFrame;
+layout(push_constant) uniform Params {
+    ivec2 outputSize;
+    ivec2 guideSize;
+    vec2 mvScale;
+    float hudThreshold;
+    int linearInput;
+} pc;
+ivec2 guideAt(vec2 uv) {
+    return clamp(ivec2(uv*vec2(pc.guideSize)),ivec2(0),pc.guideSize-1);
+}
+vec2 displacement(vec2 uv) {
+    return texelFetch(motion,guideAt(uv),0).xy * pc.mvScale / vec2(pc.guideSize);
+}
+float difference(vec3 a,vec3 b) { return max(max(abs(a.r-b.r),abs(a.g-b.g)),abs(a.b-b.b)); }
+bool outside(vec2 uv) { return any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(1))); }
+vec3 decodeSRGB(vec3 x) { return mix(x/12.92,pow((x+0.055)/1.055,vec3(2.4)),greaterThan(x,vec3(0.04045))); }
+vec3 encodeSRGB(vec3 x) { return mix(x*12.92,1.055*pow(max(x,vec3(0)),vec3(1.0/2.4))-0.055,greaterThan(x,vec3(0.0031308))); }
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,pc.outputSize))) return;
+    vec2 uv=(vec2(p)+0.5)/vec2(pc.outputSize);
+    vec4 base=texelFetch(currentComposited,p,0);
+    vec4 scene=texelFetch(currentScene,p,0);
+    if(difference(base.rgb,scene.rgb)>pc.hudThreshold) { imageStore(outputFrame,p,base); return; }
+    vec2 mv=displacement(uv);
+    if(any(isnan(mv))||any(isinf(mv))||any(greaterThan(abs(mv),vec2(0.5)))) { imageStore(outputFrame,p,base); return; }
+    vec2 cur=uv-0.5*mv;
+    if(outside(cur)) { imageStore(outputFrame,p,base); return; }
+    vec2 refined=displacement(cur);
+    if(any(isnan(refined))||any(isinf(refined))||any(greaterThan(abs(refined),vec2(0.5)))) { imageStore(outputFrame,p,base); return; }
+    cur=uv-0.5*refined;
+    vec2 prev=cur+refined;
+    if(outside(cur)||outside(prev)) { imageStore(outputFrame,p,base); return; }
+    float z0=texelFetch(depth,guideAt(uv),0).r;
+    float z1=texelFetch(depth,guideAt(cur),0).r;
+    if(isnan(z0)||isnan(z1)||isinf(z0)||isinf(z1)) { imageStore(outputFrame,p,base); return; }
+    vec3 a=textureLod(currentScene,cur,0).rgb;
+    vec3 b=textureLod(previousScene,prev,0).rgb;
+    // Reject disocclusion / inconsistent warps. Do not blend unrelated surfaces.
+    float agreement=difference(a,b);
+    float depthJump=abs(z0-z1);
+    if(agreement>0.16 || (depthJump>0.015 && agreement>0.035)) { imageStore(outputFrame,p,base); return; }
+    vec3 color=pc.linearInput!=0 ? mix(a,b,0.5) : encodeSRGB(mix(decodeSRGB(a),decodeSRGB(b),0.5));
+    imageStore(outputFrame,p,vec4(color,base.a));
+}
