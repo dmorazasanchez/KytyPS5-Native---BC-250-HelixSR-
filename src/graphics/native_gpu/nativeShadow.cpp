@@ -2808,7 +2808,7 @@ public:
 #if KYTY_GEM_BACKING_SUPPORTED
 		// An open stream never finishes while its worker waits here: end its chain first.
 		if (m_stream == StreamState::Cont) {
-			PublishStreamLocked(m_stream_pending, 0, 0);
+			CloseStreamBareLocked(StreamClose::WaitIdle);
 			m_stream = StreamState::Off;
 			m_stream_breaks++;
 		}
@@ -4272,7 +4272,7 @@ public:
 			return;
 		}
 		const auto* sc = m_submitter->ScratchCpu();
-		std::fprintf(stderr, "native shadow: stream journal (state %d, pending %u, counter %u; CP saw counter %u, entered chunk %u):\n",
+		std::fprintf(stderr, "native shadow: stream journal (state %d, pending %u, counter %u; published %u, passed trampoline %u):\n",
 		             static_cast<int>(m_stream), m_stream_pending, m_stream_counter,
 		             *reinterpret_cast<const volatile uint32_t*>(sc + kStreamFlagOffset),
 		             *reinterpret_cast<const volatile uint32_t*>(sc + kStreamDoneOffset));
@@ -4374,7 +4374,7 @@ public:
 #if KYTY_GEM_BACKING_SUPPORTED
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (m_stream == StreamState::Cont) {
-			PublishStreamLocked(m_stream_pending, 0, 0);
+			CloseStreamBareLocked(StreamClose::EndOpen);
 			m_stream_breaks++;
 		}
 		m_stream       = StreamState::Off;
@@ -4867,6 +4867,13 @@ public:
 		if (gl2_flush != 0) {
 			std::fprintf(stderr, "native shadow: stop: GL2 invalidated %u times for the releases\n", gl2_flush);
 		}
+		if (lock.owns_lock() && m_stream_chunks != 0) {
+			std::fprintf(stderr,
+			             "native shadow: stop: streams: %llu chunks, %llu reheads, bare closes by reason: %s; longest run of bare "
+			             "closes %u (%u trampolines)\n",
+			             static_cast<unsigned long long>(m_stream_chunks), static_cast<unsigned long long>(m_stream_reheads),
+			             StreamCloseSummary(m_stream_bare_total).c_str(), m_stream_bare_longest, kStreamTramps);
+		}
 		if (!idle) {
 			std::fprintf(stderr, "native shadow: stop: %s\n", m_submitter->QueueState({}).c_str());
 		}
@@ -4906,7 +4913,7 @@ public:
 		const uint32_t    flag = *reinterpret_cast<volatile uint32_t*>(sc + kStreamFlagOffset);
 		const uint32_t    done = *reinterpret_cast<volatile uint32_t*>(sc + kStreamDoneOffset);
 		const uint32_t    n    = flag + 1u;
-		bool              ok   = n <= kStreamTramps || static_cast<int32_t>(done - (n - kStreamTramps)) >= 0;
+		const bool        ok   = StreamTrampolineFree(n, done);
 		if (ok) {
 			auto*    t = reinterpret_cast<volatile uint32_t*>(sc + StreamTrampOffset(n));
 			uint32_t k = 0;
@@ -5276,6 +5283,13 @@ public:
 		std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
 		if (lock.owns_lock()) {
 			DumpStreamJournal();
+		} else if (m_submitter != nullptr) {
+			// The submit thread holds the lock (a trampoline wait dumps the journal itself): only the words in the
+			// scratch page, which need no lock.
+			const auto* sc = m_submitter->ScratchCpu();
+			std::fprintf(stderr, "native watch: stream journal skipped (the submit thread holds the lock); published %u, passed trampoline %u\n",
+			             *reinterpret_cast<const volatile uint32_t*>(sc + kStreamFlagOffset),
+			             *reinterpret_cast<const volatile uint32_t*>(sc + kStreamDoneOffset));
 		}
 	}
 
@@ -5894,15 +5908,21 @@ private:
 		ib.push_back(8u | (1u << 20u) | (1u << 23u));        // 8 dwords, CHAIN, VALID
 	}
 	static uint32_t StreamTrampOffset(uint32_t n) { return kStreamTrampOffset + 32u * (n % kStreamTramps); }
-	// The first packet of chunk `n` in a stream: the CP notes it has left trampoline `n` behind
-	// (PublishStreamLocked reuses a trampoline only once the CP is past it).
-	void AppendStreamDoneLocked(std::vector<uint32_t>& ib, uint32_t n) const {
-		const uint64_t done = m_submitter->ScratchVa() + kStreamDoneOffset;
-		ib.push_back(StatPkt3(0x37, 4));                     // WRITE_DATA
-		ib.push_back((5u << 8u) | (1u << 30u));              // memory, PFP
-		ib.push_back(static_cast<uint32_t>(done));
-		ib.push_back(static_cast<uint32_t>(done >> 32u));
-		ib.push_back(n);
+	// Ends the open stream's chain with a bare terminator. `why` goes to the journal, the trampoline-wait report
+	// and the stop summary.
+	void CloseStreamBareLocked(StreamClose why) {
+		m_stream_close_why = why;
+		PublishStreamLocked(m_stream_pending, 0, 0);
+		m_stream_close_why = StreamClose::Other;
+	}
+	static std::string StreamCloseSummary(const std::array<uint64_t, static_cast<size_t>(StreamClose::Count)>& counts) {
+		std::string s;
+		for (size_t k = 0; k < counts.size(); k++) {
+			if (counts[k] != 0) {
+				s += (s.empty() ? "" : ", ") + std::string(kStreamCloseNames[k]) + " " + std::to_string(counts[k]);
+			}
+		}
+		return s.empty() ? "none" : s;
 	}
 	// Trampoline `n` chains to `len` dwords at `va` (or is empty: the chain ends), then the counter lets the
 	// CP past the wait for it. The CPU translates far ahead of the GPU (Stray: well over kStreamTramps
@@ -5912,7 +5932,21 @@ private:
 		const auto* done = reinterpret_cast<const volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamDoneOffset);
 		if (n > kStreamTramps && wait_for_cp) {
 			const double t0 = NowSecShadow();
-			while (static_cast<int32_t>(*done - (n - kStreamTramps)) < 0) {
+			bool reported = false;
+			while (!StreamTrampolineFree(n, *done)) {
+				if (m_stopping.load(std::memory_order_acquire)) return;
+				if (!reported && NowSecShadow() - t0 >= 0.1) {
+					std::fprintf(stderr,
+					             "native shadow: waiting for stream trampoline n=%u need=%u done=%u head=%llu bare closes=%u (%s)\n", n,
+					             n - kStreamTramps, *done, static_cast<unsigned long long>(m_stream_head_seq), m_stream_bare_closes,
+					             StreamCloseSummary(m_stream_bare_run).c_str());
+					// This thread holds m_mutex for the whole wait, so the watchdog's journal dump cannot run: dump it
+					// here, once per process.
+					if (!std::exchange(m_stream_wait_journal, true)) {
+						DumpStreamJournal();
+					}
+					reported = true;
+				}
 				if (NowSecShadow() - t0 > m_timeout_sec) {
 					OnGpuFailureLocked("stream trampoline still owned", -ETIMEDOUT, true);
 					return;
@@ -5939,7 +5973,17 @@ private:
 		if (m_stopping.load(std::memory_order_acquire)) {
 			return;
 		}
-		NoteStream('P', n, va, len);
+		const auto why = static_cast<size_t>(m_stream_close_why);
+		NoteStream('P', n, va, va != 0 ? len : why); // a bare close: b is its StreamClose
+		if (va == 0) {
+			m_stream_bare_closes++;
+			m_stream_bare_run[why]++;
+			m_stream_bare_total[why]++;
+			m_stream_bare_longest = std::max(m_stream_bare_longest, m_stream_bare_closes);
+		} else {
+			m_stream_bare_closes = 0;
+			m_stream_bare_run.fill(0);
+		}
 		// KYTY_NATIVE_GPU_SPAN_DUMP: the gfx buffers translated so far reach the CP with this chunk.
 		if (m_trace_gpu && va != 0) {
 			const double now = NowSecShadow();
@@ -6022,6 +6066,7 @@ private:
 				if (before.issued != m_flushed_issued) (void)flush(true, before);
 			}
 			const uint32_t n = ++m_stream_counter;
+			AppendStreamHeadProgress(batch, m_submitter->ScratchVa() + kStreamDoneOffset, n, m_stream_bare_closes != 0);
 			{
 				CpShadowBatch* hcs = CpShadowBatchLocked(0);
 				AppendStreamWaitLocked(batch, n, hcs != nullptr && hcs->EndOn(false));
@@ -6071,7 +6116,7 @@ private:
 		}
 		if (action == StreamContAction::Skip) return;
 		if (action != StreamContAction::EmitClosingChunk && action != StreamContAction::NormalChunk) {
-			PublishStreamLocked(m_stream_pending, 0, 0);
+			CloseStreamBareLocked(StreamCloseOf(action));
 			m_stream = StreamState::Off;
 			m_cp_stream_on = false;
 			m_stream_breaks++;
@@ -6081,7 +6126,7 @@ private:
 		}
 		const bool end = closing || action == StreamContAction::EmitClosingChunk;
 		std::vector<uint32_t> ib;
-		AppendStreamDoneLocked(ib, m_stream_pending); // also in an empty chunk, or PublishStreamLocked would wait for it
+		AppendStreamDone(ib, m_submitter->ScratchVa() + kStreamDoneOffset, m_stream_pending);
 		const size_t done_dw = ib.size();
 		// The previous part turned shadowing off for its wait on this chunk: on again, as the part ended (outside the
 		// fallback's copy below, whose CS starts from scratch with its resume).
@@ -6114,7 +6159,7 @@ private:
 		if (!ib.empty() && va == 0) {
 			// No free slot (or too long for one): end the chain and send this part as a CS of its own,
 			// which the ring runs after the head's. CP shadowing's front for a CS is SubmitBufferLocked's.
-			PublishStreamLocked(m_stream_pending, 0, 0);
+			CloseStreamBareLocked(StreamClose::NoSlot);
 			m_stream = StreamState::Off;
 			m_cp_stream_on = false;
 			batch.assign(ib.begin(), ib.begin() + static_cast<std::ptrdiff_t>(done_dw));
@@ -7173,7 +7218,7 @@ private:
 		// slot of the stream and the ring timed out). Runs with m_mutex held (SubmitBufferLocked).
 		m_submitter->SetBeforeBlockingWait([this] {
 			if (m_stream == StreamState::Cont) {
-				PublishStreamLocked(m_stream_pending, 0, 0);
+				CloseStreamBareLocked(StreamClose::BlockingWait);
 				m_stream = StreamState::Off;
 				m_cp_stream_on = false;
 				m_stream_breaks++;
@@ -7843,6 +7888,12 @@ private:
 	bool        m_stream_final      = false;
 	bool        m_stream_hold       = false;  // KeepResident waits for an idle GPU: no new stream until it is done
 	bool        m_stream_ready      = false;  // the counter in the scratch page has been zeroed
+	uint32_t    m_stream_bare_closes = 0;     // consecutive publications without a continuation IB
+	uint32_t    m_stream_bare_longest = 0;    // the longest such run (before the head marker, 61 hung the gfx ring)
+	StreamClose m_stream_close_why   = StreamClose::Other; // set by CloseStreamBareLocked for the publication
+	bool        m_stream_wait_journal = false; // the journal was dumped for a long trampoline wait
+	std::array<uint64_t, static_cast<size_t>(StreamClose::Count)> m_stream_bare_run {};   // the current run, by reason
+	std::array<uint64_t, static_cast<size_t>(StreamClose::Count)> m_stream_bare_total {}; // every bare close, by reason
 	uint32_t    m_stream_counter    = 0;      // the last value the CP has been or will be told to wait for
 	uint32_t    m_stream_pending    = 0;      // the trampoline the CP waits for now
 	std::array<std::vector<uint64_t>, kTrackerSlots> m_boundary_ids; // KYTY_HLX_EARLY_START: NoteBoundary
@@ -7897,9 +7948,8 @@ private:
 	Pm4Translator::CpShadowCheck m_cp_check_last;
 	// The stream counter and its trampolines, in the scratch page past the samples and tracker slots.
 	static constexpr uint32_t kStreamFlagOffset  = 2048;
-	static constexpr uint32_t kStreamDoneOffset  = 2052; // the last chunk the CP has entered
+	static constexpr uint32_t kStreamDoneOffset  = 2052; // last trampoline passed by the PFP
 	static constexpr uint32_t kStreamTrampOffset = 2112;
-	static constexpr uint32_t kStreamTramps      = 60;
 	// Exit guards (Pm4Translator::SetExitGuard): the gfx ring's abort word (0 while the title runs), the
 	// compute rings' run word (1), and the empty IB a gfx guard chains to, past the trampolines.
 	static constexpr uint32_t kExitAbortOffset = 2056;
