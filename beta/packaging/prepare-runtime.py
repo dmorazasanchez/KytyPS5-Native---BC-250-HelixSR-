@@ -220,7 +220,7 @@ def import_hlx_fsr4(archive):
         print(f'Imported HLX FSR 4 into {up}')
 
 def gta_profile(scan):
-    """Bind the pre-calibrated GTA VI profile to the scanned executable."""
+    """Bind the pre-calibrated PPSA38500 profile to the scanned executable."""
     profiles = bundle / 'upscalers' / 'title-profiles'
     try:
         scan = Path(scan)

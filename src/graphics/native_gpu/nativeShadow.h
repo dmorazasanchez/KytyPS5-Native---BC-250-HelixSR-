@@ -136,6 +136,46 @@ void ShadowNoteFlipContext(uint32_t ctx, uint64_t label);
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
 bool ShadowCarriedDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* source);
+// KYTY_PRESENT_DCC_COMPARE (swapchain.cpp, test): for a plain copy's address, the buffer it is copied from and how the
+// title draws that buffer with DCC: `dcc` is the metadata address its draws use (0: not learned yet), `dcc6`/`dcc7`
+// dwords 6 and 7 of the title's descriptor, `registered_dcc` the metadata it was registered with.
+struct NativeDisplayDcc {
+	uint64_t source         = 0;
+	uint64_t size           = 0;
+	uint64_t dcc            = 0;
+	uint64_t dcc_size       = 0;
+	uint64_t registered_dcc = 0;
+	uint32_t dcc6           = 0;
+	uint32_t dcc7           = 0;
+	uint32_t control        = 0; // the title's CB_COLORn_DCC_CONTROL
+	uint32_t width          = 0;
+	uint32_t height         = 0;
+};
+bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out);
+// A video-out buffer's DCC layout, by the title's CB_COLORn_DCC_CONTROL (MAX_UNCOMPRESSED_BLOCK_SIZE bits 3:2,
+// MAX_COMPRESSED_BLOCK_SIZE bits 6:5, INDEPENDENT_64B_BLOCKS bit 9, INDEPENDENT_128B_BLOCKS bit 20).
+// Readable: the layout the texture unit was measured to read right (independent 64B blocks, 64B max compressed: GT7,
+// Ghost of Yotei, 0x80208); others (Hollow Knight: Silksong's 256B blocks, not independent, 0x48) showed colour noise
+// through the copy pass and the import. Importable: a layout the DCC import modifiers describe (256B max uncompressed,
+// as RADV's descriptors always use).
+inline bool DisplayDccTextureReadable(uint32_t control) {
+	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) == 0u && (control & (1u << 9u)) != 0 &&
+	       (control & (1u << 20u)) == 0;
+}
+inline bool DisplayDccImportable(uint32_t control) {
+	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) <= 2u;
+}
+// Keep CB decompression off until producer synchronization is proven.
+// The translator draws unreadable layouts without DCC.
+// KYTY_PRESENT_DCC_COMPARE set (with the native GEM primary path): DCC display buffers are carved at registration.
+bool DccCompareCarveWanted();
+// The presenter's device offers the DCC import modifier (vulkanWindow.cpp, once after device creation). Until it is set,
+// and when it is false, DccCompareCarveWanted is false: no carve and no whole-block plain copies.
+void SetDccImportDriverOffered(bool offered);
+// The driver also offers every layout's modifier, with the CB's decompress for the unreadable ones (vulkanWindow.cpp).
+void SetDccDecompressDriverOffered(bool offered);
+const char* PresentTiledImportSetting();
+const char* PresentDccImportSetting();
 
 // Direct scan-out flips (KYTY_DIRECT_PRESENT=1; off unless set, for now). On the PS5 a flip does no GPU
 // work: the title's release has written the frame, and the kernel queues the buffer itself to the display
@@ -159,6 +199,12 @@ struct NativeDisplayBuffer {
 // Vulkan), when DirectPresentWanted() is false or the carve is refused. Never takes the native path's lock
 // and never waits for the GPU; takes tens of milliseconds.
 bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer* out);
+// KYTY_PRESENT_TILED_IMPORT=1 (read once; opt-in, =0 off): a display buffer being registered that direct presentation
+// did not carve is carved the same way (GemBacking::CarveGuestRange: one VRAM buffer at the same guest addresses,
+// within KYTY_DIRECT_PRESENT_VRAM_MIB), so the presenter can import it as one tiled Vulkan image (swapchain.cpp,
+// TiledImports). Needs GEM + primary mode. False when off or refused; the buffer then stays as it was.
+bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size);
+bool TiledImportCarveWanted();
 // sceVideoOutUnregisterBuffers / close: [addr, addr + size) is no longer a registered display buffer. Its
 // carve stays (and keeps the data), to be reused if the range is registered again. Any thread.
 void ShadowReleaseDisplayBuffer(uint64_t addr, uint64_t size);

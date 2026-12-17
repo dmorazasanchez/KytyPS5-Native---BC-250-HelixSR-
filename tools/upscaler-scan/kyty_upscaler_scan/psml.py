@@ -53,7 +53,7 @@ PSML_ABIS = {
                    'motion_vector_scale': (0x4c, 8), 'motion_vector_offset': (0x54, 8), 'depth_range': (0x5c, 8),
                    'reset': (0x64, 1), 'option_flags': (0x68, 4), 'sharpness': (0x6c, 4)},
         'discriminators': {},
-        'source': 'AnyPS5 reverse-engineered Api.hpp via the Stage 2 registry, observed on GTA VI PPSA38500 01.002.001 (2026-12-14)',
+        'source': 'AnyPS5 reverse-engineered Api.hpp via the Stage 2 registry, observed on PPSA38500 PPSA38500 01.002.001 (2026-12-14)',
     },
 }
 # Other libScePsml imports, labelled for the report only.

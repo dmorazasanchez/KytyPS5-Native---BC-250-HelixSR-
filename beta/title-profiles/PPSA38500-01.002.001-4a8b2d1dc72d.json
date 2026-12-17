@@ -8,7 +8,7 @@
   "game": {
     "title_id": "PPSA38500",
     "version": "01.002.001",
-    "name": "Grand Theft Auto VI",
+    "name": "PPSA38500",
     "sha256": "4a8b2d1dc72d7f8320b98a61293cd9a0aad3a99d61b375e4a99e436afc13f3b1",
     "executable_bytes": "0xba7f01a",
     "attribute3": "0xa400050",
@@ -408,7 +408,7 @@
           "note": "MastaG/Vad HDR composite; experimental, requires real HDR validation."
         }
       },
-      "notes": "Grand Theft Auto VI base PS5 2026-11-27 (Claude, from the 11-26 pass captures): TAA be611ec637b50b49 (CS 320x180 x 8x8 at 2560x1440): jittered RGBA16F colour [2,208], Z32F depth read as R32F [2,112], RG16F motion [2,304], RGBA16F history ping-pong read [2,432] / written [2,528] (only the TAA reads it), 1x1 RGBA32F exposure [2,272], resolved RGBA16F output [2,624] (read by ~15 post passes). Post runs at render size into a 2_10_10_10 UNORM scene; the final composite ff9ad6962ce37a33 (3-vertex draw, PS) stretches it to the 3840x2160 8_8_8_8 display with a 5-tap bicubic + blue-noise dither: scene T# at *(ud2:3)+0, constants pointer at +0x20 (source w,h floats at +0/+4, 1/output at +0x18, dither at +0xbc). UI: 26e0b7e0 into a 4K RGBA8 layer, then 7cc7d702 blends it onto the display. Render size: eboot 0x62e6b90 scales the 4K output by {0.769,0.667,0.588,0.5}[mode-1] (rodata 0x9ab8c20); base PS5 1440p = 0.667 (assumed, Performance patch tests it).",
+      "notes": "PPSA38500 base PS5 2026-11-27 (Claude, from the 11-26 pass captures): TAA be611ec637b50b49 (CS 320x180 x 8x8 at 2560x1440): jittered RGBA16F colour [2,208], Z32F depth read as R32F [2,112], RG16F motion [2,304], RGBA16F history ping-pong read [2,432] / written [2,528] (only the TAA reads it), 1x1 RGBA32F exposure [2,272], resolved RGBA16F output [2,624] (read by ~15 post passes). Post runs at render size into a 2_10_10_10 UNORM scene; the final composite ff9ad6962ce37a33 (3-vertex draw, PS) stretches it to the 3840x2160 8_8_8_8 display with a 5-tap bicubic + blue-noise dither: scene T# at *(ud2:3)+0, constants pointer at +0x20 (source w,h floats at +0/+4, 1/output at +0x18, dither at +0xbc). UI: 26e0b7e0 into a 4K RGBA8 layer, then 7cc7d702 blends it onto the display. Render size: eboot 0x62e6b90 scales the 4K output by {0.769,0.667,0.588,0.5}[mode-1] (rodata 0x9ab8c20); base PS5 1440p = 0.667 (assumed, Performance patch tests it).",
       "jitter_from_image": true,
       "guide_lines": 1440,
       "hudless": {
@@ -418,7 +418,7 @@
           0
         ],
         "encoding": "rgba8_composite",
-        "note": "HLX's 4K output, saved at the upscale composite (TakeComposite) as the 8_8_8_8 display holds it; GTA VI's UI is drawn into its own 4K RGBA8 layer (26e0b7e0) and blended on afterwards (7cc7d702)."
+        "note": "HLX's 4K output, saved at the upscale composite (TakeComposite) as the 8_8_8_8 display holds it; PPSA38500's UI is drawn into its own 4K RGBA8 layer (26e0b7e0) and blended on afterwards (7cc7d702)."
       }
     }
   }

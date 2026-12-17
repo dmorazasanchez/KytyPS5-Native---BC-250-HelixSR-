@@ -473,7 +473,7 @@
         "0",
         "1"
       ],
-      "description": "Experimental GPU-only memory policy; upstream rejected for GTA VI.",
+      "description": "Experimental GPU-only memory policy; upstream rejected for PPSA38500.",
       "risk": "experimental",
       "backends": [
         "dmoraza",

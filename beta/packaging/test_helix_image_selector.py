@@ -1,4 +1,4 @@
-"""The packaged selector forwards the GTA VI live render / Helix image A/B switches only when set and valid (dry run)."""
+"""The packaged selector forwards the PPSA38500 live render / Helix image A/B switches only when set and valid (dry run)."""
 import os
 from pathlib import Path
 import shutil
@@ -108,6 +108,16 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines()) if k.startswith("KYTY_")}
 
+    def test_pssr_import_is_independent(self):
+        options = {"KYTY_PRESENT_DCC_IMPORT":"1", "KYTY_PRESENT_IMPORT_GTT":"1",
+                   "KYTY_ZAR_DONTNEED":"0", "KYTY_LIVE_RENDER_SCALE_SYNC":"0"}
+        base, tuned = self.select_gta({}), self.select_gta(options)
+        self.assertEqual({k:tuned.get(k) for k in options}, options)
+        self.assertEqual(base["KYTY_ZAR_DONTNEED"], "1")
+        for key in ("KYTY_NATIVE_PSSR", "KYTY_PSSR_LIVE", "KYTY_FRAMEGEN", "KYTY_FRAMEGEN_LIVE",
+                    "KYTY_GTA_LIVE_RENDER", "KYTY_VRR_ANCHOR", "KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH"):
+            self.assertEqual(tuned.get(key), base.get(key), key)
+
     def test_audit_arms(self):
         fast = "KYTY_NATIVE_GPU_TRANSLATE_FAST"
         ahead = "KYTY_NATIVE_GPU_LABEL_AHEAD"
@@ -163,7 +173,7 @@ class HelixImageSelectorTest(unittest.TestCase):
         self.assertEqual(glint.get("KYTY_HLX_DESPECKLE"), "2")
 
     def test_gta_pssr_inputs_default(self):
-        # v0.1.9: the PSSR inputs are the GTA VI default where the loader's install gate can accept them. The 12800 MiB
+        # v0.1.9: the PSSR inputs are the PPSA38500 default where the loader's install gate can accept them. The 12800 MiB
         # budget is only exported on a BC-250 with enough GTT, so the expected route follows the host.
         base = self.select_gta({})
         if base.get("KYTY_DIRECT_MEMORY_MB") == "12800":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the 0.1.1 consolidated backend (fast = native / GTA VI, serial = archive-compat) from the update worktree.
+"""Build the 0.1.1 consolidated backend (fast = native / PPSA38500, serial = archive-compat) from the update worktree.
 
 Same recipe as the Helix hand-off test builds (build-start2.py): the 0.1.0 relink (K2 recipe, build-k2-emu.py) with
 U1/K2 objects, and every translation unit whose source or headers changed since K2 (365762d89) recompiled from the

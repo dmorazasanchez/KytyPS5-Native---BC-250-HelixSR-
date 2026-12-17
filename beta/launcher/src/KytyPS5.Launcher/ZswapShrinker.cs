@@ -47,7 +47,7 @@ internal static class ZswapShrinker
     ///   Auto:
     ///     PPSA26344 (Ghost of Yotei) -> Enabled (Y)
     ///     PPSA01341 (Demon's Souls, provisional) -> Enabled (Y)
-    ///     PPSA38500 (GTA VI) -> Disabled (N)
+    ///     PPSA38500 (PPSA38500) -> Disabled (N)
     ///     Other titles / global -> Unchanged (keep existing host policy)
     /// </summary>
     public static Resolution Resolve(string? policy, string? titleId)
@@ -61,7 +61,7 @@ internal static class ZswapShrinker
         {
             "PPSA26344" => new(norm, "Y", false, "Auto → Enabled (Y) for Ghost of Yotei"),
             "PPSA01341" => new(norm, "Y", true, "Auto → Enabled (Y, provisional) for Demon's Souls"),
-            "PPSA38500" => new(norm, "N", false, "Auto → Disabled (N) for GTA VI"),
+            "PPSA38500" => new(norm, "N", false, "Auto → Disabled (N) for PPSA38500"),
             _ => new(norm, "unchanged", false, "Auto → Unchanged (keeps existing host policy)"),
         };
     }

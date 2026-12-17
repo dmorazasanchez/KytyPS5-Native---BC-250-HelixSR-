@@ -1,0 +1,5 @@
+{
+  "env": {
+    "KYTY_NATIVE_GPU_DISPLAY_COPY": "1"
+  }
+}

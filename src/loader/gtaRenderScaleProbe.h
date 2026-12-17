@@ -1,5 +1,5 @@
 #pragma once
-// Exact-build GTA VI live resize executor and opt-in scale diagnostics.
+// Exact-build PPSA38500 live resize executor and opt-in scale diagnostics.
 #include <array>
 #include <cstddef>
 #include <new>
@@ -151,6 +151,42 @@ inline Code MakeLifecycleStub(unsigned which,int32_t data_delta,uint64_t base) {
 // its HDR state changes (0x3f712e4, 0x851c7da), so no guest routine is called from a host thread.
 inline constexpr uint64_t kResetFlag=0xe3bdd40,kResetBusy=0xe3bdd41,kResetList=0xe3bd538,kResetCount=0xe3bd53c,
     kRendererReady=0xe38418c,kFinalOutputSize=0xcd4e260;
+// PPSA38500 01.002.001. At the render thread's last check before it releases the
+// next frame, convert one pending request into the engine's own reset flag.
+// A deferred frame leaves the request queued. Publish the flag before clearing
+// pending so a polling flip can never see an idle gap between those stores.
+inline constexpr uint64_t kFrameCheck = 0x8bd27a5;
+inline constexpr size_t kPending = 4096;
+inline bool MatchFrameCheck(const uint8_t* site) {
+    constexpr uint8_t head[]={0x41,0xf6,0xc6,1,0x75,0x1d,0x80,0x3d};
+    constexpr uint8_t tail[]={0,0x75,0x14};
+    int32_t d;
+    std::memcpy(&d,site+8,4);
+    return !std::memcmp(site,head,8) && !std::memcmp(site+12,tail,3) &&
+           d==static_cast<int32_t>(kResetFlag-kFrameCheck-13);
+}
+inline Code FrameCheckCode(uint64_t flag,uint64_t release,uint64_t defer) {
+    Code c{};
+    size_t n=0;
+    auto put=[&](std::initializer_list<uint8_t> b){for(auto x:b)c[n++]=x;};
+    auto addr=[&](uint64_t a){std::memcpy(c.data()+n,&a,8);n+=8;};
+    auto jump=[&](uint64_t a){put({0xff,0x25,0,0,0,0});addr(a);};
+    auto pending=[&]{
+        int32_t d=static_cast<int32_t>(kPending-n-5);
+        std::memcpy(c.data()+n,&d,4);n+=4;put({0});
+    };
+    put({0x41,0xf6,0xc6,1,0x75,0}); // test r14b,1 / jne defer
+    put({0x51,0x48,0xb9});addr(flag); // push rcx / mov rcx,flag
+    put({0x80,0x3d});pending(); // cmp pending,0
+    put({0x74,10}); // je check
+    put({0xc6,1,1}); // mov byte [rcx],1
+    put({0xc6,5});pending(); // mov pending,0
+    put({0x80,0x39,0,0x59,0x75,14}); // check: cmp byte [rcx],0 / pop rcx / jne defer
+    jump(release);
+    c[5]=static_cast<uint8_t>(n-6);
+    jump(defer);
+    return c;
+}
 struct ResetSite { uint64_t rva; std::array<uint8_t,8> bytes; size_t length; };
 inline constexpr std::array<ResetSite,5> kResetSites={{
     {0x852f9a0,{0xc6,0x05,0x99,0xe3,0xe8,0x05,0x01,0xc3},8}, // RequestReset
@@ -282,6 +318,34 @@ inline void SetProbeScale(Data* data, uint32_t bits, uint64_t flip) {
         bits,double(t.tv_sec)*1000.0+double(t.tv_nsec)/1000000.0);
 }
 
+inline uint8_t* g_frame_pending=nullptr;
+inline bool InstallFrameCheck(uint64_t base) {
+    auto* site=reinterpret_cast<uint8_t*>(base+kFrameCheck);
+    if(!MatchFrameCheck(site) || sysconf(_SC_PAGESIZE)!=kPending) return false;
+    auto* mem=static_cast<uint8_t*>(mmap(nullptr,2*kPending,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+    if(mem==MAP_FAILED) return false;
+    const auto code=FrameCheckCode(base+kResetFlag,base+kFrameCheck+15,base+kFrameCheck+35);
+    std::memcpy(mem,code.data(),code.size());
+    if(mprotect(mem,kPending,PROT_READ|PROT_EXEC)!=0) {
+        munmap(mem,2*kPending);
+        return false;
+    }
+    // Installation runs before guest entry, alongside the exact-build preset hooks.
+    uint8_t saved[15], jump[15]={0xff,0x25};
+    std::memcpy(saved,site,sizeof(saved));
+    std::memcpy(jump+6,&mem,8);
+    jump[14]=0xcc;
+    std::memcpy(site,jump,sizeof(jump));
+    if(!Common::VirtualMemory::FlushInstructionCache(base+kFrameCheck,sizeof(jump))) {
+        std::memcpy(site,saved,sizeof(saved));
+        (void)Common::VirtualMemory::FlushInstructionCache(base+kFrameCheck,sizeof(saved));
+        munmap(mem,2*kPending);
+        return false;
+    }
+    g_frame_pending=mem+kPending;
+    std::fprintf(stderr,"[PPSA38500] live render reset synchronized at frame check\n");
+    return true;
+}
 inline void Install(Program* p) {
     const char* enable = std::getenv("KYTY_GTA_LIVE_SCALE_PROBE");
     const char* live = std::getenv("KYTY_GTA_LIVE_RENDER");
@@ -323,9 +387,16 @@ inline void Install(Program* p) {
             ok=ok && in_segment(s.rva,s.length,PF_X) && !std::memcmp(reinterpret_cast<const void*>(p->base_vaddr+s.rva),s.bytes.data(),s.length);
         return ok;
     };
+    auto sync_ready = [&] {
+        const auto* v=std::getenv("KYTY_LIVE_RENDER_SCALE_SYNC");
+        if(v && !std::strcmp(v,"0")) return true;
+        if(in_segment(kFrameCheck,36,PF_X) && InstallFrameCheck(p->base_vaddr)) return true;
+        std::fprintf(stderr,"[PPSA38500] frame check unavailable, live resize disabled\n");
+        return false;
+    };
     if (GtaPssr::Live()) {
         // Only share the checked renderer reset executor. Never hook a TAA setter or getter here.
-        if (!valid_sites()) return;
+        if (!valid_sites() || !sync_ready()) return;
         static Data native;
         native.scale_bits = GtaPssr::scale_bits;
         g_base = p->base_vaddr;
@@ -491,7 +562,7 @@ inline void Install(Program* p) {
         const char* control=std::getenv("KYTY_GTA_LIVE_SCALE_CONTROL");
         const char* live_control=std::getenv("KYTY_GTA_LIVE_CONTROL");
         bool ok=start && LiveResetAllowed(product, fg, std::getenv("KYTY_FRAMEGEN_LIVE"), up) &&
-            (product || (control && *control=='/' && !std::strcmp(up,"game"))) && valid_sites();
+            (product || (control && *control=='/' && !std::strcmp(up,"game"))) && valid_sites() && sync_ready();
         if(ok) {
             g_reset.enabled=true;
             g_reset.product=product;
@@ -588,7 +659,8 @@ inline void ResetTestFlip(Data* data,uint64_t flip,bool poll) {
     using GtaLiveRender::RejectReason;
     auto& shared=GtaLiveRender::g;
     if(r.requested_at) {
-        const bool cleared=__atomic_load_n(Guest8(kResetFlag),__ATOMIC_ACQUIRE)==0 &&
+        const bool cleared=(!g_frame_pending || !__atomic_load_n(g_frame_pending,__ATOMIC_ACQUIRE)) &&
+                           __atomic_load_n(Guest8(kResetFlag),__ATOMIC_ACQUIRE)==0 &&
                            __atomic_load_n(Guest8(kResetBusy),__ATOMIC_ACQUIRE)==0;
         if(cleared) {
             std::fprintf(stderr,"[gta-reset-probe] processed request=%u target=%ux%u after_flips=%llu after_ms=%.2f updater_delta=%llu ctor_delta=%llu\n",
@@ -653,8 +725,8 @@ inline void ResetTestFlip(Data* data,uint64_t flip,bool poll) {
     SetProbeScale(data,p->bits,flip);
     r.requested_at=flip; r.requested_ms=MonoMs();
     g_reset_outstanding.store(true,std::memory_order_release);
-    // Exactly the store of the title's RequestReset (0x852f9a0); the render thread consumes it.
-    __atomic_store_n(Guest8(kResetFlag),uint8_t{1},__ATOMIC_RELEASE);
+    // Publish after scale and target. Only explicit legacy mode writes the reset flag here.
+    __atomic_store_n(g_frame_pending ? g_frame_pending : Guest8(kResetFlag),uint8_t{1},__ATOMIC_RELEASE);
     std::fprintf(stderr,"[gta-reset-probe] requested=%u target=%ux%u bits=%08x previous=%08x flip=%llu\n",
         r.requests,p->w,p->h,p->bits,r.previous_bits,(unsigned long long)flip);
 }

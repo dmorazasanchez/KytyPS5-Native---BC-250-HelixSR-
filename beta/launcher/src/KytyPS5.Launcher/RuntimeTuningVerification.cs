@@ -22,10 +22,10 @@ internal static class RuntimeTuningVerification
             return Game.Read(eboot);
         }
 
-        var game = Fixture("GTA VI profile fixture");
-        var second = Fixture("Second GTA VI install");
+        var game = Fixture("PPSA38500 profile fixture");
+        var second = Fixture("Second PPSA38500 install");
         var unsupported = Fixture("Unsupported game", "PPSA00000");
-        var older = Fixture("Unsupported GTA VI version", version: "01.000.000");
+        var older = Fixture("Unsupported PPSA38500 version", version: "01.000.000");
         var profile = KytyBridge.ProfileFile(game.TitleId, game.Path);
         var menu = profile + ".menu.json";
         File.WriteAllText(profile, """{"framegen":"fsr3","fg_mode":"off","futureOption":"keep me"}""");
@@ -38,7 +38,7 @@ internal static class RuntimeTuningVerification
             Keys.Select(key => env.GetValueOrDefault(key)).SequenceEqual(expected);
 
         var defaults = new[] { "1", "0.5,0.10,0.30", "1", "1", "2", "random" };
-        check(Matches(Build(game).Environment, defaults), "Legacy GTA VI profiles receive the validated correction and APR defaults");
+        check(Matches(Build(game).Environment, defaults), "Legacy PPSA38500 profiles receive the validated correction and APR defaults");
         Update(values =>
         {
             values["fg_edge"] = "0";
@@ -168,7 +168,7 @@ internal static class RuntimeTuningVerification
             var selected = DryRun(Build(game));
             check(selected.GetValueOrDefault("KYTY_UPSCALE_OUTPUT") == lines && selected.GetValueOrDefault("KYTY_FRAMEGEN") == fg &&
                   !selected.ContainsKey("KYTY_FRAMEGEN_WORKING_HEIGHT") && !selected.ContainsKey("KYTY_FRAMEGEN_GUIDE_HEIGHT"),
-                $"GTA VI launcher resolves the FG output for {size}");
+                $"PPSA38500 launcher resolves the FG output for {size}");
         }
         Update(values =>
         {

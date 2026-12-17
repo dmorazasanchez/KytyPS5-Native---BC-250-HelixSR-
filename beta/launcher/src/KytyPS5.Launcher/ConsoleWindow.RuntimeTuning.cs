@@ -139,8 +139,8 @@ internal sealed partial class ConsoleWindow
         }
 
         host.Children.Add(Note(game is null
-            ? "Global correction defaults for verified GTA VI executables. A game profile can override these choices."
-            : "These settings apply with the tested GTA VI backend. Restart the game to apply changes."));
+            ? "Global correction defaults for verified PPSA38500 executables. A game profile can override these choices."
+            : "These settings apply with the tested PPSA38500 backend. Restart the game to apply changes."));
         AddSection("Frame generation corrections", "Tune the corrections used with Helix and native FSR 3.1 frame generation.", panel =>
         {
             foreach (var option in GameRuntimeTuning.Corrections)

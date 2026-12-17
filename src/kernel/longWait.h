@@ -18,7 +18,7 @@ namespace Libs::LibKernel {
 // line a stall up with the frames it delays. Off (no clock read) when unset.
 // KYTY_LONG_WAITS_TRACE=<hex address>[,...]: every wait on those objects is logged whatever its length,
 // and so is every signal to them (NoteSignal), to see who wakes a waiter and when.
-// KYTY_LONG_WAITS_THREAD=<name>: that thread's waits are logged from 0.5 ms on.
+// KYTY_LONG_WAITS_THREAD=<name>[,<name>...]: those threads' waits are logged from 0.5 ms on (at most 8 names).
 // A logged wait on an object that was signaled while it waited names the last signaler.
 class LongWait {
 public:
@@ -104,8 +104,27 @@ private:
 		return table[(reinterpret_cast<uintptr_t>(object) >> 3u) % 4096u];
 	}
 	static bool WatchedThread(const char* name) {
-		static const char* watched = std::getenv("KYTY_LONG_WAITS_THREAD");
-		return watched != nullptr && std::strcmp(watched, name) == 0;
+		static const auto watched = [] {
+			struct List {
+				char names[8][32] {};
+				int  n = 0;
+			} list;
+			const char* v = std::getenv("KYTY_LONG_WAITS_THREAD");
+			for (const char* p = v; p != nullptr && *p != '\0' && list.n < 8;) {
+				const char*  end = std::strchr(p, ',');
+				const size_t len = end != nullptr ? static_cast<size_t>(end - p) : std::strlen(p);
+				if (len > 0 && len < 32) {
+					std::memcpy(list.names[list.n], p, len);
+					list.n++;
+				}
+				p = end != nullptr ? end + 1 : p + len;
+			}
+			return list;
+		}();
+		for (int i = 0; i < watched.n; i++) {
+			if (std::strcmp(watched.names[i], name) == 0) return true;
+		}
+		return false;
 	}
 	static bool Traced(const void* object) {
 		static const auto traced = [] {

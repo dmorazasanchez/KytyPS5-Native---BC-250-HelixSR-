@@ -1275,12 +1275,13 @@ void Initialize() {
 	const auto memory_budget = GUEST_MEMORY_BUDGET +
 	                           (Loader::SystemContentIsTrinityMode() ? 1216ull * 1024ull * 1024ull : 0);
 	const auto direct_override = ParseDirectMemoryMiB(std::getenv("KYTY_DIRECT_MEMORY_MB"));
-	// Deliberately restricted to the upstream-tested Demon's Souls title. GTA's fixed allocations
+	// Limit reductions to known titles in base mode. PPSA38500 fixed allocations
 	// cannot be reduced safely by changing the reported direct memory size.
 	std::string shrink_title;
 	const auto requested_shrink = ParseDirectMemoryMiB(std::getenv("KYTY_DIRECT_MEMORY_SHRINK_MB"));
 	const auto shrink = requested_shrink && Loader::SystemContentParamSfoGetString("TITLE_ID", &shrink_title) &&
-	                    shrink_title == "PPSA01341" && !Loader::SystemContentIsTrinityMode() ? requested_shrink : 0ull;
+	                    (shrink_title == "PPSA01341" || (shrink_title == "PPSA17599" && requested_shrink == 3072)) &&
+	                    !Loader::SystemContentIsTrinityMode() ? requested_shrink : 0ull;
 	if (requested_shrink && !shrink) std::fprintf(stderr, "Guest memory: shrink refused for untested title/mode\n");
 	const auto plan = PlanGuestMemory(memory_budget, RESERVED_CACHE_SIZE, table_overhead,
 	                                  g_flexible_memory_size, direct_override, shrink);

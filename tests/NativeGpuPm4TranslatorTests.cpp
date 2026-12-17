@@ -1329,7 +1329,7 @@ void TestDisplayCopy() {
 	constexpr uint64_t kDcc    = 0x2107c01000ull;
 	constexpr uint32_t kCtx    = 0x08000005u; // a flip's interrupt context: bit 27, the request's low byte
 	static uint64_t    noted[2] = {};
-	static uint32_t    words[2] = {};
+	static uint32_t    words[3] = {};
 	const auto copies = [](Pm4Translator::DisplayCopy* out, size_t max) -> size_t {
 		Check(max >= 1, "room for the copies");
 		Pm4Translator::DisplayCopy c;
@@ -1344,11 +1344,12 @@ void TestDisplayCopy() {
 		out[0]      = c;
 		return 1;
 	};
-	const auto dcc = [](uint64_t source, uint64_t at, uint32_t dcc6, uint32_t dcc7) {
+	const auto dcc = [](uint64_t source, uint64_t at, uint32_t dcc6, uint32_t dcc7, uint32_t control) {
 		noted[0] = source;
 		noted[1] = at;
 		words[0] = dcc6;
 		words[1] = dcc7;
+		words[2] = control;
 	};
 	const auto flip_source = [](uint32_t ctx) -> uint64_t { return ctx == kCtx ? kLabel : 0; };
 	// libSceAgc's flip: a RELEASE_MEM into the buffer's label that raises the flip's interrupt context.
@@ -1407,7 +1408,8 @@ void TestDisplayCopy() {
 		constexpr uint32_t kDcc7 = static_cast<uint32_t>(kDcc >> 16u);
 		Check(r.ok && r.stats.display_copies == 1 && ud != nullptr, "a flip into a label of the title's own carries the pass too");
 		Check(ud->body[3] == kDcc6 && ud->body[4] == kDcc7, "the source's DCC dwords follow the title's color target");
-		Check(noted[0] == kSource && noted[1] == kDcc && words[0] == kDcc6 && words[1] == kDcc7, "and are told to the other translators");
+		Check(noted[0] == kSource && noted[1] == kDcc && words[0] == kDcc6 && words[1] == kDcc7 && words[2] == 0x00080208u,
+		      "and are told to the other translators, with the DCC_CONTROL");
 		Check(HasRef(r.refs, kDcc, 160ull << 10u, false), "the metadata is referenced");
 	}
 	// Two buffers, three registrations each. A changed format invalidates only the
@@ -1432,7 +1434,7 @@ void TestDisplayCopy() {
 			Check(max >= slots.size(), "room for all labels");
 			std::copy(slots.begin(), slots.end(), out);
 			return slots.size();
-		}, [](uint64_t source, uint64_t at, uint32_t lo, uint32_t hi) {
+		}, [](uint64_t source, uint64_t at, uint32_t lo, uint32_t hi, uint32_t control) {
 			Check(source == kSource || source == kSource + (1u << 26), "only registered sources learned");
 			++calls[source != kSource];
 			for (auto& c: slots) {
@@ -1440,6 +1442,7 @@ void TestDisplayCopy() {
 				c.dcc = at;
 				c.dcc6 = lo;
 				c.dcc7 = hi;
+				c.control = control;
 			}
 		}, nullptr);
 		auto draw = [&](unsigned index, unsigned changes) {
@@ -1482,6 +1485,43 @@ void TestDisplayCopy() {
 		}
 		draw(6, 0);
 	}
+	// A layout the texture unit does not read (256B blocks, not independent: Hollow Knight: Silksong's 0x48): with no
+	// import that decompresses it, the buffer is drawn without DCC and its copy reads it plain; with one, DCC stays.
+	for (const bool decompress: {false, true}) {
+		Libs::Graphics::NativeGpu::SetDisplayDccDecompressImport(decompress);
+		noted[0] = noted[1] = 0;
+		Pm4Translator t;
+		TestOracle    o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetFenceAddress(0x2000001000ull);
+		t.SetDisplayCopies(kCode, copies, dcc, flip_source);
+		std::vector<uint32_t> dcb;
+		Append(dcb, IT_SET_CONTEXT_REG, {0x318u, static_cast<uint32_t>(kSource >> 8u)}, false);
+		Append(dcb, IT_SET_CONTEXT_REG, {0x31Cu, 0x10008028u}, false); // 8_8_8_8, DCC_ENABLE
+		Append(dcb, IT_SET_CONTEXT_REG, {0x31Eu, 0x00000048u}, false); // blocks of 256 and 256 bytes, not independent
+		Append(dcb, IT_SET_CONTEXT_REG, {0x325u, static_cast<uint32_t>(kDcc >> 8u)}, false);
+		Append(dcb, IT_SET_CONTEXT_REG, {0x3B8u, 0x4dc6c000u}, false);
+		Append(dcb, IT_DRAW_INDEX_AUTO, {3u, 2u}, false);
+		flip(dcb, kLabel, false);
+		auto          r    = t.Translate(dcb);
+		const auto    pkts = Decode(r.ib);
+		const Packet* ud   = user_data(pkts);
+		uint32_t      info = 0;
+		for (const auto& p: pkts) {
+			if (p.op == IT_SET_CONTEXT_REG && p.body.size() >= 2 && p.body[0] == 0x31Cu) {
+				info = p.body[1];
+			}
+		}
+		if (!decompress) {
+			Check(r.ok && info == 0x00008028u, "an unreadable DCC layout without a decompressing import: drawn without DCC");
+			Check(ud != nullptr && ud->body[3] == 0u && ud->body[4] == 0u && noted[0] == 0,
+			      "and its copy reads it plain (no DCC learned)");
+		} else {
+			Check(r.ok && info == 0x10008028u, "with a decompressing import the title's DCC stays");
+			Check(ud != nullptr && ud->body[3] != 0u && noted[0] == kSource && words[2] == 0x48u, "and is learned, with its DCC_CONTROL");
+		}
+	}
+	Libs::Graphics::NativeGpu::SetDisplayDccDecompressImport(false);
 	{
 		Pm4Translator t;
 		t.SetComputeRing(true);

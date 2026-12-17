@@ -1,0 +1,5 @@
+{
+  "env": {
+    "KYTY_DIRECT_MEMORY_SHRINK_MB": "3072"
+  }
+}

@@ -514,7 +514,7 @@ internal static class GameGraphicsSettings
     private static GameGraphicsProfile BuildGtaViProfile() => new(
         TitleId: "PPSA38500",
         Version: "01.002.001",
-        GameName: "Grand Theft Auto VI",
+        GameName: "PPSA38500",
         Categories:
         [
             "LOD & Draw Distance",
