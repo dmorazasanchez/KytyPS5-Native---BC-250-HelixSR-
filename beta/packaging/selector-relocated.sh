@@ -1082,6 +1082,39 @@ if [[ "$trainer_request" == 1 ]]; then
         echo '[Kyty launcher] Integrated trainer not available for this launch; continuing without it.' >&2
     fi
 fi
+# Vice Suite (voidgrain's GTA VI story-mode menu, Kyty port by ConnorHowell, CC BY-NC-SA 4.0): never bundled. Opt-in,
+# from an external copy only (KYTYPS5_VICE_SUITE_DIR, else the port's own install folder), with the integrated
+# trainer's checks. Both menus read the pad, so the integrated trainer stays out of that launch. Only the emulator gets
+# the loader (LD_PRELOAD on the exec below). The menu goes in after KYTYPS5_VICE_SUITE_DELAY s of play (0-600, default
+# 20) and keeps its settings and logs in the data root's vice-suite folder. The game autosaves what the menu does.
+vice_preload=
+unset VICE_SUITE_ELF VICE_SUITE_DATA VICE_SUITE_OVERLAY VICE_SUITE_DELAY VICE_SUITE_SHM VICE_SUITE_ALLOW_MAIN_SAVE
+if [[ "${KYTYPS5_VICE_SUITE:-0}" == 1 ]]; then
+    vice_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+    vice_dir="${KYTYPS5_VICE_SUITE_DIR:-${vice_home:-$HOME}/.local/share/vice-suite-kyty}"
+    vice_delay="${KYTYPS5_VICE_SUITE_DELAY:-20}"
+    [[ "$vice_delay" =~ ^[0-9]{1,3}$ && "$vice_delay" -le 600 ]] || vice_delay=20
+    if [[ "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && "$runtime_backend" == dmoraza &&
+          "$content_title" == PPSA38500 && "$selected" == "$gta_binary" &&
+          "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json &&
+          "$vice_dir" == /* && -f "$vice_dir/vice_suite.elf" && -f "$vice_dir/libvs-kyty.so" ]]; then
+        vice_preload="$vice_dir/libvs-kyty.so"
+        export VICE_SUITE_ELF="$vice_dir/vice_suite.elf" VICE_SUITE_DATA="$beta_data/vice-suite" VICE_SUITE_DELAY="$vice_delay"
+        if [[ -n "${DISPLAY:-}" && -x "$vice_dir/vs-overlay" ]]; then
+            export VICE_SUITE_OVERLAY="$vice_dir/vs-overlay"
+        fi
+        if [[ -n "${KYTY_KEROSENE_PROBE_PATH:-}" ]]; then
+            unset KYTY_KEROSENE_PROBE_PATH
+            echo '[Kyty launcher] Vice Suite replaces the integrated trainer for this launch (both read the pad).' >&2
+        fi
+        printf '[Kyty launcher] Vice Suite from %s: the menu goes in after %s s of play (R3 + D-pad right opens it).\n' \
+            "$vice_dir" "$vice_delay" >&2
+    else
+        echo '[Kyty launcher] Vice Suite not available for this launch (PPSA38500 01.002.001 on its tested profile, and vice_suite.elf and libvs-kyty.so in KYTYPS5_VICE_SUITE_DIR or ~/.local/share/vice-suite-kyty); continuing without it.' >&2
+    fi
+fi
+vice_env=()
+[[ -z "$vice_preload" ]] || vice_env=(env "LD_PRELOAD=$vice_preload${LD_PRELOAD:+:$LD_PRELOAD}")
 # Etisare WinMap is opt-in on the unified core. Validate after all route and preset changes.
 # Match gemWinMap.h's numbers and units, bounded to the low 1 TiB guest address space.
 valid_dmem_ranges() {
@@ -1157,9 +1190,10 @@ if [[ "$dry_run" == "1" ]]; then
     else
         printf 'Zswap shrinker: policy=%s title=%s (lease client unavailable)\n' "$zswap_policy" "${content_title:-unknown}"
     fi
+    [[ -z "$vice_preload" ]] || printf 'Vice Suite preload: %s\n' "$vice_preload"
     printf 'Argument: %q\n' "$@"
     printf 'Remaining Kyty/LSFG environment overrides:\n'
-    env | grep -E '^(RADV_BC250_KYTY_DCC_IMPORT=|KYTY_|MAKO_|ENABLE_MAKO|DISABLE_MAKO|NODEVICE_SELECT=|ENABLE_LSFGVK|DISABLE_LSFGVK|LSFGVK_|VK_ADD_IMPLICIT_LAYER_PATH=|VK_LOADER_DEBUG=)' || printf '(none)\n'
+    env | grep -E '^(RADV_BC250_KYTY_DCC_IMPORT=|KYTY_|VICE_SUITE_|MAKO_|ENABLE_MAKO|DISABLE_MAKO|NODEVICE_SELECT=|ENABLE_LSFGVK|DISABLE_LSFGVK|LSFGVK_|VK_ADD_IMPLICIT_LAYER_PATH=|VK_LOADER_DEBUG=)' || printf '(none)\n'
     exit 0
 fi
 
@@ -1262,7 +1296,7 @@ fi
 if [[ "$launch_game" == 1 && "${KYTYPS5_NO_SWAP:-0}" == 1 && "${PS5_MINIMAL_SESSION:-0}" != 1 ]] &&
    command -v systemd-run >/dev/null && [[ -r /sys/fs/cgroup/cgroup.controllers ]]; then
     if systemd-run --user --scope --quiet -p MemorySwapMax=0 /bin/sh -c 'p=$(cut -d: -f3 /proc/self/cgroup); test "$(cat "/sys/fs/cgroup$p/memory.swap.max" 2>/dev/null)" = 0' >/dev/null 2>&1; then
-        exec "${zswap_prefix[@]}" systemd-run --user --scope --quiet -p MemorySwapMax=0 -- "$selected" "$@"
+        exec "${zswap_prefix[@]}" systemd-run --user --scope --quiet -p MemorySwapMax=0 -- "${vice_env[@]}" "$selected" "$@"
     fi
 fi
-exec "${zswap_prefix[@]}" "$selected" "$@"
+exec "${zswap_prefix[@]}" "${vice_env[@]}" "$selected" "$@"

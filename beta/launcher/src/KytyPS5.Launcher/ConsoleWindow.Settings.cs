@@ -740,6 +740,17 @@ internal sealed partial class ConsoleWindow
         enable.Click += (_, _) => Toggle(1);
         _adjust[enable] = Toggle;
         content.Children.Add(enable);
+
+        content.Children.Add(Note("Vice Suite: voidgrain's story-mode menu (Kyty port, separate download, never bundled). Install it with vice-suite-kyty's kyty/install.sh, or point KYTYPS5_VICE_SUITE_DIR at its files. It replaces the integrated trainer for that launch and opens with R3 + D-pad Right about 20 s into play. The game autosaves what it changes: back up saves."));
+        var vice = Setting("Vice Suite menu (external)", _values.GetValueOrDefault("vice_suite") == "true" ? "On" : "Off");
+        void ToggleVice(int _)
+        {
+            bool next = _values.GetValueOrDefault("vice_suite") != "true";
+            if (SaveValue("vice_suite", next ? "true" : "false")) UpdateRowValue(vice, next ? "On" : "Off");
+        }
+        vice.Click += (_, _) => ToggleVice(1);
+        _adjust[vice] = ToggleVice;
+        content.Children.Add(vice);
     }
 
     private void AddLauncherSettings(StackPanel content)

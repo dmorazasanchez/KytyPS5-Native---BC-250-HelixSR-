@@ -740,6 +740,14 @@ internal static class KytyBridge
         if (Value("KYTY_NATIVE_GPU_MLOCK_EXTERNAL") == "0") env["KYTY_NATIVE_GPU_MLOCK_EXTERNAL"] = "0";
         if (titleId == "PPSA38500" && Value("basic_menu") == "true")
             env["KYTYPS5_BASIC_MENU"] = "1";
+        // Vice Suite is external and never bundled: the selector checks the title, profile and files again.
+        if (titleId == "PPSA38500" && Value("vice_suite") == "true")
+        {
+            env["KYTYPS5_VICE_SUITE"] = "1";
+            var viceDir = Environment.GetEnvironmentVariable("KYTYPS5_VICE_SUITE_DIR");
+            if (!string.IsNullOrEmpty(viceDir) && System.IO.Path.IsPathRooted(viceDir))
+                env["KYTYPS5_VICE_SUITE_DIR"] = viceDir;
+        }
         env["KYTYPS5_MENU_SETTINGS"] = ProfileFile(titleId, ebootPath) + ".menu.json";
         env["KYTYPS5_GRAPHICS_SETTINGS"] = ProfileFile(titleId, ebootPath) + ".graphics.json";
         var hwPrefs = Preferences.Load().Hardware;

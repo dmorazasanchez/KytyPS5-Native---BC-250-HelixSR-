@@ -61,9 +61,12 @@ class HelixImageSelectorTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.select({PSSR: bad}), {})
 
-    def select_gta(self, options, cpus=None, profile_name="PPSA38500-01.002.001-f32c890c6adf.tested.json"):
+    def select_gta(self, options, cpus=None, profile_name="PPSA38500-01.002.001-f32c890c6adf.tested.json", files=()):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            for name in files:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).touch()
             script = shutil.copy(Path(__file__).with_name("selector-relocated.sh"), root)
             (root / "emulator").mkdir()
             gta_bin = root / "emulator/kyty_emulator_gta_vi"
@@ -106,7 +109,9 @@ class HelixImageSelectorTest(unittest.TestCase):
             env.update(options)
             result = subprocess.run(["bash", script, "--game", "/fake/gta"], env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines()) if k.startswith("KYTY_")}
+            self.last = result
+            return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines())
+                    if k.startswith(("KYTY_", "VICE_SUITE_"))}
 
     def test_title_presentation(self):
         for inputs in ("auto", "taa"):
@@ -295,6 +300,47 @@ class HelixImageSelectorTest(unittest.TestCase):
         for route in [dict(KYTYPS5_SAFE_LAUNCH="1"), dict(KYTYPS5_RUNTIME_BACKEND="mastag")]:
             with self.subTest(route=route):
                 self.assertEqual(self.select(on, **route), {})
+
+
+    def test_vice_suite_external_menu(self):
+        def preload():
+            lines = [l for l in self.last.stdout.splitlines() if l.startswith("Vice Suite preload: ")]
+            return lines[0].split(": ", 1)[1] if lines else None
+        with tempfile.TemporaryDirectory() as vice:
+            for name in ("vice_suite.elf", "libvs-kyty.so", "vs-overlay"):
+                (Path(vice) / name).touch()
+            (Path(vice) / "vs-overlay").chmod(0o700)
+            on = {"KYTYPS5_VICE_SUITE": "1", "KYTYPS5_VICE_SUITE_DIR": vice, "DISPLAY": ":0",
+                  "VICE_SUITE_ALLOW_MAIN_SAVE": "1", "VICE_SUITE_SHM": "/tmp/stray"}
+            off = self.select_gta({"VICE_SUITE_ELF": "/stray.elf"})
+            self.assertFalse([k for k in off if k.startswith("VICE_SUITE_")], "off: nothing, strays removed")
+            self.assertIsNone(preload())
+            got = self.select_gta(dict(on, KYTYPS5_BASIC_MENU="1"), files=["kerosene/libkerosene_probe.so"])
+            self.assertEqual(got.get("VICE_SUITE_ELF"), vice + "/vice_suite.elf")
+            self.assertTrue(got.get("VICE_SUITE_DATA", "").endswith("/vice-suite"))
+            self.assertEqual(got.get("VICE_SUITE_DELAY"), "20")
+            self.assertEqual(got.get("VICE_SUITE_OVERLAY"), vice + "/vs-overlay")
+            self.assertNotIn("VICE_SUITE_ALLOW_MAIN_SAVE", got)
+            self.assertNotIn("VICE_SUITE_SHM", got)
+            self.assertEqual(preload(), vice + "/libvs-kyty.so")
+            self.assertNotIn("KYTY_KEROSENE_PROBE_PATH", got, "the integrated trainer stays out")
+            self.assertIn("Vice Suite replaces the integrated trainer", self.last.stderr)
+            kerosene = self.select_gta({"KYTYPS5_BASIC_MENU": "1"}, files=["kerosene/libkerosene_probe.so"])
+            self.assertIn("KYTY_KEROSENE_PROBE_PATH", kerosene, "the integrated trainer alone still loads")
+            for delay, want in (("0", "0"), ("600", "600"), ("601", "20"), ("abc", "20"), ("-1", "20")):
+                with self.subTest(delay=delay):
+                    self.assertEqual(self.select_gta(dict(on, KYTYPS5_VICE_SUITE_DELAY=delay)).get("VICE_SUITE_DELAY"), want)
+            no_display = dict(on); no_display.pop("DISPLAY")
+            self.assertNotIn("VICE_SUITE_OVERLAY", self.select_gta(no_display))
+            for name, opts, kw in (("safe launch", dict(on, KYTYPS5_SAFE_LAUNCH="1"), {}),
+                                   ("untested profile", on, {"profile_name": "PPSA38500-01.002.001-other.json"}),
+                                   ("relative folder", dict(on, KYTYPS5_VICE_SUITE_DIR="vice"), {}),
+                                   ("no menu", dict(on, KYTYPS5_VICE_SUITE_DIR=vice + "/missing"), {})):
+                with self.subTest(name):
+                    got = self.select_gta(opts, **kw)
+                    self.assertFalse([k for k in got if k.startswith("VICE_SUITE_")])
+                    self.assertIsNone(preload())
+                    self.assertIn("Vice Suite not available", self.last.stderr)
 
 
 if __name__ == "__main__":
