@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <vulkan/vk_platform.h>
@@ -59,6 +60,7 @@ struct Presenter::Frame {
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
 	bool          fg_generated = false;
+	Frame*        fg_detail    = nullptr; // fixed pair only, held busy as the pending real until main is replaced
 	uint64_t      fg_parent    = 0; // trace only: newer real boundary for a generated image
 	uint64_t      fg_boundary  = 0; // frame generation: the boundary whose guides are this frame's (SetFrameGuides)
 
@@ -146,6 +148,7 @@ public:
 		m_free.pop_back();
 		frame->busy         = true;
 		frame->fg_generated = false;
+		frame->fg_detail    = nullptr;
 		frame->last_acquire = ++m_acquisitions;
 		// Idle frames of another size or format (the startup's blank frames in the swapchain's format, a mode the
 		// title left) give their image back after ~2 s unused: each is a whole frame of GPU memory, which is RAM here.
@@ -380,6 +383,7 @@ public:
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
 	}
+	[[nodiscard]] vk::Extent2D Extent() const noexcept { return m_extent; }
 	[[nodiscard]] vk::Format Format() const noexcept { return m_format; }
 	[[nodiscard]] bool IsHdrSupported() const noexcept { return m_hdr_supported.load(); }
 	[[nodiscard]] bool HdrActive() const noexcept { return m_hdr_active; }
@@ -414,6 +418,7 @@ private:
 	std::unique_ptr<SystemOverlay> m_system_overlay;
 	vk::DescriptorSetLayout        m_overlay_descriptors = nullptr;
 	vk::PipelineLayout             m_overlay_layout      = nullptr;
+	vk::Pipeline                   m_detail_pipeline     = nullptr;
 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	uint32_t                       m_image_index         = 0;
@@ -653,7 +658,7 @@ void Swapchain::Create() {
 	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 	                     "vkCreateSwapchainKHR");
 	EXIT_IF(m_handle == nullptr);
-	if (!Common::QuietPlay()) {
+	if (!Common::QuietPlay() || std::getenv("KYTY_FRAMEGEN_RECONSTRUCT")) {
 		std::fprintf(stderr, "Vulkan swapchain: present mode %s (requested %s)\n",
 		             vk::to_string(create_info.presentMode).c_str(), vk::to_string(requested_mode).c_str());
 	}
@@ -750,6 +755,8 @@ void Swapchain::DestroyOverlayObjects() {
 	if (m_system_overlay != nullptr) {
 		m_system_overlay->ReleaseVulkan();
 	}
+	graphics.device.destroyPipeline(m_detail_pipeline, nullptr);
+	m_detail_pipeline = nullptr;
 	graphics.device.destroyPipeline(m_overlay_pipeline, nullptr);
 	graphics.device.destroyPipelineLayout(m_overlay_layout, nullptr);
 	graphics.device.destroyDescriptorSetLayout(m_overlay_descriptors, nullptr);
@@ -865,7 +872,10 @@ static vk::Rect2D FitAspect(const vk::Extent3D& source, const vk::Extent2D& targ
 void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
                           const vk::Rect2D& rect) {
 	auto device = m_window.graphic_ctx.device;
-	if (m_overlay_pipeline == nullptr) {
+	auto& frame = *layer.frame;
+	auto* detail = layer.bus == 0 && m_extent == vk::Extent2D {3840, 2160} ? frame.fg_detail : nullptr;
+	auto& pipeline = detail ? m_detail_pipeline : m_overlay_pipeline;
+	if (m_overlay_layout == nullptr) {
 		vk::SamplerCreateInfo sampler {};
 		sampler.magFilter    = vk::Filter::eLinear;
 		sampler.minFilter    = vk::Filter::eLinear;
@@ -878,8 +888,10 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 		                                              1, vk::ShaderStageFlagBits::eFragment};
 		vk::DescriptorSetLayoutCreateInfo    descriptors {};
 		descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
-		descriptors.bindingCount = 1;
-		descriptors.pBindings    = &binding;
+		std::array bindings {binding, binding};
+		bindings[1].binding = 1;
+		descriptors.bindingCount = 2;
+		descriptors.pBindings    = bindings.data();
 		RequireVulkanSuccess(
 		    device.createDescriptorSetLayout(&descriptors, nullptr, &m_overlay_descriptors),
 		    "create video-out overlay descriptor layout");
@@ -891,6 +903,8 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 		layout.pPushConstantRanges    = &alpha;
 		RequireVulkanSuccess(device.createPipelineLayout(&layout, nullptr, &m_overlay_layout),
 		                     "create video-out overlay pipeline layout");
+	}
+	if (!pipeline) {
 		const auto vertex   = CompileSPV(GPU_BLIT_FS_TRIANGLE_SPV, device);
 		const auto fragment = CompileSPV(GPU_VIDEO_OUT_OVERLAY_SPV, device);
 		std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
@@ -911,7 +925,7 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 		vk::PipelineMultisampleStateCreateInfo multisample {};
 		multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
 		vk::PipelineColorBlendAttachmentState attachment {};
-		attachment.blendEnable         = VK_TRUE;
+		attachment.blendEnable         = detail ? VK_FALSE : VK_TRUE;
 		attachment.srcColorBlendFactor = vk::BlendFactor::eOne;
 		attachment.dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
 		attachment.srcAlphaBlendFactor = vk::BlendFactor::eOne;
@@ -942,39 +956,41 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 		create.pDynamicState       = &dynamic;
 		create.layout              = m_overlay_layout;
 		RequireVulkanSuccess(
-		    device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &m_overlay_pipeline),
+		    device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &pipeline),
 		    "create video-out overlay pipeline");
 		device.destroyShaderModule(fragment, nullptr);
 		device.destroyShaderModule(vertex, nullptr);
 	}
-	auto& frame = *layer.frame;
-	if (frame.view == nullptr) {
-		vk::ImageViewCreateInfo view {};
-		view.image            = frame.image.image;
-		view.viewType         = vk::ImageViewType::e2D;
-		view.format           = frame.image.format;
-		view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-		RequireVulkanSuccess(device.createImageView(&view, nullptr, &frame.view),
-		                     "create video-out overlay image view");
+	const auto viewOf = [&](Presenter::Frame& f) {
+		if (!f.view) {
+			vk::ImageViewCreateInfo view {};
+			view.image            = f.image.image;
+			view.viewType         = vk::ImageViewType::e2D;
+			view.format           = f.image.format;
+			view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+			RequireVulkanSuccess(device.createImageView(&view, nullptr, &f.view), "create video-out image view");
+		}
+		return vk::DescriptorImageInfo {m_overlay_sampler, f.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+	};
+	const std::array images {viewOf(frame), viewOf(detail ? *detail : frame)};
+	std::array<vk::WriteDescriptorSet, 2> writes {};
+	for (uint32_t k = 0; k < writes.size(); ++k) {
+		writes[k].dstBinding      = k;
+		writes[k].descriptorCount = 1;
+		writes[k].descriptorType  = vk::DescriptorType::eCombinedImageSampler;
+		writes[k].pImageInfo      = &images[k];
 	}
-	const vk::DescriptorImageInfo image {m_overlay_sampler, frame.view,
-	                                     vk::ImageLayout::eShaderReadOnlyOptimal};
-	vk::WriteDescriptorSet        write {};
-	write.dstBinding      = 0;
-	write.descriptorCount = 1;
-	write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
-	write.pImageInfo      = &image;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_overlay_layout, 0, 1, &write);
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_overlay_layout, 0, 2, writes.data());
 	// The main bus ignores alpha.
 	const uint32_t flags = (layer.premultiplied_alpha ? 1u : 0u) | (m_hdr_active ? 2u : 0u) |
-	                       frame.source_flags | (layer.bus == 0 ? 16u : 0u);
+	                       frame.source_flags | (layer.bus == 0 ? 16u : 0u) | (detail ? 32u : 0u);
 	command.pushConstants(m_overlay_layout, vk::ShaderStageFlagBits::eFragment, 0,
 	                      sizeof(flags), &flags);
-	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_overlay_pipeline);
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
 	vk::RenderingAttachmentInfo attachment {};
 	attachment.imageView   = m_image_views[m_image_index];
 	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
-	attachment.loadOp      = vk::AttachmentLoadOp::eLoad;
+	attachment.loadOp      = detail && rect.extent == m_extent ? vk::AttachmentLoadOp::eDontCare : vk::AttachmentLoadOp::eLoad;
 	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
 	vk::RenderingInfo rendering {};
 	rendering.renderArea.extent    = m_extent;
@@ -997,8 +1013,16 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay) {
 	auto       vk_command      = command.Handle();
-	const bool convert_source =
-	    source != nullptr && VideoOutSourceNeedsDraw(source->source_flags, m_hdr_active);
+	const bool reconstruct = source && source->fg_detail && m_extent == vk::Extent2D {3840, 2160};
+	const bool convert_source = reconstruct || (source && VideoOutSourceNeedsDraw(source->source_flags, m_hdr_active));
+	if (reconstruct) {
+		source->fg_detail->Transit(vk_command, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+		static const bool logged = [] {
+			std::fprintf(stderr, "[FG] reconstructing 2560x1440 -> 3840x2160 from paired RGBA8 and FI visibility\n");
+			return true;
+		}();
+		(void)logged;
+	}
 	const bool blit_source     = source != nullptr && !convert_source;
 	const bool draw_overlay    = overlay.frame != nullptr;
 	const bool draw_attachment = convert_source || draw_overlay || draw_system_overlay;
@@ -2335,6 +2359,7 @@ void Presenter::Impl::Present() {
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
 				layer.frame->present_tick = tick;
+				if (layer.frame->fg_detail) layer.frame->fg_detail->present_tick = tick;
 			}
 		}
 		status = swapchain.Present(layers[0].frame);
@@ -2687,7 +2712,15 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		}
 		real.Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 		generated->Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
-		const FrameGen::Target output {generated->image.image, generated->image.format, out_extent, generated->image.usage};
+		static const bool reconstruct = [] {
+			const auto* v = std::getenv("KYTY_FRAMEGEN_RECONSTRUCT");
+			return v && std::string_view(v) == "1" && !std::getenv("KYTY_FRAMEGEN_DUMP");
+		}();
+		const bool detail = reconstruct && swapchain.Extent() == extent && NativeUpscaler::FgRequiresHudless() &&
+		                    extent == vk::Extent2D {3840, 2160} && out_extent == vk::Extent2D {2560, 1440} &&
+		                    real.image.format == vk::Format::eR8G8B8A8Unorm && !real.IsHdr() && !real.IsLinear();
+		generated->fg_detail = detail ? &real : nullptr;
+		const FrameGen::Target output {generated->image.image, generated->image.format, out_extent, generated->image.usage, 0, false, detail};
 		shown = fg->Record(command.Handle(), source, output);
 		dumping = shown && fg->DumpRecord(command.Handle(), source, output); // (diagnostic, KYTY_FRAMEGEN_DUMP)
 		generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
@@ -2760,6 +2793,7 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		present_scheduler.Wait(tick);
 		fg->DumpWrite();
 	}
+	real.present_tick = std::max(real.present_tick, tick);
 	if (generated != nullptr) {
 		generated->present_tick = tick;
 	}

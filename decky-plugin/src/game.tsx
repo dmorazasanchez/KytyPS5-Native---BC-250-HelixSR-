@@ -74,9 +74,9 @@ const CSS = `
 
 type TabId = "patches" | "addons" | "settings" | "about";
 const TABS: TabId[] = ["patches", "addons", "settings", "about"];
-// The present modes offered, the first Kyty's default: [the word Kyty takes, its name here].
+// Present modes with per-title defaults: [the word Kyty takes, its name here].
 const PRESENT_MODES: [string, string][] = [
-  ["Mailbox", "Mailbox (default)"],
+  ["Mailbox", "Mailbox"],
   ["Fifo", "FIFO"],
 ];
 

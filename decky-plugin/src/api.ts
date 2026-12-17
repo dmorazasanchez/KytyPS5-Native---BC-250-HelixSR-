@@ -88,7 +88,7 @@ export interface GameInfo {
   patches_on: number;
   addons: Addon[];
   addons_known: boolean;
-  // How Kyty hands the game's frames to the display: Mailbox (Kyty's default), Fifo, or Immediate set by hand.
+  // How Kyty hands the game's frames to the display: Mailbox, Fifo, or Immediate set by hand.
   present_mode: string;
   // The game's own refresh rate: "global" (the setting for every game), "60", "90" or "120".
   vblank: string;

@@ -37,6 +37,14 @@ internal static class RuntimeTuningVerification
         static bool Matches(IReadOnlyDictionary<string, string?> env, params string[] expected) =>
             Keys.Select(key => env.GetValueOrDefault(key)).SequenceEqual(expected);
 
+        static string? Present(KytyBridge.Command c) => c.Arguments.SkipWhile(a => a != "--present-mode").Skip(1).FirstOrDefault();
+        check(Present(Build(second)) == "Fifo", "Fresh PPSA38500 launch requests FIFO");
+        Update(v => { v["present"] = "Mailbox"; v["KYTY_VRR"] = "0"; v["KYTY_PRESENT_TILED_IMPORT"] = "0"; v["KYTY_FRAMEGEN_RECONSTRUCT"] = "0"; });
+        var alternate = Build(game);
+        check(Present(alternate) == "Mailbox" && alternate.Environment.GetValueOrDefault("KYTY_VRR") == "0" &&
+              alternate.Environment.GetValueOrDefault("KYTY_PRESENT_TILED_IMPORT") == "0" &&
+              alternate.Environment.GetValueOrDefault("KYTY_FRAMEGEN_RECONSTRUCT") == "0", "Per-game Mailbox, VRR, tiled import and reconstruction overrides survive");
+        Update(v => { foreach (var k in new[] { "present", "KYTY_VRR", "KYTY_PRESENT_TILED_IMPORT", "KYTY_FRAMEGEN_RECONSTRUCT" }) v.Remove(k); });
         var defaults = new[] { "1", "0.5,0.10,0.30", "1", "1", "2", "random" };
         check(Matches(Build(game).Environment, defaults), "Legacy PPSA38500 profiles receive the validated correction and APR defaults");
         Update(values =>

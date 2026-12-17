@@ -82,7 +82,7 @@ void updateInPaintingWeight(inout FfxFloat32 fInPaintingWeight, FfxFloat32 fFact
     fInPaintingWeight = ffxSaturate(ffxMax(fInPaintingWeight, fFactor));
 }
 
-void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
+void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight, inout FfxFloat32 offsetCode)
 {
     const FfxFloat32x2 fUvInInterpolationRect = (FfxFloat32x2(iPxPos - InterpolationRectBase()) + 0.5f) / InterpolationRectSize();
     const FfxFloat32x2 fUvInScreenSpace       = (FfxFloat32x2(iPxPos) + 0.5f) / DisplaySize();
@@ -168,6 +168,22 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
         fGameMvBias = ffxLerp(fGameMvBias, 1.0f, fFrameIndexFactor);
 
         fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, ffxSaturate(fGameMvBias));
+
+        // Reuse FI's depth-tested bidirectional visibility, half motion and actual
+        // source taps. Never extrapolate, clamp fast motion or follow an OF override.
+        if (KytyReconstruct())
+        {
+            FfxFloat32x2 delta = -gameMv.fMotionVector * KytyCurScale() * FfxFloat32x2(InterpolationRectSize()) * 6.0f;
+            FfxFloat32x3 err = abs(fPrevColorGame.fRaw - fCurrColorGame.fRaw);
+            if (gameMv.bValid && gameMv.bPrimary && fDisoccludedFactor == 0.0f && fGameMvBias >= 0.95f &&
+                ffxMax(abs(delta.x), abs(delta.y)) <= 112.0f &&
+                ffxMax(ffxMax(err.x, err.y), err.z) < 0.16f)
+            {
+                // Two samples per component in every 2x2 footprint. The consumer
+                // rejects the entire footprint if either diagonal disagrees.
+                offsetCode = round(((iPxPos.x ^ iPxPos.y) & 1u) == 0u ? delta.x : delta.y) + 112.0f;
+            }
+        }
 
         // kyty: GetDebugBarColor() carries Kyty's fallback parameters (ffxFrameInterpolationDispatch): x >= 2 = the border.
         // Where a source position falls outside the screen FSR has one frame only, moved from elsewhere: a vignette drawn
@@ -308,6 +324,7 @@ void computeFrameinterpolation(FfxInt32x2 iPxPos)
 {
     FfxFloat32x3 fColor            = FfxFloat32x3(0, 0, 0);
     FfxFloat32   fInPaintingWeight = 0.0f;
+    FfxFloat32   offsetCode = 225.0f;
 
     if (IsInRect(iPxPos, InterpolationRectBase(), InterpolationRectSize()) == false || FrameIndexSinceLastReset() == 0)
     {
@@ -316,9 +333,11 @@ void computeFrameinterpolation(FfxInt32x2 iPxPos)
     }
     else
     {
-        computeInterpolatedColor(iPxPos, fColor, fInPaintingWeight);
+        computeInterpolatedColor(iPxPos, fColor, fInPaintingWeight, offsetCode);
     }
 
+    if (KytyReconstruct())
+        fInPaintingWeight = (fInPaintingWeight > 0.0f ? 225.0f + ffxMax(1.0f, 30.0f * fInPaintingWeight) : offsetCode) / 255.0f;
     StoreFrameinterpolationOutput(FfxInt32x2(iPxPos), FfxFloat32x4(fColor, fInPaintingWeight));
 }
 

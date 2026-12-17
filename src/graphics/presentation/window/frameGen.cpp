@@ -1490,6 +1490,7 @@ struct Generator::Impl {
 			}
 		}
 		SetLocal(d);
+		if (output.reconstruct) d.flags |= (1u << 21u);
 		KYTY_FG_CHECK(ffxFrameInterpolationDispatch(&interpolation, &d));
 		TsMark(command, 6);
 		static unsigned logged = 0;

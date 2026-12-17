@@ -19,6 +19,19 @@ class Files(unittest.TestCase):
     def tearDown(self):
         main._ids = self.ids
 
+    def test_present_override(self):
+        old = main.PRESENT_DIR
+        try:
+            main.PRESENT_DIR = self.dir
+            self.assertEqual(main._present_mode("PPSA38500"), "Fifo")
+            self.assertEqual(main._present_mode("PPSA00001"), "Mailbox")
+            main._present_mode_write("PPSA38500", "Mailbox")
+            self.assertEqual(main._present_mode("PPSA38500"), "Mailbox")
+            main._present_mode_write("PPSA38500", "Fifo")
+            self.assertFalse(os.path.exists(os.path.join(self.dir, "PPSA38500")))
+        finally:
+            main.PRESENT_DIR = old
+
     def test_keys_write_keeps_other_lines(self):
         path = os.path.join(self.dir, "env", "PPSA00001")
         os.makedirs(os.path.dirname(path))
