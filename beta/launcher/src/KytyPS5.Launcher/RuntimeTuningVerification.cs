@@ -49,6 +49,11 @@ internal static class RuntimeTuningVerification
               alternate.Environment.GetValueOrDefault("KYTY_PRESENT_TILED_IMPORT") == "0" &&
               alternate.Environment.GetValueOrDefault("KYTY_FRAMEGEN_RECONSTRUCT") == "0", "Per-game Mailbox, VRR, tiled import and reconstruction overrides survive");
         Update(v => { foreach (var k in new[] { "present", "KYTY_VRR", "KYTY_PRESENT_TILED_IMPORT", "KYTY_FRAMEGEN_RECONSTRUCT" }) v.Remove(k); });
+        check(!Build(game).Environment.ContainsKey("KYTYPS5_VICE_SUITE"), "Vice Suite stays off by default");
+        Update(v => v["vice_suite"] = "true");
+        check(Build(game).Environment.GetValueOrDefault("KYTYPS5_VICE_SUITE") == "1" &&
+              !Build(second).Environment.ContainsKey("KYTYPS5_VICE_SUITE"), "Vice Suite is requested only for its saved PPSA38500 profile");
+        Update(v => v.Remove("vice_suite"));
         var defaults = new[] { "1", "0.5,0.10,0.30", "1", "1", "2", "random" };
         check(Matches(Build(game).Environment, defaults), "Legacy PPSA38500 profiles receive the validated correction and APR defaults");
         Update(values =>
