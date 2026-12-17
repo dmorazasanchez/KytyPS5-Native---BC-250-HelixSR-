@@ -19,7 +19,8 @@ struct GraphicContext;
 
 struct SystemOverlayVisualState {
 	bool     active;
-	uint64_t revision;
+	uint64_t revision; // includes the external overlay's picture count
+	bool     external; // KYTY_EXTERNAL_OVERLAY_SHM's picture shows (externalOverlay.h): keep the swapchain
 };
 
 void                     InitializeSplashScreen(const std::filesystem::path& sce_sys);

@@ -1087,8 +1087,11 @@ fi
 # trainer's checks. Both menus read the pad, so the integrated trainer stays out of that launch. Only the emulator gets
 # the loader (LD_PRELOAD on the exec below). The menu goes in after KYTYPS5_VICE_SUITE_DELAY s of play (0-600, default
 # 20) and keeps its settings and logs in the data root's vice-suite folder. The game autosaves what the menu does.
+# The presenter blends the menu's picture itself (KYTY_EXTERNAL_OVERLAY_SHM): no window for gamescope to composite
+# over every frame, no copies through the X server. KYTYPS5_VICE_SUITE_OVERLAY=window: the port's vs-overlay window.
 vice_preload=
-unset VICE_SUITE_ELF VICE_SUITE_DATA VICE_SUITE_OVERLAY VICE_SUITE_DELAY VICE_SUITE_SHM VICE_SUITE_ALLOW_MAIN_SAVE
+unset VICE_SUITE_ELF VICE_SUITE_DATA VICE_SUITE_OVERLAY VICE_SUITE_DELAY VICE_SUITE_SHM VICE_SUITE_ALLOW_MAIN_SAVE \
+      KYTY_EXTERNAL_OVERLAY_SHM
 if [[ "${KYTYPS5_VICE_SUITE:-0}" == 1 ]]; then
     vice_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
     vice_dir="${KYTYPS5_VICE_SUITE_DIR:-${vice_home:-$HOME}/.local/share/vice-suite-kyty}"
@@ -1100,8 +1103,13 @@ if [[ "${KYTYPS5_VICE_SUITE:-0}" == 1 ]]; then
           "$vice_dir" == /* && -f "$vice_dir/vice_suite.elf" && -f "$vice_dir/libvs-kyty.so" ]]; then
         vice_preload="$vice_dir/libvs-kyty.so"
         export VICE_SUITE_ELF="$vice_dir/vice_suite.elf" VICE_SUITE_DATA="$beta_data/vice-suite" VICE_SUITE_DELAY="$vice_delay"
-        if [[ -n "${DISPLAY:-}" && -x "$vice_dir/vs-overlay" ]]; then
-            export VICE_SUITE_OVERLAY="$vice_dir/vs-overlay"
+        export VICE_SUITE_SHM="/dev/shm/vice-suite-overlay-$(id -u)"
+        if [[ "${KYTYPS5_VICE_SUITE_OVERLAY:-kyty}" == window ]]; then
+            if [[ -n "${DISPLAY:-}" && -x "$vice_dir/vs-overlay" ]]; then
+                export VICE_SUITE_OVERLAY="$vice_dir/vs-overlay"
+            fi
+        else
+            export KYTY_EXTERNAL_OVERLAY_SHM="$VICE_SUITE_SHM"
         fi
         if [[ -n "${KYTY_KEROSENE_PROBE_PATH:-}" ]]; then
             unset KYTY_KEROSENE_PROBE_PATH

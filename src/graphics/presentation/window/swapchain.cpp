@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/externalOverlay.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
@@ -416,6 +417,9 @@ private:
 	std::vector<uint64_t>          m_image_acquired_ticks;
 	std::vector<vk::Semaphore>     m_render_complete;
 	std::unique_ptr<SystemOverlay> m_system_overlay;
+	// KYTY_EXTERNAL_OVERLAY_SHM (Vice Suite's menu): prepared at each acquire, drawn when there is a picture.
+	std::unique_ptr<ExternalOverlay> m_external_overlay;
+	bool                             m_external_draw = false;
 	vk::DescriptorSetLayout        m_overlay_descriptors = nullptr;
 	vk::PipelineLayout             m_overlay_layout      = nullptr;
 	vk::Pipeline                   m_detail_pipeline     = nullptr;
@@ -755,6 +759,9 @@ void Swapchain::DestroyOverlayObjects() {
 	if (m_system_overlay != nullptr) {
 		m_system_overlay->ReleaseVulkan();
 	}
+	if (m_external_overlay != nullptr) {
+		m_external_overlay->ReleaseVulkan();
+	}
 	graphics.device.destroyPipeline(m_detail_pipeline, nullptr);
 	m_detail_pipeline = nullptr;
 	graphics.device.destroyPipeline(m_overlay_pipeline, nullptr);
@@ -822,6 +829,7 @@ bool Swapchain::NeedsResize() const {
 }
 
 Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
+	m_external_draw = false;
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
@@ -843,6 +851,12 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eErrorSurfaceLostKHR\n");
 			return Status::SurfaceLost;
 		default: EXIT("vkAcquireNextImageKHR failed: %s\n", vk::to_string(result).c_str());
+	}
+	if (ExternalOverlay::Configured()) {
+		if (m_external_overlay == nullptr) {
+			m_external_overlay = std::make_unique<ExternalOverlay>(m_window.graphic_ctx);
+		}
+		m_external_draw = m_external_overlay->Prepare(scheduler);
 	}
 	return Status::Success;
 }
@@ -1025,7 +1039,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	}
 	const bool blit_source     = source != nullptr && !convert_source;
 	const bool draw_overlay    = overlay.frame != nullptr;
-	const bool draw_attachment = convert_source || draw_overlay || draw_system_overlay;
+	const bool draw_external   = m_external_draw;
+	const bool draw_attachment = convert_source || draw_overlay || draw_external || draw_system_overlay;
 	if (blit_source) {
 		source->Transit(vk_command, vk::ImageLayout::eTransferSrcOptimal,
 		                vk::AccessFlagBits2::eTransferRead);
@@ -1146,12 +1161,19 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		};
 		if (convert_source) {
 			DrawLayer(vk_command, {source, 0, false}, game_rect);
-			if (draw_overlay || draw_system_overlay) {
+			if (draw_overlay || draw_external || draw_system_overlay) {
 				attachment_barrier();
 			}
 		}
 		if (draw_overlay) {
 			DrawLayer(vk_command, overlay, game_rect);
+			if (draw_external || draw_system_overlay) {
+				attachment_barrier();
+			}
+		}
+		if (draw_external) {
+			// Over the whole screen, as the window it replaces was.
+			m_external_overlay->Record(vk_command, m_image_views[m_image_index], m_extent, m_format, m_hdr_active);
 			if (draw_system_overlay) {
 				attachment_barrier();
 			}
@@ -1180,6 +1202,10 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 		           scheduler.GetMasterSemaphore().KnownGpuTick());
 	}
 	m_image_acquired_ticks[m_frame_index] = tick;
+	if (m_external_draw && m_external_overlay != nullptr) {
+		m_external_overlay->Submitted(tick);
+	}
+	m_external_draw = false;
 	return tick;
 }
 
@@ -2246,6 +2272,8 @@ bool Presenter::IsHdrSupported() const noexcept {
 
 bool Presenter::NeedsSystemOverlayRefresh() const noexcept {
 	const auto visual = GetSystemOverlayVisualState();
+	// The external overlay is drawn into every present; it needs one only for a change while the game shows none
+	// (its seq is part of the revision).
 	return visual.active ||
 	       visual.revision != m_impl->presented_overlay_revision.load(std::memory_order_acquire);
 }
@@ -2837,7 +2865,8 @@ void Presenter::MaintainDirect() {
 	constexpr uint32_t kStreak = 30;
 	auto&              impl    = *m_impl;
 	if (impl.direct == nullptr || impl.direct_streak.load(std::memory_order_relaxed) < kStreak ||
-	    KeepSwapchainForDirect() || GetSystemOverlayVisualState().active || PerformanceOverlayEnabled()) {
+	    KeepSwapchainForDirect() || GetSystemOverlayVisualState().active || GetSystemOverlayVisualState().external ||
+	    PerformanceOverlayEnabled()) {
 		return;
 	}
 	Common::LockGuard lock(impl.present_mutex);

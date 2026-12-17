@@ -1423,7 +1423,8 @@ bool VideoOutDriver::Impl::OverlayFrameReady() {
 	}
 	auto&               main    = m_video_out_ctx[1]; // VIDEO_OUT_BUSES[0], the main bus
 	const double        now     = DirectNow();
-	const bool          overlay = Graphics::GetSystemOverlayVisualState().active;
+	const auto          visual  = Graphics::GetSystemOverlayVisualState();
+	const bool          overlay = visual.active || visual.external;
 	uint64_t            serial  = 0;
 	bool                direct  = false;
 	Graphics::ImageInfo info;
@@ -2243,6 +2244,7 @@ static bool DirectBlockedByHost(Graphics::Presenter& presenter) {
 	// pending "dump N" on the control socket): dumps run in ShadowOnFlip, at the Vulkan path's preparation.
 	// Frame generation needs every real frame in the presenter (it can now be switched on in the running game).
 	return !Graphics::NativeGpu::DirectPresentWanted() || Graphics::GetSystemOverlayVisualState().active ||
+	       Graphics::GetSystemOverlayVisualState().external ||
 	       Graphics::PerformanceOverlayEnabled() || presenter.HdrSwapchainEverUsed() ||
 	       NativeUpscaler::FrameGen() != NativeUpscaler::FrameGenMode::Off ||
 	       (NativeUpscaler::LiveFrameGenSession() && NativeUpscaler::FgBusy());
