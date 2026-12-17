@@ -83,7 +83,7 @@ internal static class KytyBridge
         // PPSA38500 only (v0.1.9): "auto" = HelixSR on the game's own PSSR inputs (HLX DLSS, Performance; the selector keeps
         // the TAA inputs when those are not met), "taa" = the v0.1.8 route through the TAA pass inputs. "auto" is never
         // passed on, so other titles see nothing.
-        new("KYTY_NATIVE_PSSR", "PPSA38500 HelixSR inputs (auto = PSSR, taa = v0.1.8 TAA)", "Upscaling", "auto", ["auto","taa"]),
+        new("KYTY_NATIVE_PSSR", "HelixSR inputs", "Upscaling", "auto", ["auto","taa"]),
 
         new("KYTY_BC250_CPU_AFFINITY", "Host CPU affinity", "CPU / Controller", "auto", ["auto","0-3","4-7","0-7"]),
         new("KYTY_BC250_CPU_NICE", "Host CPU nice", "CPU / Controller", "0", ["0","5","10"]),
@@ -723,6 +723,8 @@ internal static class KytyBridge
         var contextPriority = Value("KYTY_NATIVE_GPU_CTX_PRIORITY");
         if (contextPriority is "normal" or "low" or "very_low") env["KYTY_NATIVE_GPU_CTX_PRIORITY"] = contextPriority;
         // Narrow title defaults survive the upstream environment reset. The selector checks the title again.
+        if (titleId == GameRuntimeTuning.TitleId && Value("KYTY_NATIVE_PSSR") == "taa")
+            env["KYTY_NATIVE_PSSR"] = "taa";
         if (titleId is "PPSA12544" or "PPSA36082" && Value("KYTY_NATIVE_GPU_DISPLAY_COPY") is "0" or "1" or "2")
             env["KYTY_NATIVE_GPU_DISPLAY_COPY"] = Value("KYTY_NATIVE_GPU_DISPLAY_COPY");
         if (titleId == "PPSA17599" && Value("KYTY_DIRECT_MEMORY_SHRINK_MB") is "0" or "3072")

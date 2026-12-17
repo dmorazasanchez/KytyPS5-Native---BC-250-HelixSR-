@@ -39,6 +39,10 @@ internal static class RuntimeTuningVerification
 
         static string? Present(KytyBridge.Command c) => c.Arguments.SkipWhile(a => a != "--present-mode").Skip(1).FirstOrDefault();
         check(Present(Build(second)) == "Fifo", "Fresh PPSA38500 launch requests FIFO");
+        Update(v => v["KYTY_NATIVE_PSSR"] = "taa");
+        check(Build(game).Environment.GetValueOrDefault("KYTY_NATIVE_PSSR") == "taa" &&
+              !Build(second).Environment.ContainsKey("KYTY_NATIVE_PSSR"), "The TAA input selection survives upstream cleanup only for its saved profile");
+        Update(v => v.Remove("KYTY_NATIVE_PSSR"));
         Update(v => { v["present"] = "Mailbox"; v["KYTY_VRR"] = "0"; v["KYTY_PRESENT_TILED_IMPORT"] = "0"; v["KYTY_FRAMEGEN_RECONSTRUCT"] = "0"; });
         var alternate = Build(game);
         check(Present(alternate) == "Mailbox" && alternate.Environment.GetValueOrDefault("KYTY_VRR") == "0" &&
