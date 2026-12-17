@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 using Libs::Graphics::NativeGpu::FaultCid;
 using Libs::Graphics::NativeGpu::FaultVmid;
@@ -133,12 +134,62 @@ void TestReservedVmid() {
 	Check(ReservedGfxVmid(0, 1u << 7) == 7 || ReservedGfxVmid(1u << 7, 1u << 7) == 7, "VMID 7");
 }
 
+void TestBareStreamTerminators() {
+	using namespace Libs::Graphics::NativeGpu;
+	// Dec 17. Last continuation entered, then 60 terminators without
+	// continuation IBs. The next head's PFP wait is for 0x272d8.
+	constexpr uint64_t address = 0x400003fd7804ull;
+	constexpr uint32_t first = 160411;
+	constexpr uint32_t blocked = 160472;
+	Check(StreamTrampolineFree(blocked - 1, first), "last unshared trampoline can be published");
+	Check(!StreamTrampolineFree(blocked, first), "old marker blocks both publication and stop");
+	Check(StreamTrampolineFree(blocked, first + 1), "prior occupant consumed exactly");
+	Check(StreamTrampolineFree(kStreamTramps, 0) && !StreamTrampolineFree(kStreamTramps + 1, 0),
+	      "initial fill does not grant another turn");
+
+	std::vector<uint32_t> ib;
+	uint32_t flag = first, done = first;
+	for (unsigned i = 0; i < 4 * kStreamTramps; ++i) {
+		const uint32_t n = flag + 1;
+		ib.clear();
+		AppendStreamHeadProgress(ib, address, n, i != 0);
+		if (i == 0) {
+			Check(ib.empty(), "no extra marker after ordinary continuation");
+		} else {
+			Check(ib == std::vector<uint32_t> {0xc0033700, 0x40000500, 0x03fd7804, 0x4000, flag},
+			      "PFP marks only previous bare terminator, at done not flag");
+			// Only the GPU executing this packet advances done. The CPU
+			// cannot credit a head just because it submitted it.
+			done = ib.back();
+		}
+		Check(StreamTrampolineFree(n, done), "repeated bare closes can publish before head wait");
+		Check(!StreamTrampolineFree(n + kStreamTramps, done), "current trampoline still owned");
+		flag = n; // publish bare close, no continuation marker
+	}
+	ib.clear();
+	AppendStreamDone(ib, address, flag + 1);
+	Check(ib.back() == flag + 1, "next real continuation still marks its own entry");
+
+	// Each break that ends a chain bare is reported under its own name; chunks and skips are not breaks.
+	Check(StreamCloseOf(StreamContAction::BreakInFence) == StreamClose::InFence, "in-fence break named");
+	Check(StreamCloseOf(StreamContAction::BreakVa) == StreamClose::Va, "va break named");
+	Check(StreamCloseOf(StreamContAction::BreakAge) == StreamClose::Age, "age break named");
+	Check(StreamCloseOf(StreamContAction::BreakHandles) == StreamClose::Handles, "handles break named");
+	Check(StreamCloseOf(StreamContAction::NormalChunk) == StreamClose::Other &&
+	          StreamCloseOf(StreamContAction::EmitClosingChunk) == StreamClose::Other &&
+	          StreamCloseOf(StreamContAction::Skip) == StreamClose::Other,
+	      "chunks are not bare closes");
+	Check(std::string(kStreamCloseNames[static_cast<size_t>(StreamClose::BlockingWait)]) == "blocking-wait" &&
+	          std::string(kStreamCloseNames[static_cast<size_t>(StreamClose::Va)]) == "va",
+	      "names line up with the enum");
+}
+
 void TestEmptyStreamClosePreservesWatchParkAndTrampolines() {
 	using Libs::Graphics::NativeGpu::DecideStreamContFlush;
 	using Libs::Graphics::NativeGpu::StreamContAction;
 	using Libs::Graphics::NativeGpu::StreamContInputs;
 
-	constexpr uint32_t kStreamTramps = 60;
+	using Libs::Graphics::NativeGpu::StreamTrampolineFree;
 	uint32_t           flag          = 0;
 	uint32_t           done          = 0;
 
@@ -152,23 +203,15 @@ void TestEmptyStreamClosePreservesWatchParkAndTrampolines() {
 
 	// Simulate 65 consecutive streams that each end with an empty closing flush (> kStreamTramps).
 	for (uint32_t i = 0; i < 65; i++) {
-		const uint32_t n = ++flag; // StreamState::Head wait
-		// EmitClosingChunk executes AppendStreamDoneLocked(n) + PublishStreamLocked(n, va, len).
-		if (DecideStreamContFlush(StreamContInputs {true, true, false, false, false, false}) == StreamContAction::EmitClosingChunk) {
-			done = n;
-		}
-		if (n > kStreamTramps) {
-			Check(static_cast<int32_t>(done - (n - kStreamTramps)) >= 0, "trampoline ring never stalls on empty closes");
-		}
+		const uint32_t n = flag + 1;
+		Check(StreamTrampolineFree(n, done), "can publish before the closing IB runs");
+		flag = n;
+		if (close_act == StreamContAction::EmitClosingChunk) done = n;
 	}
 
-	// Open the next stream and simulate a 601 ms CPU-side pause on steammachine (t_gfx_ms = 2000, gfx_ms = 600).
-	const uint32_t next_n      = ++flag;
-	const bool     stream_open = true;
-	// CP has entered the head wait (done == flag - 1 if previous close skipped AppendStreamDone, or done == flag if CP caught up).
-	// Specifically, at the head of the new stream, CP writes done = next_n on entering the first chunk; wait is for next_n:
-	// With EmitClosingChunk on the previous stream, done == next_n - 1 before head, and after head's AppendStreamDone done == flag.
-	done = next_n;
+	// The next head waits for flag + 1. Neither word advances until the
+	// CPU publishes that continuation and the PFP subsequently enters it.
+	const bool stream_open = true;
 	WatchConfig c;
 	c.t_gfx_ms  = 2000;
 	c.gfx_ms    = 600.0;
@@ -210,6 +253,7 @@ int main() {
 	TestStreamPark();
 	TestFaultAndReset();
 	TestReservedVmid();
+	TestBareStreamTerminators();
 	TestEmptyStreamClosePreservesWatchParkAndTrampolines();
 	std::fprintf(stderr, "NativeGpuWatchTests: all passed\n");
 	return 0;
