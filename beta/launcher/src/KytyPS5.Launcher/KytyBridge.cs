@@ -29,6 +29,9 @@ internal static class KytyBridge
         new("resolution", "Display / window resolution", "Display", "2560x1440", ["1920x1080","2560x1440","3840x2160","1280x720"]),
         new("fullscreen", "Borderless fullscreen", "Display", "1", ["1","0"], Boolean:true),
         new("hdr", "HDR10 when available", "Display", "auto", ["auto","1","0"]),
+        new("KYTY_VRR", "VRR pacing (auto follows Gamescope)", "Display", "auto", ["auto","0","1"]),
+        new("KYTY_PRESENT_TILED_IMPORT", "Native tiled display import", "Display", "auto", ["auto","0","1"]),
+        new("KYTY_FRAMEGEN_RECONSTRUCT", "PPSA38500 1440p FG edge reconstruction", "Display", "auto", ["auto","0","1"]),
         new("present", "Vulkan present mode", "Display", "Fifo", ["Fifo","Mailbox","Immediate"], "--present-mode"),
         new("vblank", "PS5 virtual refresh (Hz)", "Display", "60", ["30","60","120"], "--vblank-frequency"),
         new("KYTY_FLIP_RATE", "Guest flip divider", "Developer", "auto", ["auto","0","1","2"]),
@@ -724,7 +727,7 @@ internal static class KytyBridge
             env["KYTY_NATIVE_GPU_DISPLAY_COPY"] = Value("KYTY_NATIVE_GPU_DISPLAY_COPY");
         if (titleId == "PPSA17599" && Value("KYTY_DIRECT_MEMORY_SHRINK_MB") is "0" or "3072")
             env["KYTY_DIRECT_MEMORY_SHRINK_MB"] = Value("KYTY_DIRECT_MEMORY_SHRINK_MB");
-        foreach (var key in new[] { "KYTY_PRESENT_TILED_IMPORT", "KYTY_PRESENT_IMPORT_GTT", "KYTY_LIVE_RENDER_SCALE_SYNC", "KYTY_ZAR_DONTNEED" })
+        foreach (var key in new[] { "KYTY_VRR", "KYTY_FRAMEGEN_RECONSTRUCT", "KYTY_PRESENT_TILED_IMPORT", "KYTY_PRESENT_IMPORT_GTT", "KYTY_LIVE_RENDER_SCALE_SYNC", "KYTY_ZAR_DONTNEED" })
             if (Value(key) is "0" or "1") env[key] = Value(key);
         if (Value("KYTY_PRESENT_DCC_IMPORT") is "0" or "1" or "2")
             env["KYTY_PRESENT_DCC_IMPORT"] = Value("KYTY_PRESENT_DCC_IMPORT");

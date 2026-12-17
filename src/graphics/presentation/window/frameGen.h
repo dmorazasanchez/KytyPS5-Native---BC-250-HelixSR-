@@ -34,6 +34,7 @@ struct Target {
 	vk::ImageUsageFlags usage {};
 	uint64_t            guides = 0; // a real frame: the boundary whose guides are its own (0: unknown, the newest)
 	bool                linear = false; // normalized linear SDR input to optical flow and interpolation
+	bool                reconstruct = false; // generated RGBA8 output carries FI offsets in alpha
 };
 
 class Generator final {

@@ -33,6 +33,20 @@ FFX_STATIC const FfxFloat32 FFX_FRAMEINTERPOLATION_FLT_MIN = 1.175494351e-38f;
 
 FFX_STATIC const FfxFloat32 fReconstructedDepthBilinearWeightThreshold = FFX_FRAMEINTERPOLATION_EPSILON;
 
+// Only enabled for fixed 1440p -> 2160p RGBA8. Carry a validated current-frame
+// offset through the otherwise unused final alpha, without a new full-screen UAV.
+// Codes 0..224 = alternating X/Y in quarter 4K pixels, 225 = invalid, 226..255 =
+// positive hole weights. Final writes mark strong HUD with 254 and reject with 255.
+FfxBoolean KytyReconstruct()
+{
+    return (GetDispatchFlags() & (1u << 21u)) != 0u;
+}
+
+FfxFloat32 KytyHoleWeight(FfxFloat32 alpha)
+{
+    return KytyReconstruct() ? ffxSaturate((alpha * 255.0f - 225.0f) / 30.0f) : alpha;
+}
+
 FfxFloat32 RGBToLuma(FfxFloat32x3 fLinearRgb)
 {
     return dot(fLinearRgb, FfxFloat32x3(0.2126f, 0.7152f, 0.0722f));

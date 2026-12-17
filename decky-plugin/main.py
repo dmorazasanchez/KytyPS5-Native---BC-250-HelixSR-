@@ -859,14 +859,19 @@ def _addcont_write(tid, entry):
     os.lchown(path, *_ids())
 
 
+def _present_default(tid):
+    return "Fifo" if tid == "PPSA38500" else PRESENT_MODES[0]
+
+
 def _present_mode(tid):
     """The game's present mode: the word in its file when the launch wrapper takes it, else the default."""
+    default = _present_default(tid)
     try:
         with open(os.path.join(PRESENT_DIR, tid)) as f:
             word = "".join(f.readline().split())
     except OSError:
-        return PRESENT_MODES[0]
-    return word if word in PRESENT_MODES + ("Immediate",) else PRESENT_MODES[0]
+        return default
+    return word if word in PRESENT_MODES + ("Immediate",) else default
 
 
 def _vblank_read(path):
@@ -1209,7 +1214,7 @@ def _launch_settings(tid, version):
 def _present_mode_write(tid, mode):
     """The file the wrapper reads; none for the default."""
     path = os.path.join(PRESENT_DIR, tid)
-    if mode == PRESENT_MODES[0]:
+    if mode == _present_default(tid):
         if os.path.lexists(path):
             os.remove(path)
         return

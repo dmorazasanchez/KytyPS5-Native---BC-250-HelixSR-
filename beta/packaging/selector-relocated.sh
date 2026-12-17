@@ -107,6 +107,8 @@ case "$up_output" in
 esac
 up_fg="${KYTY_FRAMEGEN:-}"; case "$up_fg" in off|fsr3|fsr3_dynamic|auto) ;; *) up_fg= ;; esac
 case "$up_kind" in auto|game|hlx_fsr4|hlx_fsr4_full|hlx_dlss_e) ;; *) up_kind=game ;; esac
+fg_reconstruct="${KYTY_FRAMEGEN_RECONSTRUCT:-1}"
+unset KYTY_FRAMEGEN_RECONSTRUCT
 gta_fg_lines="${KYTY_FRAMEGEN_LIVE_LINES:-}"
 unset KYTY_FRAMEGEN_LIVE_LINES KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT
 gta_live_requested="${KYTY_GTA_LIVE_RENDER:-1}"
@@ -511,7 +513,8 @@ PYJITTER
             export KYTY_FRAMEGEN_LIVE=1
             case "${up_output:-2160}/$gta_fg_lines" in
                 2160/2160|2160/1440|1440/1440|1440/1080|1080/1080) export KYTY_FRAMEGEN_LIVE_LINES="$gta_fg_lines" ;;
-                2160/|1440/|1080/) ;;
+                2160/) if [[ "$up_fg" == fsr3 ]]; then export KYTY_FRAMEGEN_LIVE_LINES=1440; fi ;;
+                1440/|1080/) ;;
                 *) echo "[Kyty launcher] Unsupported FG height for ${up_output:-2160}p output. Frame generation left off." >&2
                    up_fg=off ;;
             esac
@@ -539,7 +542,7 @@ PYJITTER
         # needs what the loader's install gate checks (src/loader/gtaPssrInstall.h): HLX DLSS, Performance (1080p ->
         # 4K), no output override, the 12800 MiB budget, and native FG off or FSR 3 (fixed 2x on the PSSR route).
         # Anything else keeps the TAA route for this launch. In a live PSSR session, the PS menu switches fixed 2x FG
-        # (HUD-less, interpolated at 2160p full output by default or 1440p, independent of the render size and upscaler),
+        # (HUD-less, interpolated at 1440p by default or 2160p full output, independent of the render size and upscaler),
         # internal render size (1080/1296/1440), and HLX DLSS <-> HLX FSR 4 (via the separate KHL2 exposure helper) for
         # the running session without modifying saved launcher defaults.
         gta_inputs="${candidate_overrides[KYTY_NATIVE_PSSR]:-auto}"
@@ -561,9 +564,6 @@ PYJITTER
                 export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
                 if [[ "$pssr_live" == 1 ]]; then
                     export KYTY_PSSR_LIVE=1 KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_LIVE=1
-                    if [[ "$up_fg" == fsr3 && -z "$gta_fg_lines" ]]; then
-                        export KYTY_FRAMEGEN_LIVE_LINES=1440
-                    fi
                 else
                     unset KYTY_PSSR_LIVE
                     if [[ "$up_fg" == fsr3 ]]; then
@@ -585,6 +585,10 @@ PYJITTER
         # Validated BC-250 v0.1.9 PPSA38500 performance defaults (dmoraza backend/preset, non-safe/non-audit).
         # Every switch stays user-overridable and fails closed on stock kernels (WinMap / LiveVmFlush).
         if [[ "$runtime_backend" == dmoraza && "$runtime_preset" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && "${KYTYPS5_UPSTREAM_AUDIT:-0}" != 1 ]]; then
+            # Match the tested FIFO run: follow Gamescope VRR unless explicitly overridden.
+            # Leave DCC opt-in and retain direct detile as the import fallback.
+            export KYTY_PRESENT_TILED_IMPORT=1
+            if [[ "$fg_reconstruct" == 1 ]]; then export KYTY_FRAMEGEN_RECONSTRUCT=1; fi
             export KYTY_VRR_ANCHOR="${candidate_overrides[KYTY_VRR_ANCHOR]:-1}"
             export KYTY_FG_VRR_EARLY_REAL="${candidate_overrides[KYTY_FG_VRR_EARLY_REAL]:-1}"
             export KYTY_PRESENT_DIRECT_DETILE="${candidate_overrides[KYTY_PRESENT_DIRECT_DETILE]:-1}"
@@ -1124,9 +1128,19 @@ if [[ "${KYTYPS5_UPSTREAM_AUDIT:-0}" == 1 || "${KYTY_NATIVE_GPU_LABEL_AHEAD:-0}"
 fi
 # Only request RADV modifiers in a process explicitly testing DCC.
 if [[ "${KYTYPS5_SAFE_LAUNCH:-0}" == 1 || "${KYTYPS5_UPSTREAM_AUDIT:-0}" == 1 || "${KYTY_NATIVE_GPU_LABEL_AHEAD:-0}" == 1 ]]; then
-    unset KYTY_PRESENT_TILED_IMPORT KYTY_PRESENT_DCC_IMPORT KYTY_PRESENT_DCC_COMPARE KYTY_PRESENT_IMPORT_GTT
+    unset KYTY_FRAMEGEN_RECONSTRUCT KYTY_PRESENT_TILED_IMPORT KYTY_PRESENT_DCC_IMPORT KYTY_PRESENT_DCC_COMPARE KYTY_PRESENT_IMPORT_GTT
 elif [[ "${KYTY_PRESENT_DCC_IMPORT:-0}" == [12] || "${KYTY_PRESENT_DCC_COMPARE:-0}" =~ ^[1-9][0-9]*$ ]]; then
     export RADV_BC250_KYTY_DCC_IMPORT="${RADV_BC250_KYTY_DCC_IMPORT:-1}"
+fi
+# Direct --runtime launches can omit the launcher's per-game mode.
+if [[ "$content_title" == PPSA38500 && -n "$archive_game" && ( "$selected" == "$gta_binary" || "$selected" == "$upstream" ) ]]; then
+    has_present=0
+    for arg in "$@"; do
+        case "$arg" in --present-mode|--present-mode=*) has_present=1 ;; esac
+    done
+    if [[ "$has_present" == 0 ]]; then set -- "$@" --present-mode Fifo; fi
+    printf '[PPSA38500] VRR pacing=%s tiled=%s DCC=%s FG reconstruction=%s\n' \
+        "${KYTY_VRR:-auto}" "${KYTY_PRESENT_TILED_IMPORT:-0}" "${KYTY_PRESENT_DCC_IMPORT:-0}" "${KYTY_FRAMEGEN_RECONSTRUCT:-0}" >&2
 fi
 # Report the delivered settings for launcher diagnostics. Driver activation is logged by the core.
 while IFS= read -r name; do

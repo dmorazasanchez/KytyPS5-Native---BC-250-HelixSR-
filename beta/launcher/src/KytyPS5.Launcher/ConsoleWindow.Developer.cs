@@ -16,7 +16,7 @@ internal sealed partial class ConsoleWindow
         ("Native rendering", ["gpu", "tessellation", "KYTY_DEMONS_SCREAM_ASSERT_RECOVERY", "KYTY_NATIVE_GPU_SKIP_PS", "KYTY_NATIVE_GPU_ACB_CUS_PER_SH", "KYTY_NATIVE_GPU_TRANSLATE_FAST"]),
         ("Temporal reconstruction", []),
         ("Frame generation", []),
-        ("Presentation and frame pacing", ["present", "vblank", "KYTY_FLIP_RATE", "KYTY_VBLANK_LEAD_MS", "nosplash"]),
+        ("Presentation and frame pacing", ["present", "KYTY_VRR", "KYTY_PRESENT_TILED_IMPORT", "KYTY_FRAMEGEN_RECONSTRUCT", "vblank", "KYTY_FLIP_RATE", "KYTY_VBLANK_LEAD_MS", "nosplash"]),
         ("Diagnostics", ["overlay", "validation", "shaderValidate", "gpuAssist", "shaderlog", "printf", "commandDump", "debugDump"]),
     ];
 

@@ -108,6 +108,23 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines()) if k.startswith("KYTY_")}
 
+    def test_title_presentation(self):
+        for inputs in ("auto", "taa"):
+            opts = {PSSR: inputs, "KYTY_FRAMEGEN": "fsr3"}
+            base = self.select_gta(opts)
+            self.assertEqual(base.get("KYTY_FRAMEGEN_LIVE_LINES"), "1440")
+            self.assertEqual(base.get("KYTY_PRESENT_TILED_IMPORT"), "1")
+            self.assertEqual(base.get("KYTY_FRAMEGEN_RECONSTRUCT"), "1")
+            self.assertEqual(base.get("KYTY_PRESENT_DCC_IMPORT", "0"), "0")
+            self.assertNotIn("KYTY_VRR", base)
+            for vrr in ("0", "1"):
+                alt = self.select_gta(dict(opts, KYTY_VRR=vrr, KYTY_PRESENT_TILED_IMPORT="0",
+                                           KYTY_FRAMEGEN_LIVE_LINES="2160", KYTY_FRAMEGEN_RECONSTRUCT="0"))
+                self.assertEqual(alt.get("KYTY_VRR"), vrr)
+                self.assertEqual(alt.get("KYTY_PRESENT_TILED_IMPORT"), "0")
+                self.assertEqual(alt.get("KYTY_FRAMEGEN_LIVE_LINES"), "2160")
+                self.assertNotIn("KYTY_FRAMEGEN_RECONSTRUCT", alt)
+
     def test_pssr_import_is_independent(self):
         options = {"KYTY_PRESENT_DCC_IMPORT":"1", "KYTY_PRESENT_IMPORT_GTT":"1",
                    "KYTY_ZAR_DONTNEED":"0", "KYTY_LIVE_RENDER_SCALE_SYNC":"0"}
@@ -251,7 +268,7 @@ class HelixImageSelectorTest(unittest.TestCase):
                     self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE"), "1")
                     self.assertIn(f"-{output}p", got["KYTY_RENDER_PRESET_PATCH"])
                     self.assertEqual(got.get("KYTY_FRAMEGEN"), "fsr3" if not lines or lines in allowed else "off")
-                    self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE_LINES"), lines if lines in allowed else None)
+                    self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE_LINES"), lines if lines in allowed else ("1440" if not lines and output == "2160" else None))
                     self.assertNotIn("KYTY_FRAMEGEN_WORKING_HEIGHT", got)
                     self.assertNotIn("KYTY_FRAMEGEN_GUIDE_HEIGHT", got)
                     self.assertEqual(got.get("KYTY_FRAMEGEN_REQUIRE_HUDLESS"), "1")
