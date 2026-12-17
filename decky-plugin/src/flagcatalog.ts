@@ -96,6 +96,18 @@ export const FLAG_TABS: FlagTab[] = [
         ],
       },
       {
+        title: "Native presentation",
+        flags: [
+          f("KYTY_PRESENT_TILED_IMPORT", "Import tiled buffers", "Off", "Read eligible display buffers directly at the end of the frame. Falls back to detiling."),
+          f("KYTY_PRESENT_DCC_IMPORT", "Import DCC buffers", "Off", "Requires patched BC-250 RADV. Keeps a fresh plain copy for fallback.", [
+            ["0", "Off"], ["1", "Show import"], ["2", "Bind only"],
+          ]),
+          f("KYTY_PRESENT_DCC_COMPARE", "Compare DCC pixels", "Off", "Show the plain copy and compare with the imported pixels every N flips.", nums("0","1","60","600")),
+          f("KYTY_PRESENT_IMPORT_GTT", "Import buffers in GTT", "Off", "Use system memory for presentation imports. Direct scan-out still uses VRAM."),
+          f("KYTY_LIVE_RENDER_SCALE_SYNC", "Reset at frame check", "On", "PPSA38500 live resize waits for the render thread. Off uses the legacy reset."),
+        ],
+      },
+      {
         title: "Command stream",
         flags: [
           f("KYTY_NATIVE_GPU_TYPED_BASES", "Keep indirect draw bases", "On", "Indirect draws keep the game's bases; off gives superkeka's form"),
@@ -137,6 +149,7 @@ export const FLAG_TABS: FlagTab[] = [
           f("KYTY_AMPR_SINGLE_POLLER", "Single poller", "Off", "One waiting worker polls, the others sleep"),
           f("KYTY_AMPR_OWNER_LOOKUP", "Resolve buffer owners", "Off", "Map commands are matched to the command buffer that owns the buffer"),
           f("KYTY_APR_DIRECT", "Direct reads", "Off", "Game data read with O_DIRECT, bypassing the page cache"),
+          f("KYTY_ZAR_DONTNEED", "Drop archive cache", "On", "Ask Linux to release cached pages every 64 MiB read from archives of at least 256 MiB."),
           f("KYTY_APR_LOOKAHEAD", "Read look-ahead", "2", "More game-data reads in flight at once, so slow storage overlaps them. 2 cut SAROS's startup slow frames by about 20 % from a USB drive; other titles not checked", [
             ["1", "Past completion writes"],
             ["2", "Also next submissions"],
@@ -257,7 +270,7 @@ export const FLAG_TABS: FlagTab[] = [
       {
         title: "HLX helper",
         flags: [
-          f("KYTY_HLX_SKIP_GUARD", "Skip list: drop stale lines", "Off", "HLX FSR 4 leaves out a shader set for good once a game ended while that set was being built (HelixSR's HLX_FSR_skip.txt); a slower set then runs (GTA VI: 10.4 instead of 5.0 ms a frame). On: at the game's start, lines written under another vkd3d-proton (d3d12core.dll) than the one in use are dropped, the file kept as a backup first (every backup kept); lines for the one in use stay. Nothing changes while an HLX helper runs"),
+          f("KYTY_HLX_SKIP_GUARD", "Skip list: drop stale lines", "Off", "HLX FSR 4 leaves out a shader set for good once a game ended while that set was being built (HelixSR's HLX_FSR_skip.txt); a slower set then runs (PPSA38500: 10.4 instead of 5.0 ms a frame). On: at the game's start, lines written under another vkd3d-proton (d3d12core.dll) than the one in use are dropped, the file kept as a backup first (every backup kept); lines for the one in use stay. Nothing changes while an HLX helper runs"),
           f("KYTY_HLX_SKIP_RETRY", "Skip list: one more try", "Off", "Retry a same-runtime FSR4 shader tier once; keep backups, retain repeated failures, and never edit the list while a helper is active."),
         ],
       },

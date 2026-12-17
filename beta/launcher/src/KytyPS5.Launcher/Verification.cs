@@ -79,6 +79,20 @@ internal static class Verification
             Check(loaded["fg_mode"] == "adaptive" && loaded["futureKey"] == "keep" && loaded["upscaler"] == "hlx_fsr4", "Global inheritance, per-game overrides and unknown values");
             Check(KytyBridge.ProfileFile(game.TitleId, eboot) != KytyBridge.ProfileFile(game.TitleId, Path.Combine(root, "other/eboot.bin")), "Separate profiles for separate installs");
             Directory.CreateDirectory(Path.Combine(testBundle, "title-defaults"));
+            foreach (var (id, name, setting) in new[] {
+                ("PPSA12544", "KYTY_NATIVE_GPU_DISPLAY_COPY", "1"),
+                ("PPSA36082", "KYTY_NATIVE_GPU_DISPLAY_COPY", "1"),
+                ("PPSA17599", "KYTY_DIRECT_MEMORY_SHRINK_MB", "3072") })
+            {
+                var defaultsFile = Path.Combine(testBundle, "title-defaults", id + ".json");
+                File.WriteAllText(defaultsFile, System.Text.Json.JsonSerializer.Serialize(new {
+                    env = new Dictionary<string, string> { [name] = setting, ["KYTY_PRESENT_DCC_IMPORT"] = "2" }
+                }));
+                var flags = KytyBridge.Build(eboot, id).Environment;
+                Check(flags.GetValueOrDefault(name) == setting && flags.GetValueOrDefault("KYTY_PRESENT_DCC_IMPORT") == "2",
+                    "Display and memory settings pass through the launcher for " + id);
+                File.Delete(defaultsFile);
+            }
             var titleDefaults = Path.Combine(testBundle, "title-defaults", game.TitleId + ".json");
             File.WriteAllText(titleDefaults, """{"framegen":"fsr3","upscale_preset":"performance","upscaler":"game"}""");
             var layered = KytyBridge.Load(game.TitleId, eboot);
@@ -289,14 +303,14 @@ internal static class Verification
                   Math.Abs(recGfx["lod_scale"] - 0.85) < 1e-3,
                 "Recover Last Known Working restores the last verified snapshot");
 
-            // Conflict detection: GTA VI shared 0xa727e9 No Bloom / No lens flare + No Motion Blur
-            var gtaPatch = Path.Combine(root, "gta6_vipatch.json");
+            // Conflict detection: PPSA38500 shared 0xa727e9 No Bloom / No lens flare + No Motion Blur
+            var gtaPatch = Path.Combine(root, "PPSA38500_vipatch.json");
             File.WriteAllText(gtaPatch, """{"id":"PPSA38500","version":"01.002.001","source_base":"0x400000","mods":[{"name":"No Bloom","enabled":true,"memory":[{"offset":"0xe727e9","on":"9090"}]},{"name":"No lens flare","enabled":true,"memory":[{"offset":"0xe727e9","on":"9090"}]},{"name":"No Motion Blur","enabled":true,"memory":[{"offset":"0x3cec0ef","on":"9090"}]}]}""");
             var gtaConflicts = GameGraphicsSettings.DetectConflicts(gtaProfile, gtaPatch);
             Check(gtaConflicts.Summary.Contains("0xa727e9") &&
                   gtaConflicts.SettingConflicts.ContainsKey("motion_blur") &&
                   gtaConflicts.SettingConflicts.ContainsKey("motion_blur_scale"),
-                "Conflict detector flags GTA VI shared 0xa727e9 No Bloom/No lens flare and No Motion Blur overlap");
+                "Conflict detector flags PPSA38500 shared 0xa727e9 No Bloom/No lens flare and No Motion Blur overlap");
 
             var gfxCmd = KytyBridge.Build(eboot, game.TitleId);
             Check(gfxCmd.Environment.TryGetValue("KYTYPS5_GRAPHICS_SETTINGS", out var gfxEnvPath) &&
@@ -341,7 +355,7 @@ internal static class Verification
             }
             Check(ZswapShrinker.Resolve("auto", "PPSA26344") is { Desired: "Y", Provisional: false }, "Auto enables shrinker for Ghost of Yotei");
             Check(ZswapShrinker.Resolve("auto", "PPSA01341") is { Desired: "Y", Provisional: true }, "Auto enables shrinker (provisional) for Demon's Souls");
-            Check(ZswapShrinker.Resolve("auto", "PPSA38500") is { Desired: "N", Provisional: false }, "Auto disables shrinker for GTA VI");
+            Check(ZswapShrinker.Resolve("auto", "PPSA38500") is { Desired: "N", Provisional: false }, "Auto disables shrinker for PPSA38500");
             Check(ZswapShrinker.Resolve("auto", "PPSA21567") is { Desired: "unchanged", Provisional: false }, "Auto leaves host policy unchanged for other titles");
             Check(ZswapShrinker.Resolve("enabled", "PPSA38500").Desired == "Y" && ZswapShrinker.Resolve("disabled", "PPSA26344").Desired == "N",
                 "Explicit Enabled/Disabled overrides Auto per-title policy");

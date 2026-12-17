@@ -167,7 +167,7 @@ internal sealed partial class ConsoleWindow
             _settingsGame is { } game && !GameRuntimeTuning.SupportsExecutable(game, UpscalerProfiles.Get(game.Path)?.Profile,
                 ImplementationSettings.BundleRoot))
         {
-            status = "Requires a verified GTA VI executable";
+            status = "Requires a verified PPSA38500 executable";
             supported = false;
         }
         var variable = flag.RuntimeVariable(backend);

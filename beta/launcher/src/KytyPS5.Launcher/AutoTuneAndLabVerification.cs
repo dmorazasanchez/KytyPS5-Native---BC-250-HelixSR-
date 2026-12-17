@@ -20,7 +20,7 @@ internal static class AutoTuneAndLabVerification
             Directory.CreateDirectory(gtaDir);
             var gtaEboot = Path.Combine(gtaDir, "eboot.bin");
             File.WriteAllText(gtaEboot, "stub");
-            var gtavi = new Game("Grand Theft Auto VI", "PPSA38500", "01.000.000", gtaEboot, null, null);
+            var gtavi = new Game("PPSA38500", "PPSA38500", "01.000.000", gtaEboot, null, null);
 
             // 1. Refuse insufficient samples (never invent settings)
             var shortCsv = Path.Combine(labState, "short.csv");
@@ -69,7 +69,7 @@ internal static class AutoTuneAndLabVerification
                   yoteiRec.ProposedChanges.Any(c => c.Key == "KYTY_AMM_DEMOTE" && c.ProposedValue == "1"),
                 "AutoTune recommends conservative BC-250 memory, FG, 1440p, 1-tier preset step-down, and AMM/VA fixes from measured evidence");
 
-            // 3. GTA VI zswap shrinker safeguard & locked 29.94 FPS (NTSC 30Hz) no-false-downgrade check
+            // 3. PPSA38500 zswap shrinker safeguard & locked 29.94 FPS (NTSC 30Hz) no-false-downgrade check
             var locked30Lines = new List<string>
             {
                 "t_s,rendered_fps,displayed_fps,fg_pct,p50_ms,p95_ms,p99_ms,worst_ms,cpu_mhz,gpu_mhz,apu_c,gpu_w,vram_mib,gtt_mib,ram_used_mib,mem_stall_pct,gpu_wait_ms_s,va_wait_ms_s,archive_io_ms_s,hlx_gpu_ms,fg_gpu_ms",
@@ -91,7 +91,7 @@ internal static class AutoTuneAndLabVerification
             check(gtaRec.ProposedChanges.Any(c => c.Key == "zswap_shrinker" && c.ProposedValue == "auto") &&
                   !gtaRec.ProposedChanges.Any(c => c.Key == "upscale_preset") &&
                   hlxChange is not null && hlxChange.Evidence.Contains("6.25 ms", StringComparison.Ordinal),
-                "AutoTune enforces GTA VI zswap safeguard even below 12.8 GiB, avoids false downgrade at 29.94 FPS, and formats Helix ms accurately");
+                "AutoTune enforces PPSA38500 zswap safeguard even below 12.8 GiB, avoids false downgrade at 29.94 FPS, and formats Helix ms accurately");
 
             // 3b. ASTRO BOT fixed-4K template guard: never recommend 1440p upscale_output on PPSA21567
             var astroDir = Path.Combine(root, "astro-test");

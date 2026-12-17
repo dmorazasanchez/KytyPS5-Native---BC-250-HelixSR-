@@ -223,6 +223,14 @@ struct DirectSlot {
 	uint32_t height  = 0;
 	uint64_t address = 0; // the carved range, released at unregistration (size 0: not carved)
 	uint64_t size    = 0;
+	// Ranges carved for the presenter's imports (KYTY_PRESENT_TILED_IMPORT / KYTY_PRESENT_DCC_IMPORT: the pixels and
+	// the registered metadata), released at unregistration as well, so a larger buffer registered later over the same
+	// memory may replace their carves (GemBacking::CarveGuestRange). Size 0: none.
+	struct Range {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+	};
+	std::array<Range, 2> import_carves {};
 };
 
 // On the PS5 the display engine reads a buffer from the vblank that shows it until the vblank that
@@ -778,6 +786,11 @@ static void ReleaseDirectSlots(Graphics::DirectPresenter* direct, std::span<cons
 		}
 		if (slot.size != 0) {
 			Graphics::NativeGpu::ShadowReleaseDisplayBuffer(slot.address, slot.size);
+		}
+		for (const auto& r: slot.import_carves) {
+			if (r.size != 0) {
+				Graphics::NativeGpu::ShadowReleaseDisplayBuffer(r.address, r.size);
+			}
 		}
 	}
 }
@@ -1817,7 +1830,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 	auto request = std::find_if(m_requests.begin(), m_requests.end(),
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
-		request->state = RequestState::Ready;
+		request->state      = RequestState::Ready;
 		VrrChangedLocked();
 		m_mutex.Unlock();
 		return;
@@ -2292,8 +2305,8 @@ bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {
 		m_cpu_requests.erase(std::find_if(m_cpu_requests.begin(), m_cpu_requests.end(),
 		                                  [request_id](const auto& o) { return o.id == request_id; }));
 	}
-	it->state  = RequestState::Ready;
-	it->direct = true;
+	it->state      = RequestState::Ready;
+	it->direct     = true;
 	it->frame  = nullptr;
 	it->pixmap = slot.pixmap;
 	VrrChangedLocked();
@@ -2995,6 +3008,56 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 			direct_slots[static_cast<size_t>(i)] =
 			    MakeDirectSlot(*direct, DriverState().GetPresenter(), bus, group, registrations[static_cast<size_t>(i)], index,
 			                   std::atomic_ref<uint64_t>(ctx->labels[index]).load(std::memory_order_acquire));
+		}
+	}
+
+	// KYTY_PRESENT_TILED_IMPORT: the buffers direct presentation did not carve, carved for the presenter's tiled import
+	// (a 4-byte render-target layout without DCC, as the import takes). Before the port's lock, as above. The carve stays
+	// when the buffer is unregistered and is reused if the range comes back (GemBacking keeps it; the VRAM budget
+	// bounds the carves together).
+	const bool tiled_carve = Graphics::NativeGpu::TiledImportCarveWanted();
+	const bool dcc_carve   = Graphics::NativeGpu::DccCompareCarveWanted(); // KYTY_PRESENT_DCC_COMPARE (test)
+	if (!headset && (tiled_carve || dcc_carve)) {
+		for (int i = 0; i < buffer_num; i++) {
+			if (direct_slots[static_cast<size_t>(i)].size != 0) {
+				continue;
+			}
+			const auto& reg  = registrations[static_cast<size_t>(i)];
+			const auto  info = group.ImageInfo(reg);
+			// DCC is judged from the registration itself: ImageInfo no longer carries it when the buffer gets a native plain
+			// copy (AddNativeDisplayCopy), and such a buffer is presented from that copy, never imported.
+			const bool  dcc  = info.HasMetadata() || reg.metadata_address != 0 ||
+			                  group.category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED;
+			const char* why  = info.tile_mode != Graphics::Prospero::TileMode::kRenderTarget || info.bytes_per_block != 4
+			                       ? "not a 4-byte render-target layout"
+			                   : dcc && !dcc_carve ? "compressed (DCC)"
+			                   : !dcc && !tiled_carve ? "no DCC (KYTY_PRESENT_DCC_COMPARE carves DCC buffers only)"
+			                   : !Graphics::NativeGpu::ShadowCarveForTiledImport(info.data.address, info.data.size)
+			                       ? "carve refused"
+			                       : nullptr;
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_TILED_IMPORT: buffer %d (%ux%u, %llu bytes) %s%s\n",
+			             buffer_index_start + i, info.extent.width, info.extent.height,
+			             static_cast<unsigned long long>(info.data.size), why == nullptr ? "carved into one buffer" : "not carved: ",
+			             why == nullptr ? "" : why);
+			if (why == nullptr) {
+				direct_slots[static_cast<size_t>(i)].import_carves[0] = {info.data.address, info.data.size};
+			}
+			// The registered metadata too (KYTY_PRESENT_DCC_COMPARE imports the metadata the title draws with, learned
+			// later; when that is the registered one, it is then one piece).
+			if (why == nullptr && dcc && dcc_carve && reg.metadata_address != 0) {
+				Graphics::VideoOutPixelFormatInfo pf {};
+				Graphics::TileSizeAlign          meta {};
+				const bool ok = Graphics::DecodeVideoOutPixelFormat(group.attribute.pixel_format, pf) &&
+				                Graphics::TileGetDccSize(info.extent.width, info.extent.height, 1, pf.bytes_per_element, 1,
+				                                         info.tile_mode, meta) &&
+				                Graphics::NativeGpu::ShadowCarveForTiledImport(reg.metadata_address, (meta.size + 0xfffu) & ~0xfffull); // 4 KiB pages: titles pack metadata against the next buffer (Yotei)
+				std::fprintf(stderr, "presenter: KYTY_PRESENT_DCC_COMPARE: buffer %d's registered metadata 0x%llx (%llu bytes) %s\n",
+				             buffer_index_start + i, static_cast<unsigned long long>(reg.metadata_address),
+				             static_cast<unsigned long long>(meta.size), ok ? "carved" : "not carved");
+				if (ok) {
+					direct_slots[static_cast<size_t>(i)].import_carves[1] = {reg.metadata_address, (meta.size + 0xfffu) & ~0xfffull};
+				}
+			}
 		}
 	}
 

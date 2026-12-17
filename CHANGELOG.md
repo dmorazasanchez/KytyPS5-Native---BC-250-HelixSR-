@@ -4,11 +4,11 @@ All notable changes to **KytyPS5 Native BC-250** are documented in this file.
 
 ## [0.1.9] - 2026-12-16
 
-- **GTA VI (`PPSA38500 01.002.001`) PSSR-input HelixSR + fixed 1440p FSR 3 2x FG:**
+- **PPSA38500 (`PPSA38500 01.002.001`) PSSR-input HelixSR + fixed 1440p FSR 3 2x FG:**
   - HelixSR (DLSS Model E, Performance, `1080p -> 4K`) uses the game's native PSSR (`mfsr2`) inputs by default (linear HDR colour, depth, motion vectors, 32-phase jitter, and exposure) with checkerboard silhouette repair, fused PSSR+FG guides, merged pack/segment EOP (`KYTY_PSSR_MERGE_EOP=1`), and matched FG tracker GO (`KYTY_PSSR_FG_TRACKER_GO=1`).
-  - Live switching in the PS menu supports fixed 2x FSR 3 FG (`1440p` default on 4K output / `2160p` full output), internal render resolution (`1080p` / `1296p` / `1440p`), and live DLSS <-> FSR 4 switching. Launcher **GTA VI HelixSR inputs = taa** retains the TAA route.
+  - Live switching in the PS menu supports fixed 2x FSR 3 FG (`1440p` default on 4K output / `2160p` full output), internal render resolution (`1080p` / `1296p` / `1440p`), and live DLSS <-> FSR 4 switching. Launcher **PPSA38500 HelixSR inputs = taa** retains the TAA route.
   - Native FSR 3.1 SDK optimisations: coalesced Vulkan barriers, RDNA2 `v_msad_u8` optical-flow search, fused depth clear/scatter, and eliminated redundant flow/working blits.
-- **BC-250 performance, memory & presentation defaults (GTA VI):**
+- **BC-250 performance, memory & presentation defaults (PPSA38500):**
   - Promoted validated BC-250 defaults for `PPSA38500`: `Mailbox` VRR, `KYTY_VRR_ANCHOR=1`, `KYTY_FG_VRR_EARLY_REAL=1`, zero-mirror multi-buffer `KYTY_PRESENT_DIRECT_DETILE=1`, `KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD=1`, `KYTY_NATIVE_GPU_VA_DEFER=0`, `KYTY_NATIVE_GPU_STREAM_REHEAD=1`, `KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE=1`, `KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH=2`, `KYTY_AMM_WINMAP=1` + `KYTY_AMM_WINMAP_BATCH=1` (both WinMap and LiveVmFlush fail closed cleanly on stock kernels or when `amdgpu.bc250_winmap=0`), `KYTY_AMM_U1=1`, `KYTY_AMM_DEMOTE=1`, `KYTY_AMM_RESIDENT_PACK=1`, `KYTY_SYNC_FASTPATH=1`, `KYTY_APR_ONE_POLLER=1`, `KYTY_AMPR_CROSS_WAKE=1`, and `KYTY_THREAD_LAYOUT=host` on 16-thread CPUs.
 - **Upstream sync (through MastaG `e5246173` / Etisare `84e86e32`):**
   - Integrated lock-free `ListedHandlesGen`, `LiveVmFlush` `EOPNOTSUPP` latch, `CreatedHandles` deadlock fix, save-data commit safety, `performanceOverlay` 200 Hz polling fix, `ConnectHlx` KFD cleanup, `TextToSpeech2` 14-NID HLE, `avplayer` loop timestamps, fast guest `abort()`, GT7 / PPSA04264 title defaults, generic `KYTY_APR_LOOKAHEAD=2` default, Gamescope HDR socket retention, and Decky plugin rows for APR look-ahead/workers + R1 tab slide fix.
@@ -22,7 +22,7 @@ All notable changes to **KytyPS5 Native BC-250** are documented in this file.
 
 ### Earlier 0.1.9 local preview notes (2026-12-14)
 
-- GTA VI (`PPSA38500 01.002.001`): HelixSR now takes the game's own PSSR (mfsr2) inputs by default: linear HDR colour, depth, motion vectors, jitter and exposure from the title's PS5 Pro upscaler call, on the guarded base-PS5 path. This needs HLX DLSS, Performance (1080p → 4K), the default output and the 12800 MiB budget. Any other combination, or the launcher option **GTA VI HelixSR inputs = taa**, keeps the v0.1.8 route through the TAA pass inputs. HLX FSR 4 stays on the TAA inputs.
+- PPSA38500 (`PPSA38500 01.002.001`): HelixSR now takes the game's own PSSR (mfsr2) inputs by default: linear HDR colour, depth, motion vectors, jitter and exposure from the title's PS5 Pro upscaler call, on the guarded base-PS5 path. This needs HLX DLSS, Performance (1080p → 4K), the default output and the 12800 MiB budget. Any other combination, or the launcher option **PPSA38500 HelixSR inputs = taa**, keeps the v0.1.8 route through the TAA pass inputs. HLX FSR 4 stays on the TAA inputs.
 - On the PSSR inputs, checkerboard silhouette repair (removes the vertical pole-edge zipper) and the HDR tone-map bridge for DLSS are on by default. Native FSR 3 frame generation runs on this route as fixed 2x with 720p guides (less tested than frame generation off). The PSSR route keeps the original Helix hand-off (early start and release off), as validated.
 - Matched captures (same save, replay and frames): against v0.1.8 Helix at night, 26–30% more fine detail (billboard and foliage) at about 1.5 fps lower; against the TAA inputs at noon, sharper geometry and texture and no pole-edge zipper. Known: a thin bright fringe can appear along dark wires over bright signs at night, and this route shows GTA's 4K film grain after upscaling.
 - Includes the 53 commits since v0.1.8 (PSSR route, edge fixes, PSSR menu transactions and several opt-in presentation, pacing and stability ports that stay off unless set).
@@ -101,12 +101,12 @@ All notable changes to **KytyPS5 Native BC-250** are documented in this file.
   - Persistent per-game launcher setting with live host and helper status reporting in the UI and `--doctor --json`.
   - Narrowly scoped, opt-in privileged helper (`kyty-zswap-helper`) and lease client (`kyty-zswap-lease`) installed via `--install-zswap-helper` and removed via `--uninstall-zswap-helper`.
   - Global lease management across GUI, Steam, and direct launch paths with exact previous-value restoration on normal exit, crash, failed launch, or helper restart; graceful fallback when zswap or the helper is unavailable.
-  - Default `Auto` policy enables the shrinker for Ghost of Yōtei (`PPSA26344`) and Demon's Souls (`PPSA01341`), disables it for GTA VI (`PPSA38500`), and leaves the host policy unchanged for other titles.
+  - Default `Auto` policy enables the shrinker for Ghost of Yōtei (`PPSA26344`) and Demon's Souls (`PPSA01341`), disables it for PPSA38500 (`PPSA38500`), and leaves the host policy unchanged for other titles.
 - **Developer settings controls and kernel capability probes:**
   - Exposed CPU scheduling (`KYTY_THREAD_LAYOUT`, opt-in `KYTY_THREAD_RT`), AMM deferred VA sync batching (`KYTY_AMM_VA_BATCH`, `KYTY_AMM_U1`), GPU memory management (`KYTY_AMM_DEMOTE`, `KYTY_AMM_RESIDENT_PACK`, `KYTY_NATIVE_GPU_KEPT_REMAP`), and per-title PlayGo (`playgo`) in Developer Settings.
   - Added live **Huge PDE remainder (patch 0040/0039)** and **Zswap shrinker** rows to the Developer Kernel Capabilities view.
 - **Bundled executable-verified cheats and patches:**
-  - Included version- and SHA-256-verified cheat files (all entries initially off) for Demon's Souls (8), Marvel's Wolverine (12), ASTRO BOT (7), Ghost of Yōtei (11), and GTA VI (48, incorporating 12 additional verified entries from VI-Patch 1.9.4 with symmetric conflict metadata).
+  - Included version- and SHA-256-verified cheat files (all entries initially off) for Demon's Souls (8), Marvel's Wolverine (12), ASTRO BOT (7), Ghost of Yōtei (11), and PPSA38500 (48, incorporating 12 additional verified entries from VI-Patch 1.9.4 with symmetric conflict metadata).
   - Non-destructive update merging preserves user toggles/custom entries and backs up previous files to `_Patches/.backup`.
 - **Diagnostic and archive improvements:**
   - `KYTY_LOG_OPEN` APR resolution, `stat`, and `ENOENT` diagnostics (from Superkeka `#53`).
@@ -130,7 +130,7 @@ All notable changes to **KytyPS5 Native BC-250** are documented in this file.
   - Fixed an upstream address-reuse misclassification bug in `g_acm_fft_slots` by tagging slots with `(block_size, acm_block_tag)` and a 1024-entry LRU cap.
   - Multichannel-to-stereo ITU-R BS.775 fold-down keeping fronts intact (`KYTY_AUDIO_CHANNELS=2|6|8` override).
 - **Upstream stability fixes:**
-  - Gamepad remap no longer closes the game; eliminated 1-second SDL pad stalls; PS5 save-data sync export; POSIX `rename` export; startup CPU-time limit lift; built-in upscaler profile scoping; `KYTY_PLAYGO_HACK=1` support; ASTRO BOT elapsed-time fix; GTA VI focus/slow-motion `keep_taa_flag`.
+  - Gamepad remap no longer closes the game; eliminated 1-second SDL pad stalls; PS5 save-data sync export; POSIX `rename` export; startup CPU-time limit lift; built-in upscaler profile scoping; `KYTY_PLAYGO_HACK=1` support; ASTRO BOT elapsed-time fix; PPSA38500 focus/slow-motion `keep_taa_flag`.
 
 ## [0.1.0] - 2026-12-03
 

@@ -77,10 +77,10 @@ internal static class KytyBridge
             ["dynamic","dlaa","ultra_quality","quality","balanced","performance","ultra_performance"]),
         // Kyty's own frame generation (FSR 3.1 interpolation in the presenter, from the game's depth and motion vectors).
         new("framegen", "Native frame generation", "Upscaling", "auto", ["auto","off","fsr3"]),
-        // GTA VI only (v0.1.9): "auto" = HelixSR on the game's own PSSR inputs (HLX DLSS, Performance; the selector keeps
+        // PPSA38500 only (v0.1.9): "auto" = HelixSR on the game's own PSSR inputs (HLX DLSS, Performance; the selector keeps
         // the TAA inputs when those are not met), "taa" = the v0.1.8 route through the TAA pass inputs. "auto" is never
         // passed on, so other titles see nothing.
-        new("KYTY_NATIVE_PSSR", "GTA VI HelixSR inputs (auto = PSSR, taa = v0.1.8 TAA)", "Upscaling", "auto", ["auto","taa"]),
+        new("KYTY_NATIVE_PSSR", "PPSA38500 HelixSR inputs (auto = PSSR, taa = v0.1.8 TAA)", "Upscaling", "auto", ["auto","taa"]),
 
         new("KYTY_BC250_CPU_AFFINITY", "Host CPU affinity", "CPU / Controller", "auto", ["auto","0-3","4-7","0-7"]),
         new("KYTY_BC250_CPU_NICE", "Host CPU nice", "CPU / Controller", "0", ["0","5","10"]),
@@ -719,6 +719,17 @@ internal static class KytyBridge
         if (Value("KYTY_NATIVE_GPU_STREAM_YIELD") == "1") env["KYTY_NATIVE_GPU_STREAM_YIELD"] = "1";
         var contextPriority = Value("KYTY_NATIVE_GPU_CTX_PRIORITY");
         if (contextPriority is "normal" or "low" or "very_low") env["KYTY_NATIVE_GPU_CTX_PRIORITY"] = contextPriority;
+        // Narrow title defaults survive the upstream environment reset. The selector checks the title again.
+        if (titleId is "PPSA12544" or "PPSA36082" && Value("KYTY_NATIVE_GPU_DISPLAY_COPY") is "0" or "1" or "2")
+            env["KYTY_NATIVE_GPU_DISPLAY_COPY"] = Value("KYTY_NATIVE_GPU_DISPLAY_COPY");
+        if (titleId == "PPSA17599" && Value("KYTY_DIRECT_MEMORY_SHRINK_MB") is "0" or "3072")
+            env["KYTY_DIRECT_MEMORY_SHRINK_MB"] = Value("KYTY_DIRECT_MEMORY_SHRINK_MB");
+        foreach (var key in new[] { "KYTY_PRESENT_TILED_IMPORT", "KYTY_PRESENT_IMPORT_GTT", "KYTY_LIVE_RENDER_SCALE_SYNC", "KYTY_ZAR_DONTNEED" })
+            if (Value(key) is "0" or "1") env[key] = Value(key);
+        if (Value("KYTY_PRESENT_DCC_IMPORT") is "0" or "1" or "2")
+            env["KYTY_PRESENT_DCC_IMPORT"] = Value("KYTY_PRESENT_DCC_IMPORT");
+        if (Value("KYTY_PRESENT_DCC_COMPARE") is "0" or "1" or "60" or "600")
+            env["KYTY_PRESENT_DCC_COMPARE"] = Value("KYTY_PRESENT_DCC_COMPARE");
         var kfdFlushOnMap = Value("KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP");
         if (kfdFlushOnMap is "0" or "1" or "2" or "3") env["KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP"] = kfdFlushOnMap;
         var atomicAlign = Value("KYTY_NATIVE_GPU_ATOMIC_ALIGN");
@@ -780,7 +791,7 @@ internal static class KytyBridge
             if (hlxOutput.Length > 0) env["KYTY_UPSCALE_OUTPUT"] = hlxOutput;
         }
         var framegen = Value("framegen");
-        // A 720p display has no GTA VI FG mode. Keep an explicit supported HLX target independent of window size.
+        // A 720p display has no PPSA38500 FG mode. Keep an explicit supported HLX target independent of window size.
         if (titleId == GameRuntimeTuning.TitleId && effectiveOutput == "1280x720") framegen = "off";
         if (framegen is "fsr3" or "auto")
         {

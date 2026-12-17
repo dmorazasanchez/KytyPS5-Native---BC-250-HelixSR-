@@ -17,6 +17,46 @@ int main() {
     const auto page=sysconf(_SC_PAGESIZE);
     auto* mem=static_cast<uint8_t*>(mmap(nullptr,2*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
     assert(mem!=MAP_FAILED);
+    // Synthetic continuations return 0 for release, 1 for deferred.
+    std::array<uint8_t,15> site{0x41,0xf6,0xc6,1,0x75,0x1d,0x80,0x3d,0,0,0,0,0,0x75,0x14};
+    int32_t d=kResetFlag-kFrameCheck-13;
+    std::memcpy(site.data()+8,&d,4);
+    assert(MatchFrameCheck(site.data()));
+    for(auto& byte:site) {
+        byte^=1;
+        assert(!MatchFrameCheck(site.data()));
+        byte^=1;
+    }
+    assert(page==kPending);
+    auto* flag=mem+page+1;
+    auto* pending=mem+page;
+    const auto base=reinterpret_cast<uint64_t>(mem);
+    const auto stub=FrameCheckCode(reinterpret_cast<uint64_t>(flag),base+512,base+528);
+    std::memcpy(mem,stub.data(),stub.size());
+    // Save r14, set r14d from the argument, jump to the stub. Restore r14 at both exits.
+    const uint8_t enter[]={0x41,0x56,0x41,0x89,0xfe,0xe9,0xf6,0xfe,0xff,0xff};
+    const uint8_t leave[]={0x41,0x5e,0xb8,0,0,0,0,0xc3};
+    std::memcpy(mem+256,enter,sizeof(enter));
+    std::memcpy(mem+512,leave,sizeof(leave));
+    std::memcpy(mem+528,leave,sizeof(leave));
+    mem[531]=1;
+    assert(mprotect(mem,page,PROT_READ|PROT_EXEC)==0);
+    auto frame=reinterpret_cast<int(*)(int)>(mem+256);
+    for(int busy:{0,1}) for(int reset:{0,1}) for(int request:{0,1}) {
+        *pending=request; *flag=reset;
+        assert(frame(busy)==(busy||reset||request));
+        assert(*pending==(busy&&request));
+        assert(*flag==(reset||(!busy&&request)));
+    }
+    *flag=0; *pending=1;
+    for(int i=0;i<10000;i++) {
+        assert(frame(1)==1 && *pending==1 && *flag==0);
+        assert(frame(0)==1 && *pending==0 && *flag==1);
+        *flag=0;
+        assert(frame(0)==0);
+        *pending=1;
+    }
+    std::puts("PASS frame check, 15 rejected mutations, 8 states, 10000 deferred requests");
     auto* data=new (mem+page) Data{};
     for(bool immediate:{false,true}) {
         assert(mprotect(mem,page,PROT_READ|PROT_WRITE)==0);

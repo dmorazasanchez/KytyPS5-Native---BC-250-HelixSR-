@@ -36,7 +36,7 @@ function HlxSkipRows(props: { skip: NonNullable<Flags["hlx_skip"]>; reload: () =
       <Field
         label={skip.tiers.length ? `Shader sets left out: tier ${list(skip.tiers)}` : "Skip list without tier lines"}
         description={
-          "HLX FSR 4 leaves a shader set out once a game ended while it was being built, and runs a slower one (GTA VI: tier 1 " +
+          "HLX FSR 4 leaves a shader set out once a game ended while it was being built, and runs a slower one (PPSA38500: tier 1 " +
           "takes 10.4 ms a frame, tier 0 5.0). For every game" +
           (skip.stale.length ? `. Tier ${list(skip.stale)} written under another vkd3d-proton than the one in use` : "")
         }

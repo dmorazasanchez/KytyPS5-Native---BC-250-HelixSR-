@@ -15,7 +15,12 @@ FAST = "KYTY_NATIVE_GPU_TRANSLATE_FAST"
 STREAM = {"KYTY_NATIVE_GPU_STREAM_REHEAD": "1", "KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE": "1",
           "KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH": "2", "KYTY_PSSR_TRACKER_GO": "1",
           "KYTY_PSSR_FG_TRACKER_GO": "1", "KYTY_PSSR_MERGE_EOP": "1"}
-NAMES = {ANCHOR, DETILE, EARLY, DEPTH, FAST, *STREAM}
+IMPORTS = {"KYTY_PRESENT_TILED_IMPORT": "1", "KYTY_PRESENT_DCC_IMPORT": "2",
+           "KYTY_PRESENT_DCC_COMPARE": "60", "KYTY_PRESENT_IMPORT_GTT": "1",
+           "KYTY_LIVE_RENDER_SCALE_SYNC": "0", "KYTY_ZAR_DONTNEED": "0"}
+COPY = "KYTY_NATIVE_GPU_DISPLAY_COPY"
+SHRINK = "KYTY_DIRECT_MEMORY_SHRINK_MB"
+NAMES = {*IMPORTS, COPY, SHRINK, ANCHOR, DETILE, EARLY, DEPTH, FAST, *STREAM}
 
 
 class PacingSelectorTest(unittest.TestCase):
@@ -39,6 +44,20 @@ class PacingSelectorTest(unittest.TestCase):
                                              if line.startswith("[runtime effective] ")) if k in NAMES}
             self.assertEqual(got, reported, "every forwarded switch is reported")
             return got
+
+    def test_import_controls(self):
+        self.assertEqual(self.select(IMPORTS), IMPORTS)
+        self.assertEqual(self.select(dict.fromkeys(IMPORTS, "01")), {})
+        self.assertEqual(self.select({"KYTY_PRESENT_DCC_IMPORT": "3"}), {})
+        self.assertEqual(self.select(IMPORTS, KYTYPS5_SAFE_LAUNCH="1"), {})
+        self.assertEqual(self.select(IMPORTS, KYTYPS5_RUNTIME_BACKEND="mastag"), {})
+
+    def test_title_defaults(self):
+        for title, key in [("PPSA12544", COPY), ("PPSA36082", COPY), ("PPSA17599", SHRINK)]:
+            import json
+            env = json.loads((Path(__file__).resolve().parents[1] / "title-defaults" / (title + ".json")).read_text())["env"]
+            self.assertEqual(self.select(env, KYTY_BC250_TITLE_ID=title), {key: env[key]})
+            self.assertEqual(self.select(env, KYTY_BC250_TITLE_ID="PPSA00000"), {})
 
     def test_unset_stays_unset(self):
         # Nothing is turned on by default, the translator switch included (Safe Launch never sends =0).

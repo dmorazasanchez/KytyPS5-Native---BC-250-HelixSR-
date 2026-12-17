@@ -58,7 +58,7 @@ internal sealed record Bc250Preset(
 /// Strictly evidence-based, conservative, and reversible:
 /// - Never invents metrics or recommends changes without measured trace data (>= 10 samples).
 /// - Never modifies hardware clocks, governor ranges, voltage, firmware, sysctls, cheats, or saves.
-/// - Respects verified per-title BC-250 memory policies (e.g. GTA VI zswap shrinker stays disabled/auto).
+/// - Respects verified per-title BC-250 memory policies (e.g. PPSA38500 zswap shrinker stays disabled/auto).
 /// - Snapshots the per-game profile before applying any change so one-click rollback always works.
 /// </summary>
 internal static class AutoTune
@@ -296,12 +296,12 @@ internal static class AutoTune
         var highMemPressure = (peakGtt is >= HighGttMiB) || (peakStall is >= HighMemStallPct) || lowHostRam;
         var criticalMemPressure = peakGtt is >= CriticalGttMiB;
 
-        // 0. Always enforce verified GTA VI (PPSA38500) zswap shrinker safeguard regardless of GTT peak
+        // 0. Always enforce verified PPSA38500 zswap shrinker safeguard regardless of GTT peak
         var curShrinker = ZswapShrinker.Normalize(Get(ZswapShrinker.OptionId, "auto"));
         if (isGtaVi && curShrinker == "enabled")
         {
             Propose(ZswapShrinker.OptionId, "auto", "memory",
-                "GTA VI (PPSA38500) policy keeps zswap shrinker disabled (Auto → N) to avoid asset streaming stalls.");
+                "PPSA38500 policy keeps zswap shrinker disabled (Auto → N) to avoid asset streaming stalls.");
         }
 
         // 1. Conservative BC-250 16 GiB unified memory recommendations
@@ -313,7 +313,7 @@ internal static class AutoTune
                     ? FormattableString.Invariant($"Measured memory PSI stall peaked at {peakStall.Value:0.0}% (≥ {HighMemStallPct:0.0}%)")
                     : FormattableString.Invariant($"Live host RAM available is {hw!.Memory.RamAvailableBytes / (1024.0 * 1024.0):0} MiB (< 1536 MiB)");
 
-            // Zswap shrinker: strictly title-aware (GTA VI handled above and never enabled here).
+            // Zswap shrinker: strictly title-aware (PPSA38500 handled above and never enabled here).
             if (!isGtaVi && curShrinker == "disabled")
             {
                 var zRes = ZswapShrinker.Resolve("auto", game.TitleId);
@@ -480,7 +480,7 @@ internal static class AutoTune
                             ? "Host RAM headroom < 2 GiB; keeps FrameGen off to avoid OOM pressure."
                             : "Enables native FSR 3.1 Frame Generation when supported by the title.");
                 }
-                Add("zswap_shrinker", "auto", "Respects per-title BC-250 shrinker policy (Yōtei=Y, GTA VI=N).");
+                Add("zswap_shrinker", "auto", "Respects per-title BC-250 shrinker policy (Yōtei=Y, PPSA38500=N).");
                 Add("KYTY_AMM_VA_BATCH", "1", "Deferred VA sync batching reduces page-table stalls.");
                 Add("KYTY_AMM_DEMOTE", "1", "Reclaims unused GTT blocks under memory pressure.");
                 Add("KYTY_AMM_RESIDENT_PACK", "1", "Packs resident allocations to reduce GTT fragmentation.");

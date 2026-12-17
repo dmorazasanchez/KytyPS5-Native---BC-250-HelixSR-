@@ -1105,6 +1105,12 @@ struct Pm4CpDrawState {
 	bool     dispatch_set  = false; // the title has sent one
 };
 
+// nativeShadow.h DisplayDccTextureReadable: the presenter shows video-out buffers of every DCC layout through the import,
+// with the CB's decompress for the layouts the texture unit does not read. Set once, by SetDccDecompressDriverOffered
+// (nativeShadow.cpp); read by the translators' fix_display_dcc.
+void SetDisplayDccDecompressImport(bool on);
+bool DisplayDccDecompressImport();
+
 class Pm4Translator {
 public:
 	Pm4Translator()  = default;
@@ -1242,12 +1248,13 @@ public:
 		uint64_t dcc       = 0;
 		uint32_t dcc6      = 0;
 		uint32_t dcc7      = 0;
+		uint32_t control   = 0; // its CB_COLORn_DCC_CONTROL
 	};
 	// The registered copies, asked for at the start of each translation (they are registered on another thread):
 	// up to `max` of them into `out`.
 	using DisplayCopiesFn = size_t (*)(DisplayCopy* out, size_t max);
 	// The title has drawn the buffer at `source` with DCC, as DisplayCopy's last three fields say.
-	using DisplayDccFn = void (*)(uint64_t source, uint64_t dcc, uint32_t dcc6, uint32_t dcc7);
+	using DisplayDccFn = void (*)(uint64_t source, uint64_t dcc, uint32_t dcc6, uint32_t dcc7, uint32_t control);
 	// The flip label of the video-out buffer a flip's kernel interrupt context was reserved for
 	// (sceVideoOutSubmitEopFlip), 0 when not known: a title may write the flip's RELEASE_MEM itself, into a label of
 	// its own.
@@ -1659,6 +1666,7 @@ private:
 	uint32_t                     m_display_dcc_gpu = 0;           // MRT slots whose CP INFO lost DCC on the GPU (EmitCpShadowDccOff)
 	uint32_t                     m_saved_display_dcc_gpu = 0;     // m_display_dcc_gpu at the GPU push
 	std::array<uint32_t, 8>      m_display_dcc_info {};           // their guest CB_COLORn_INFO
+	bool                         m_strip_said = false;            // fix_display_dcc's strip of an unreadable layout logged
 	bool                         m_ps5_reg_overrides = false;
 	uint32_t                     m_target_mask = 0xffffffffu;
 	bool                         m_compute_queue  = false;

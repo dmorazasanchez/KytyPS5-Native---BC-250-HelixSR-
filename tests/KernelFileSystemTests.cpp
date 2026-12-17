@@ -224,6 +224,13 @@ void TestMutexHandoff() {
   Check(signals.install(30, reinterpret_cast<void *>(ParkMutexWaiter)) == OK,
         "install mutex test signal");
 
+  // KYTY_GUEST_MUTEX_FAST=1 (pthread.cpp, opt-in since 048d11e66): waiters are not starving when they queue, so an
+  // unlock frees the mutex and another thread may take it first (barging). Off (the default): every waiter is starving
+  // from the start, so an unlock hands the mutex to the first waiter in order. The checks below follow the mode the
+  // process runs in; dev-build runs this test in both.
+  const char *fast_env = std::getenv("KYTY_GUEST_MUTEX_FAST");
+  const bool fast = fast_env != nullptr && fast_env[0] == '1';
+
   PthreadMutexattr attr = nullptr;
   Check(PthreadMutexattrInit(&attr) == OK && PthreadMutexattrSettype(&attr, 2) == OK,
         "create recursive mutex attributes");
@@ -245,9 +252,17 @@ void TestMutexHandoff() {
     Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
               PthreadMutexUnlock(&mutex) == OK,
           "partial recursive unlock retains ownership");
-    Check(PthreadMutexUnlock(&mutex) == OK &&
-              PthreadMutexTrylock(&mutex) == KERNEL_ERROR_EBUSY,
-          "unlock reserves ownership before queued waiter runs");
+    if (fast) {
+      // The last unlock frees the mutex and wakes the first waiter; a thread that gets there first takes it, also
+      // while waiters queue. These waiters are parked in the signal handler and not starving, so there is no handoff.
+      Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
+                PthreadMutexUnlock(&mutex) == OK,
+            "unlock frees the mutex while non-starving waiters queue");
+    } else {
+      // The last unlock hands the mutex to the first waiter, which owns it while still parked in the signal handler.
+      Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == KERNEL_ERROR_EBUSY,
+            "unlock hands the mutex to the first queued waiter");
+    }
     for (auto &waiter : waiters) {
       if (&waiter == &waiters[timed]) {
         continue;
@@ -277,9 +292,17 @@ void TestMutexHandoff() {
   Check(PthreadCancel(waiter.thread) == OK, "cancel queued mutex waiter");
   waiter.resume = 1;
   ParkInLockWait(signals, waiter);
-  Check(PthreadMutexUnlock(&mutex) == OK &&
-            PthreadMutexTrylock(&mutex) == KERNEL_ERROR_EBUSY,
-        "canceled waiter retains its queue position");
+  // Cancellation is deferred, so the canceled waiter stays queued. Fast mode: it is not starving, so the unlock frees
+  // the mutex and the main thread can take it and give it back. Default: the unlock hands it to the waiter. Either
+  // way the waiter holds it once it runs again (checked below).
+  if (fast) {
+    Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == OK &&
+              PthreadMutexUnlock(&mutex) == OK,
+          "canceled waiter stays queued while the freed mutex can be taken");
+  } else {
+    Check(PthreadMutexUnlock(&mutex) == OK && PthreadMutexTrylock(&mutex) == KERNEL_ERROR_EBUSY,
+          "unlock hands the mutex to the canceled, still queued waiter");
+  }
   waiter.release = true;
   waiter.resume = 2;
   void *result = nullptr;
@@ -516,7 +539,7 @@ void TestPosixRename(const std::filesystem::path &root) {
   Loader::SymbolDatabase symbols;
   Libs::InitLibKernel_1(&symbols);
   const auto* symbol = symbols.Find(
-      {"NN01qLRhiqU", "Posix", "libkernel", Loader::SymbolType::Func});
+      {"NN01qLRhiqU", "libkernel", 1, "libkernel", 1, 1, Loader::SymbolType::Func});
   Check(symbol != nullptr, "POSIX rename export resolves");
   const auto rename =
       reinterpret_cast<int (KYTY_SYSV_ABI *)(const char*, const char*)>(symbol->vaddr);
@@ -919,7 +942,7 @@ void TestFsync() {
   Check(symbol != nullptr, "POSIX fsync export resolves");
   const auto fsync = reinterpret_cast<int (KYTY_SYSV_ABI *)(int)>(symbol->vaddr);
   const auto* data_sync = symbols.Find(
-      {"30Rh4ixbKy4", "libkernel", "libkernel", Loader::SymbolType::Func});
+      {"30Rh4ixbKy4", "libkernel", 1, "libkernel", 1, 1, Loader::SymbolType::Func});
   Check(data_sync != nullptr, "sceKernelFdatasync export resolves");
   const auto fdatasync = reinterpret_cast<int (KYTY_SYSV_ABI *)(int)>(data_sync->vaddr);
   Check(fsync(std::numeric_limits<int>::min()) == -1 &&
@@ -1926,7 +1949,9 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
   constexpr std::array counter_comparisons {
       Comparison{1, 0, 0, 1}, Comparison{1, 0, 0, 1},
       Comparison{4, 0x7ffffffe, 0x7fffffff, 0x80000000},
-      Comparison{5, 0xffffffff, 0, 1}};
+      // A counter's 32 bits compare as a 64-bit value (libAmpr.cpp IsWaitSatisfied, superkeka aaf8860fe): 0x80000000 is
+      // greater than 0x7fffffff for the signed mode too (as signed 32-bit values it would be less and the wait would hold).
+      Comparison{5, 0x7fffffff, 0x7fffffff, 0x80000000}};
   for (const auto &comparison : counter_comparisons) {
     reset(1);
     auto *producer = buffers[0].header.data();
@@ -2937,8 +2962,10 @@ void CheckSocketWakeup() {
             *net_errno == Libs::Posix::POSIX_EOPNOTSUPP,
         "Net send preserves the backend's unsupported crypto flag error");
 #if defined(__linux__)
-  const int disconnected = Net::Socket(2, 1, 0);
-  Check(disconnected >= 0, "create unconnected socket for broken pipe check");
+  // An unconnected socket is rejected by the offline policy before send().
+  // A loopback socket with its write side shut down reaches the host EPIPE path.
+  const auto [pipe_reader, disconnected] = CreateTcpPair();
+  Check(Net::Shutdown(disconnected, 1) == 0, "shut down loopback writer for broken pipe check");
   const auto previous_sigpipe = std::signal(SIGPIPE, SIG_DFL);
   Check(previous_sigpipe != SIG_ERR, "set default SIGPIPE disposition for Net send");
   const auto broken_send = net_send(disconnected, payload, sizeof(payload), 0);
@@ -2948,7 +2975,7 @@ void CheckSocketWakeup() {
             broken_sendto == Libs::Network::NET_ERROR_EPIPE &&
             *net_errno == Libs::Posix::POSIX_EPIPE,
         "Net send and sendto report a broken pipe without raising host SIGPIPE");
-  Check(Net::SocketClose(disconnected) == 0, "close unconnected socket");
+  Check(Net::SocketClose(disconnected) == 0 && Net::SocketClose(pipe_reader) == 0, "close broken pipe fixture");
 #endif
 #if defined(_WIN32)
   CheckSocketReceiveBuffer(reader, writer);

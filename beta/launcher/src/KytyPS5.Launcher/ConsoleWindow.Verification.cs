@@ -78,7 +78,7 @@ internal sealed partial class ConsoleWindow
                 void Click(string title) => Row(title).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
 
                 Check(_runtimeTuningHost is { Children.Count: > 0 } && _rows.Count == 8,
-                    "Verified GTA VI exposes one collapsed correction section with Restore Defaults");
+                    "Verified PPSA38500 exposes one collapsed correction section with Restore Defaults");
                 Click("Frame generation corrections");
                 Check(_rows.Count == 14, "Expanded corrections are reachable in the normal controller order");
                 var strengthRow = Row("Local correction strength");

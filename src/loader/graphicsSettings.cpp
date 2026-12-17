@@ -529,7 +529,7 @@ void LoadRenderPresetRanges(const std::filesystem::path& preset_path,
 void DetectConflicts(EngineState& s) {
 	s.conflict_summary.clear();
 	const auto cheats = GamePatch::ListCheats();
-	// Specifically audit GTA VI's shared No Bloom / No lens flare write at 0xa727e9.
+	// Specifically audit PPSA38500's shared No Bloom / No lens flare write at 0xa727e9.
 	if (s.game == GameId::GtaVi) {
 		bool bloom_on = false;
 		bool flare_on = false;
@@ -575,7 +575,7 @@ void DetectConflicts(EngineState& s) {
 }
 
 // ============================================================================
-// Game 1: GTA VI — PPSA38500, 01.002.001 (RAGE 9)
+// Game 1: PPSA38500 — PPSA38500, 01.002.001 (RAGE 9)
 // ============================================================================
 namespace GtaVi {
 
@@ -621,7 +621,7 @@ std::vector<ByteSig> Fingerprints() {
 }
 
 void BuildCatalog(EngineState& s) {
-	s.game_name  = "Grand Theft Auto VI";
+	s.game_name  = "PPSA38500";
 	s.categories = {
 	    "LOD & Draw Distance",
 	    "Texture Streaming",
@@ -781,7 +781,7 @@ void ApplyStartup(EngineState& s) {
 		if (ApplyStartupCodePatches(s, {{0x3f74417, {0x8b, 0x83, 0x64, 0x0c, 0x00, 0x00}, patch}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] GTA VI startup applied directional_shadow_map=%d (tier %u)\n", idx, tier);
+			::printf("[GraphicsSettings] PPSA38500 startup applied directional_shadow_map=%d (tier %u)\n", idx, tier);
 		}
 	}
 	// 2. ReflectionQuality map size (0x3f73f1f: setg cl -> mov cl, 0/1; nop)
@@ -790,7 +790,7 @@ void ApplyStartup(EngineState& s) {
 		if (ApplyStartupCodePatches(s, {{0x3f73f1f, {0x0f, 0x9f, 0xc1}, {0xb1, high, 0x90}}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] GTA VI startup applied reflection_map_size=%s\n", high ? "256" : "128");
+			::printf("[GraphicsSettings] PPSA38500 startup applied reflection_map_size=%s\n", high ? "256" : "128");
 		}
 	}
 	// 3. HairSimulationQuality (0x3f7446d: mov eax, [rbx+0xce4] -> mov eax, tier; nop)
@@ -799,7 +799,7 @@ void ApplyStartup(EngineState& s) {
 		if (ApplyStartupCodePatches(s, {{0x3f7446d, {0x8b, 0x83, 0xe4, 0x0c, 0x00, 0x00}, {0xb8, tier, 0, 0, 0, 0x90}}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] GTA VI startup applied hair_sim_quality=%u\n", tier);
+			::printf("[GraphicsSettings] PPSA38500 startup applied hair_sim_quality=%u\n", tier);
 		}
 	}
 	// 4. BvhQuality (0x3f7444f: mov eax, [rbx+0xcbc] -> mov eax, tier; nop)
@@ -808,7 +808,7 @@ void ApplyStartup(EngineState& s) {
 		if (ApplyStartupCodePatches(s, {{0x3f7444f, {0x8b, 0x83, 0xbc, 0x0c, 0x00, 0x00}, {0xb8, tier, 0, 0, 0, 0x90}}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] GTA VI startup applied bvh_quality=%u\n", tier);
+			::printf("[GraphicsSettings] PPSA38500 startup applied bvh_quality=%u\n", tier);
 		}
 	}
 	// 5. RtLODLightShadows (0x2f2e07d: mov cl, [rbx+0x13c] -> mov cl, 0/1; nop*4)
@@ -817,7 +817,7 @@ void ApplyStartup(EngineState& s) {
 		if (ApplyStartupCodePatches(s, {{0x2f2e07d, {0x8a, 0x8b, 0x3c, 0x01, 0x00, 0x00}, {0xb1, on, 0x90, 0x90, 0x90, 0x90}}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] GTA VI startup applied rt_lod_light_shadows=%u\n", on);
+			::printf("[GraphicsSettings] PPSA38500 startup applied rt_lod_light_shadows=%u\n", on);
 		}
 	}
 	// 6. LOD Lock (13 verified instructions from Issue #20)
@@ -840,7 +840,7 @@ void ApplyStartup(EngineState& s) {
 		if (ApplyStartupCodePatches(s, patches)) {
 			st->applied_at_startup = true;
 			st->startup_value      = 1.0;
-			::printf("[GraphicsSettings] GTA VI startup applied lod_lock (13/13 sites)\n");
+			::printf("[GraphicsSettings] PPSA38500 startup applied lod_lock (13/13 sites)\n");
 		}
 	}
 }
@@ -1957,7 +1957,7 @@ void StepSmokeTestLocked(EngineState& s) {
 	}
 
 	if (s.smoke_stage == 0) {
-		// Refresh originals at flip 240 in case late-init globals (e.g. GTA VI fade/cutoff) initialized after flip 1!
+		// Refresh originals at flip 240 in case late-init globals (e.g. PPSA38500 fade/cutoff) initialized after flip 1!
 		ReadbackGame(s, true);
 		if (s.game == GameId::GtaVi) {
 			float f1 = -1.0f, f2 = -1.0f;
@@ -2080,7 +2080,7 @@ void Initialize(Program* main_program, const std::filesystem::path& render_prese
 	// Match exact Title ID + executable version + binary instruction fingerprints!
 	if (Common::EqualNoCase(title_id, "PPSA38500") && version == "01.002.001") {
 		if (!VerifySignatures(g_state, GtaVi::Fingerprints())) {
-			g_state.status_message = "GTA VI 01.002.001 fingerprint mismatch; graphics overrides disabled";
+			g_state.status_message = "PPSA38500 01.002.001 fingerprint mismatch; graphics overrides disabled";
 			return;
 		}
 		g_state.game      = GameId::GtaVi;

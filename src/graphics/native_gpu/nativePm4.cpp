@@ -2,6 +2,8 @@
 
 #include "diagnostics/criticalPath.h"
 #include "graphics/native_gpu/nativePassCapture.h"
+#include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/native_gpu/nativeTimestampLog.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "loader/gtaPssr.h"
 
@@ -1191,6 +1193,18 @@ void EmitCpShadowLoad(std::vector<uint32_t>& ib, Pm4TranslateStats& stats, uint3
 }
 
 } // namespace
+
+// nativeShadow.h: the presenter shows video-out buffers of every DCC layout through the import, decompressing the ones
+// the texture unit does not read. Off until the presenter's device says so; the translators then keep DCC on them.
+static std::atomic<bool> g_display_dcc_decompress_import {false};
+
+void SetDisplayDccDecompressImport(bool on) {
+	g_display_dcc_decompress_import.store(on, std::memory_order_release);
+}
+
+bool DisplayDccDecompressImport() {
+	return g_display_dcc_decompress_import.load(std::memory_order_acquire);
+}
 
 // First time each guest side effect is handled. A board run then shows which forms the title uses.
 void NoteOnce(uint32_t id, const char* msg) {
@@ -4756,6 +4770,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	const std::span<DisplayCopy> display_copies(
 	    display_copy_list.data(), display_listed ? m_display_copies_fn(display_copy_list.data(), display_copy_list.size()) : 0);
 	auto fix_display_dcc = [&]() {
+		// MRT slots drawing a copied buffer with a DCC layout the texture unit does not read and no import decompresses:
+		// drawn without DCC, as the display ranges below (DisplayDccTextureReadable, DisplayDccDecompressImport).
+		uint32_t strip = 0;
 		// SetDisplayCopies: how the title draws a copied buffer with DCC. The copy's pass reads the buffer the same way:
 		// the metadata at CB_COLORn_DCC_BASE, block sizes of DCC_CONTROL, pipe alignment of ATTRIB3.
 		for (uint32_t i = 0; i < 8 && !display_copies.empty(); i++) {
@@ -4777,6 +4794,27 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			}
 			const uint32_t attrib3 = reg(cx, kCbColor0Attrib3 + i);
 			const uint32_t control = reg(cx, kCbColor0Info + 2u + step); // CB_COLORn_DCC_CONTROL
+			if (!DisplayDccTextureReadable(control) && !(DisplayDccImportable(control) && DisplayDccDecompressImport())) {
+				strip |= 1u << i;
+				// Changing layouts without re-registering must also invalidate the
+				// previous texture descriptor for this flip and subsequent ones.
+				bool invalidate = false;
+				for (auto& copy: display_copies) {
+					if (is_copy(copy) && copy.dcc != 0) {
+						copy.dcc = copy.dcc6 = copy.dcc7 = copy.control = 0;
+						invalidate = true;
+					}
+				}
+				if (invalidate && m_display_dcc_fn) m_display_dcc_fn(addr, 0, 0, 0, 0);
+				if (!m_strip_said) {
+					m_strip_said = true;
+					std::fprintf(stderr,
+					             "native shadow: video-out buffer 0x%llx is drawn with a DCC layout the texture unit does not read "
+					             "(DCC_CONTROL %08x) and no import decompresses it: drawn without DCC\n",
+					             static_cast<unsigned long long>(addr), control);
+				}
+				continue;
+			}
 			// ALPHA_IS_ON_MSB: by the format (2_10_10_10 has it low) and, for the others, the component order.
 			const uint32_t format    = (info >> 2u) & 0x1fu;
 			const uint32_t swap      = (info >> 11u) & 0x3u;
@@ -4788,16 +4826,17 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			const uint32_t dcc7 = static_cast<uint32_t>(dcc >> 16u);
 			bool learned = false;
 			for (auto& copy: display_copies) {
-				if (is_copy(copy) && (copy.dcc != dcc || copy.dcc6 != dcc6 || copy.dcc7 != dcc7)) {
-					copy.dcc  = dcc;
-					copy.dcc6 = dcc6;
-					copy.dcc7 = dcc7;
-					learned   = true;
+				if (is_copy(copy) && (copy.dcc != dcc || copy.dcc6 != dcc6 || copy.dcc7 != dcc7 || copy.control != control)) {
+					copy.dcc     = dcc;
+					copy.dcc6    = dcc6;
+					copy.dcc7    = dcc7;
+					copy.control = control;
+					learned      = true;
 				}
 			}
 			if (learned) {
 				if (m_display_dcc_fn != nullptr) {
-					m_display_dcc_fn(addr, dcc, dcc6, dcc7);
+					m_display_dcc_fn(addr, dcc, dcc6, dcc7, control);
 				}
 				std::fprintf(stderr,
 				             "native shadow: video-out buffer 0x%llx is drawn with DCC at 0x%llx (INFO %08x, ATTRIB3 %08x, DCC_CONTROL %08x): its "
@@ -4805,7 +4844,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(dcc), info, attrib3, control);
 			}
 		}
-		if (m_display_ranges.empty()) {
+		if (m_display_ranges.empty() && strip == 0 && m_display_dcc_off == 0 && m_display_dcc_gpu == 0) {
 			return;
 		}
 		for (uint32_t i = 0; i < 8; i++) {
@@ -4814,9 +4853,10 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			const uint32_t info = reg(cx, off);
 			const uint64_t addr = (static_cast<uint64_t>(reg(cx, kCbColor0Base + step)) << 8u) |
 			                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
-			const bool display = addr != 0 && std::any_of(m_display_ranges.begin(), m_display_ranges.end(), [&](const auto& d) {
-				return addr >= d.first && addr < d.first + d.second;
-			});
+			const bool display = ((strip >> i) & 1u) != 0 ||
+			                     (addr != 0 && std::any_of(m_display_ranges.begin(), m_display_ranges.end(), [&](const auto& d) {
+				                     return addr >= d.first && addr < d.first + d.second;
+			                     }));
 			// Load mode, an INFO the copy took from a verbatim table: the CP may hold another (it reads the table when it
 			// runs it), so the GPU clears DCC in its own (EmitCpShadowDccOff), once until the slot's INFO or BASE change, and
 			// gives it back when the slot leaves the video-out buffer with that INFO. The copy's INFO would replace the CP's,
@@ -6524,6 +6564,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 								EmitTimestampRelease(body, dst, m_compute_ring);
 							}
 							note_write({dst, 0, false, true, true});
+							if (NativeTimestampLog::Active()) {
+								NativeTimestampLog::Note(dst, m_compute_ring); // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
+							}
 							stats.timestamps_native++;
 							stats.labels_native++;
 							seg_effects = true;
@@ -7693,6 +7736,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 				if (clock) {
 					stats.timestamps_native++;
+					if (NativeTimestampLog::Active()) {
+						NativeTimestampLog::Note(dst, m_compute_ring); // KYTY_NATIVE_GPU_TS_LOG (diagnostic)
+					}
 				}
 				stats.labels_native++;
 				seg_effects = true;

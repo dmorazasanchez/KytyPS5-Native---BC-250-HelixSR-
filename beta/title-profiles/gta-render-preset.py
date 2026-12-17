@@ -90,7 +90,7 @@ def exact_f32_scale(target_w: int, target_h: int) -> float:
     raise ValueError(f'No exact float32 scale for {target_w}x{target_h}')
 
 
-# GTA VI allocates a fixed render-target pool at boot (0x3e0fb40: 728 MiB on base PS5, 852 MiB on PS5 Pro) and stops
+# PPSA38500 allocates a fixed render-target pool at boot (0x3e0fb40: 728 MiB on base PS5, 852 MiB on PS5 Pro) and stops
 # (int 0x41 at 0x8530da7) when its render graph needs more. Its own base PS5 size, 2560x1440, fits; 2944x1656 needed
 # ~864 MiB on 2026-12-10. Larger plans are refused here; the launcher falls back to Quality.
 MAX_RENDER_H = 1440
@@ -101,7 +101,7 @@ def build_plan(preset: str, output_h: int, jitter32: bool):
     out_w = out_h * 16 // 9
     level, w, h = grid_level_for(preset, out_h)
     if h > MAX_RENDER_H:
-        raise ValueError(f'{preset} at {out_h}p renders {w}x{h}, above the {MAX_RENDER_H}p GTA VI render-target pool limit')
+        raise ValueError(f'{preset} at {out_h}p renders {w}x{h}, above the {MAX_RENDER_H}p PPSA38500 render-target pool limit')
     if (w, h) in STATIC_RODATA:
         on_hex = STATIC_RODATA[(w, h)]
     else:
