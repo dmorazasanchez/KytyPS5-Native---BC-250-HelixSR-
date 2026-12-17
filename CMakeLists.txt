@@ -333,6 +333,7 @@ endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
+add_gpu_blit_shader(gpu_video_out_external gpu_video_out_external.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
@@ -494,6 +495,11 @@ add_executable(native_fg_quality_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeFgQualityTests.cpp"
 )
 target_include_directories(native_fg_quality_tests PRIVATE ${inc_headers})
+
+add_executable(external_overlay_layout_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ExternalOverlayLayoutTests.cpp"
+)
+target_include_directories(external_overlay_layout_tests PRIVATE ${inc_headers})
 
 add_executable(native_gpu_flip_trace_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeGpuFlipTraceTests.cpp"
@@ -820,6 +826,7 @@ if(BUILD_TESTING)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
 	add_test(NAME native_fg_quality COMMAND $<TARGET_FILE:native_fg_quality_tests>)
+	add_test(NAME external_overlay_layout COMMAND $<TARGET_FILE:external_overlay_layout_tests>)
 	add_test(NAME native_gpu_flip_trace COMMAND $<TARGET_FILE:native_gpu_flip_trace_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)

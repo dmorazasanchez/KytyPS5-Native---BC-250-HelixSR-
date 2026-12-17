@@ -319,19 +319,25 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertEqual(got.get("VICE_SUITE_ELF"), vice + "/vice_suite.elf")
             self.assertTrue(got.get("VICE_SUITE_DATA", "").endswith("/vice-suite"))
             self.assertEqual(got.get("VICE_SUITE_DELAY"), "20")
-            self.assertEqual(got.get("VICE_SUITE_OVERLAY"), vice + "/vs-overlay")
+            self.assertNotIn("VICE_SUITE_OVERLAY", got, "the presenter shows the menu: no window")
+            self.assertEqual(got.get("VICE_SUITE_SHM"), f"/dev/shm/vice-suite-overlay-{os.getuid()}")
+            self.assertEqual(got.get("KYTY_EXTERNAL_OVERLAY_SHM"), got.get("VICE_SUITE_SHM"))
             self.assertNotIn("VICE_SUITE_ALLOW_MAIN_SAVE", got)
-            self.assertNotIn("VICE_SUITE_SHM", got)
             self.assertEqual(preload(), vice + "/libvs-kyty.so")
             self.assertNotIn("KYTY_KEROSENE_PROBE_PATH", got, "the integrated trainer stays out")
             self.assertIn("Vice Suite replaces the integrated trainer", self.last.stderr)
+            window = self.select_gta(dict(on, KYTYPS5_VICE_SUITE_OVERLAY="window"))
+            self.assertEqual(window.get("VICE_SUITE_OVERLAY"), vice + "/vs-overlay")
+            self.assertNotIn("KYTY_EXTERNAL_OVERLAY_SHM", window)
             kerosene = self.select_gta({"KYTYPS5_BASIC_MENU": "1"}, files=["kerosene/libkerosene_probe.so"])
             self.assertIn("KYTY_KEROSENE_PROBE_PATH", kerosene, "the integrated trainer alone still loads")
             for delay, want in (("0", "0"), ("600", "600"), ("601", "20"), ("abc", "20"), ("-1", "20")):
                 with self.subTest(delay=delay):
                     self.assertEqual(self.select_gta(dict(on, KYTYPS5_VICE_SUITE_DELAY=delay)).get("VICE_SUITE_DELAY"), want)
-            no_display = dict(on); no_display.pop("DISPLAY")
+            no_display = dict(on, KYTYPS5_VICE_SUITE_OVERLAY="window"); no_display.pop("DISPLAY")
             self.assertNotIn("VICE_SUITE_OVERLAY", self.select_gta(no_display))
+            self.assertNotIn("KYTY_EXTERNAL_OVERLAY_SHM", self.select_gta({"KYTY_EXTERNAL_OVERLAY_SHM": "/dev/shm/x"}),
+                             "no stray presenter overlay without Vice Suite")
             for name, opts, kw in (("safe launch", dict(on, KYTYPS5_SAFE_LAUNCH="1"), {}),
                                    ("untested profile", on, {"profile_name": "PPSA38500-01.002.001-other.json"}),
                                    ("relative folder", dict(on, KYTYPS5_VICE_SUITE_DIR="vice"), {}),
