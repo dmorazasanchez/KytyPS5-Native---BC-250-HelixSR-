@@ -807,6 +807,19 @@ if [[ -n "$hlx_unavailable" ]]; then
         export KYTY_FRAMEGEN=off
     fi
 fi
+# PSSR unlock (src/loader/basePssr.h), experimental and opt-in per launch: KYTYPS5_PSSR_UNLOCK=1 for a title with an
+# analysed unlock (Marvel's Wolverine 01.001.005 so far). The title's own PSSR (psml mfsr2) path runs on the base SoC and
+# its inputs reach HelixSR through the native bridge, as GTA VI's do. The loader re-checks the exact executable and
+# every patched byte; without an HLX upscaler or the native path it logs why and the game starts as usual.
+if [[ "${KYTYPS5_PSSR_UNLOCK:-0}" == 1 ]]; then
+    if [[ "$mode" == upstream && "$content_title" == PPSA03671 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
+          ( "${KYTY_UPSCALER:-}" == hlx_dlss_e || "${KYTY_UPSCALER:-}" == hlx_fsr4 ) ]]; then
+        export KYTY_PSSR_UNLOCK=1 KYTY_NATIVE_PSSR=hlx-hdr
+        echo "[Kyty launcher] $content_title: PSSR unlock requested: the title's PSSR inputs go to HelixSR (experimental)." >&2
+    else
+        echo '[Kyty launcher] PSSR unlock not available for this launch (an analysed title, an HLX upscaler, no safe launch).' >&2
+    fi
+fi
 # HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt): named in the log before any helper starts, also when the game
 # starts with its own upscaler (the PS menu can switch to HLX FSR 4 live). Stale lines are dropped only with
 # KYTYPS5_HLX_SKIP_GUARD=1, after a backup; never while a helper runs. It never stops the launch.

@@ -5,6 +5,7 @@
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
+#include "kernel/memory.h"
 #include "loader/gtaPssr.h"
 
 #include <cstdio>
@@ -771,7 +772,7 @@ int KYTY_SYSV_ABI CreateSharedResources(void** out, const SharedParameters* para
 	}
 	if (Base::Enabled()) {
 		const auto& mem = params->memory;
-		if (!Base::Contiguous(mem.blocks, mem.block_count, Base::kShared) ||
+		if (!Base::Contiguous(mem.blocks, mem.block_count, SHARED_BLOCK_COUNT, Libs::LibKernel::Memory::KernelGetDirectMemorySize()) ||
 		    !Base::Check(Base::Stage::Shared, mem.blocks[0].offset, mem.block_count * MEMORY_BLOCK_SIZE)) {
 			std::fprintf(stderr, "[pssr-base] refused shared allocation\n");
 			return INVALID_SHARED_RESOURCES;
@@ -824,11 +825,12 @@ int KYTY_SYSV_ABI CreateContext(Context** out, const ContextParameters* params) 
 		return INVALID_PARAMETER;
 	}
 	if (Base::Enabled()) {
-		if (!Base::Contiguous(params->blocks, params->block_count, Base::kContext) ||
+		// The counts are this HLE's own answers (GetSharedRequirements / GetContextRequirements); GTA VI's are 123 and 32.
+		if (!Base::Contiguous(params->blocks, params->block_count, ContextBlockCount(*params), Libs::LibKernel::Memory::KernelGetDirectMemorySize()) ||
 		    std::ranges::any_of(g_contexts, &Context::used)) return INVALID_PARAMETER;
 		const auto start = params->blocks[0].offset;
 		const auto bytes = params->block_count * MEMORY_BLOCK_SIZE;
-		if ((start < shared_start + Base::kShared * MEMORY_BLOCK_SIZE && shared_start < start + bytes) ||
+		if ((start < shared_start + SHARED_BLOCK_COUNT * MEMORY_BLOCK_SIZE && shared_start < start + bytes) ||
 		    !Base::Check(Base::Stage::Context, start, bytes)) return INVALID_PARAMETER;
 	}
 	if (++g_generation == 0) ++g_generation;

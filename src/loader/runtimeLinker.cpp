@@ -27,6 +27,7 @@
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "loader/astroTiming.h" // ASTRO BOT 01.018 elapsed-time fix (KYTY_ASTRO_DECOUPLE=1)
 #include "loader/gtaRenderScaleProbe.h"
+#include "loader/basePssr.h"
 #include "loader/gtaPssrInstall.h"
 #endif
 #include "loader/guestInstructionPatcher.h"
@@ -1525,6 +1526,9 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
 	if (!GtaPssr::Install(m_programs.empty() ? nullptr : m_programs.front())) {
 		EXIT("Selective PSSR prerequisites failed\n");
+	}
+	if (!BasePssr::Install(m_programs.empty() ? nullptr : m_programs.front())) {
+		EXIT("PSSR unlock prerequisites failed (KYTY_PSSR_UNLOCK)\n");
 	}
 	GtaRenderScaleProbe::Install(m_programs.empty() ? nullptr : m_programs.front());
 #endif

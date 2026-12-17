@@ -78,10 +78,11 @@ inline bool Check(Stage stage, uint64_t addr = 0, uint64_t bytes = 0) {
 	return session && session->check(stage, addr, bytes);
 }
 
+// `budget`: the title's direct memory (GTA VI's install requires exactly kBudget).
 template <class Block>
-bool Contiguous(const Block* blocks, uint64_t count, uint64_t expected) {
-	if (!blocks || !expected || expected > kBudget / kBlock || count != expected ||
-	    blocks[0].offset % kBlock || blocks[0].offset > kBudget - count * kBlock)
+bool Contiguous(const Block* blocks, uint64_t count, uint64_t expected, uint64_t budget = kBudget) {
+	if (!blocks || !expected || expected > budget / kBlock || count != expected ||
+	    blocks[0].offset % kBlock || blocks[0].offset > budget - count * kBlock)
 		return false;
 	for (uint64_t i = 0; i < count; ++i) {
 		if (blocks[i].offset != blocks[0].offset + i * kBlock || blocks[i].size != kBlock)

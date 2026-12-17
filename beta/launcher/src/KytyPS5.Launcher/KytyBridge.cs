@@ -742,6 +742,10 @@ internal static class KytyBridge
         if (Value("KYTY_NATIVE_GPU_MLOCK_EXTERNAL") == "0") env["KYTY_NATIVE_GPU_MLOCK_EXTERNAL"] = "0";
         if (titleId == "PPSA38500" && Value("basic_menu") == "true")
             env["KYTYPS5_BASIC_MENU"] = "1";
+        // Experimental PSSR unlock (src/loader/basePssr.h): a private launch environment opts in; the selector and the
+        // loader admit only analysed titles and exact executables.
+        if (Environment.GetEnvironmentVariable("KYTYPS5_PSSR_UNLOCK") == "1")
+            env["KYTYPS5_PSSR_UNLOCK"] = "1";
         // Vice Suite is external and never bundled: the selector checks the title, profile and files again.
         if (titleId == "PPSA38500" && Value("vice_suite") == "true")
         {
