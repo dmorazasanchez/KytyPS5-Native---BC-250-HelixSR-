@@ -492,8 +492,16 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 				peak[ch] = std::max(peak[ch], std::fabs(value));
 			}
 		}
-		const auto to_motor = [](float v) {
-			return static_cast<uint16_t>(std::clamp(v * 2.0f, 0.0f, 1.0f) * 65535.0f);
+		// Opt-in for congested Bluetooth links. Do not query SDL on the
+		// default path or change the speaker, HD audio or grip transports.
+		static const bool limit_wireless = [] {
+			const auto* v = SDL_getenv("KYTY_PAD_BT_RUMBLE_LIMIT");
+			return v && SDL_strcmp(v, "1") == 0;
+		}();
+		const bool limited = limit_wireless && (bt_motors || IsWireless(controller));
+		const auto to_motor = [limited](float v) {
+			const float level = std::clamp(v * 2.0f, 0.0f, 1.0f);
+			return static_cast<uint16_t>((limited ? std::round(level * 15.0f) / 15.0f : level) * 65535.0f);
 		};
 		const uint16_t low  = to_motor(peak[0]);
 		const uint16_t high = to_motor(peak[1]);
@@ -508,7 +516,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 			const auto now    = SDL_GetTicks();
 			const bool silent = low == 0 && high == 0;
 			const bool was_on = stream->motor_low != 0 || stream->motor_high != 0;
-			if (silent ? !was_on : was_on && now - stream->motor_ms < MOTOR_MIN_MS) {
+			if (silent ? !was_on : was_on && now - stream->motor_ms < (limited ? 100u : MOTOR_MIN_MS)) {
 				return static_cast<uint64_t>(frames) * 1000000 / stream->freq;
 			}
 			stream->motor_low  = low;

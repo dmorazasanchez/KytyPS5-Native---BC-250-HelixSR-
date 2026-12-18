@@ -501,6 +501,27 @@ void TestRumbleFallbackGains() {
 	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 16383, "rumble after 50 ms did not go out");
 }
 
+void TestWirelessLimit() {
+	Fixture f;
+	wireless = true;
+	auto port = Open();
+	const auto queue = [&](float gain) {
+		Haptics::Queue(port.get(), 2, pcm.data(), 2, 2, true, unity.data(), gain);
+	};
+	const auto start = rumble_calls;
+	queue(0.5f);
+	Check(rumble_calls == start + 1 && pad_rumble[2].large == 8 * 4369, "first wireless value rounded to 16 levels");
+	now += 99;
+	queue(1.0f);
+	Check(rumble_calls == start + 1, "wireless report before 100ms");
+	now++;
+	queue(1.0f);
+	Check(rumble_calls == start + 2 && pad_rumble[2].large == 65535, "wireless 100ms boundary");
+	queue(0);
+	queue(0);
+	Check(rumble_calls == start + 3 && !pad_rumble[2].large, "one immediate stop");
+}
+
 void TestRumbleFallbackSwitch() {
 	for (bool bluetooth: {false, true}) {
 		Fixture f;
@@ -1352,6 +1373,7 @@ int main() {
 	TestFormatsAndVolume();
 	TestDiscoveryAndHotplug();
 	TestRumbleFallbackGains();
+	if (const auto* v = SDL_getenv("KYTY_PAD_BT_RUMBLE_LIMIT"); v && SDL_strcmp(v, "1") == 0) TestWirelessLimit();
 	TestRumbleFallbackSwitch();
 	TestSpeaker();
 	TestSpeakerUnplug();
