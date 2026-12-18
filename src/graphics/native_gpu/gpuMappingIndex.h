@@ -21,7 +21,8 @@ public:
 		uint64_t begin;
 		uint64_t end;
 		bool     writable;
-        uint64_t wait_point = 0;
+		uint64_t wait_point = 0;
+		uint64_t backing = 0; // direct view offset at begin, independent of GPU readiness
 	};
 	struct Answer {
 		uint64_t begin    = 0;
@@ -52,6 +53,16 @@ public:
 		if (EraseUnlocked(kind == Kind::Direct ? m_direct : m_external, begin, end)) {
 			m_generation.fetch_add(1, std::memory_order_release);
 		}
+	}
+
+	// Snapshot only. Never wait here on behalf of the PM4 translator.
+	[[nodiscard]] bool TryLookupDirect(uint64_t address, Range* range) const {
+		std::unique_lock lock(m_mutex, std::try_to_lock);
+		if (!lock) return false;
+		const auto* found = Find(m_direct, address);
+		if (found == nullptr) return false;
+		*range = *found;
+		return true;
 	}
 
 	[[nodiscard]] Answer Lookup(uint64_t address) const {
@@ -127,10 +138,15 @@ private:
 			it      = ranges.erase(it);
 			changed = true;
 			if (old.begin < begin) {
-				ranges.emplace(old.begin, Range {old.begin, begin, old.writable,old.wait_point});
+				auto left = old;
+				left.end = begin;
+				ranges.emplace(left.begin, left);
 			}
 			if (old.end > end) {
-				ranges.emplace(end, Range {end, old.end, old.writable,old.wait_point});
+				auto right = old;
+				right.begin = end;
+				right.backing += end - old.begin;
+				ranges.emplace(end, right);
 			}
 		}
 		return changed;

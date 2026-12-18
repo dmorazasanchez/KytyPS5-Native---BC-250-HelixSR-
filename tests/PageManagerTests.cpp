@@ -272,7 +272,10 @@ void TestCrossRegionRange() {
 
   g_protection_calls = 0;
   g_protection_ranges.clear();
+  Check(!manager.IsWatched(boundary - 1, 2), "unallocated watcher regions");
   manager.UpdatePageWatchers<true>(boundary - page_size, page_size * 2);
+  Check(manager.IsWatched(boundary - 1, 2) && manager.IsWatched(boundary, 1) &&
+        !manager.IsWatched(boundary + page_size, 1), "watcher edge and crossing");
   Check(g_protection_calls == 2 && g_protection_ranges.size() == 2 &&
             g_protection_ranges[0].address == boundary - page_size &&
             g_protection_ranges[0].size == page_size &&
@@ -285,12 +288,16 @@ void TestCrossRegionRange() {
   g_protection_calls = 0;
   g_protection_ranges.clear();
   manager.UpdatePageWatchers<false>(boundary - page_size, page_size * 2);
+  Check(!manager.IsWatched(boundary - 1, 2), "retired watcher");
   Check(g_protection_calls == 2 && g_protection_ranges.size() == 2 &&
             g_protection_ranges[0].address == boundary - page_size &&
             g_protection_ranges[0].size == page_size &&
             g_protection_ranges[1].address == boundary &&
             g_protection_ranges[1].size == page_size,
         "cross-region unwatch was not split only at the region boundary");
+  manager.UpdatePageWatchers<true, true>(boundary, page_size);
+  Check(manager.IsWatched(boundary - 1, 2), "access watcher in second region");
+  manager.UpdatePageWatchers<false, true>(boundary, page_size);
   Check(IsWritable(reinterpret_cast<void *>(boundary - page_size)) &&
             IsWritable(reinterpret_cast<void *>(boundary)),
         "cross-region unwatch did not restore both pages");

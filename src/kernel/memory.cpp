@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeShadow.h"
 #include "libs/dialog.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -3128,6 +3129,32 @@ static bool IsAmmMemoryRange(uint64_t vaddr, size_t size) {
 	return size != 0 && ((vaddr | size) & (page_size - 1)) == 0 &&
 	       vaddr >= kExtendedMemoryBase && vaddr < kExtendedMemoryBase + kExtendedMemorySize &&
 	       size <= kExtendedMemoryBase + kExtendedMemorySize - vaddr;
+}
+
+uint64_t TryPreadAmmAlias(int fd, uint64_t offset, uint64_t va, uint64_t size) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (va < kExtendedMemoryBase || va >= kExtendedMemoryBase + kExtendedMemorySize ||
+	    size > kExtendedMemoryBase + kExtendedMemorySize - va || !Graphics::NativeGpu::PrimaryRendering()) return 0;
+
+	// Queue order covers AMM submissions. Exclude synchronous guest unmap,
+	// re-protect and remap as well. Limit the hold to one bounded pread.
+	std::unique_lock operation(g_memory_operation_mutex, std::try_to_lock);
+	if (!operation) return 0;
+	auto* gem = GetGemBacking();
+	if (!gem || !g_virtual_ranges) return 0;
+	VirtualRanges::Range r {};
+	{
+		std::shared_lock state(g_memory_state_mutex);
+		if (!g_virtual_ranges->Query(va, 0, &r) || r.type != VirtualRangeType::Direct ||
+		    !(r.protection & PROT_CPU_WRITE)) return 0;
+	}
+	const auto n = std::min<uint64_t>({size, r.size - (va - r.start), 256 * 1024});
+	return gem->PreadAlias(fd, offset, va, n,
+	    [](uint64_t at, uint64_t len) { return g_gpu_resources && g_gpu_resources->IsWatched(at, len); },
+	    [](uint64_t at, uint64_t len) { (void)GetGpuResources().InvalidateMemory(at, len, true); });
+#else
+	return 0;
+#endif
 }
 
 void AmmBindBatchBegin() {

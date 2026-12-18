@@ -2729,9 +2729,20 @@ static AprFile AprHostFd(uint32_t file_id, const std::filesystem::path& host_pat
 // through a buffer, so the copy takes the fault the way a CPU store does.
 static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uint64_t size, uint64_t* bytes_read) {
 	static thread_local std::vector<uint8_t> buffer;
+	static const bool alias = [] {
+		const char* v = std::getenv("KYTY_APR_ALIAS");
+		return v && std::strcmp(v, "1") == 0 && QueueOrderOn();
+	}();
 	while (*bytes_read < size) {
 		const uint64_t left = size - *bytes_read;
 		const auto     at   = static_cast<off_t>(file_offset + *bytes_read);
+		if (alias) {
+			const auto copied = LibKernel::Memory::TryPreadAmmAlias(fd, file_offset + *bytes_read, destination + *bytes_read, left);
+			if (copied) {
+				*bytes_read += copied;
+				continue;
+			}
+		}
 		ssize_t        n    = ::pread(fd, reinterpret_cast<void*>(destination + *bytes_read),
 		                              static_cast<size_t>(std::min<uint64_t>(left, 1ull << 30u)), at);
 		if (n < 0 && errno == EINTR) {

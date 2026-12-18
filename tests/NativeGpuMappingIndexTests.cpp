@@ -43,6 +43,22 @@ int main() {
   Check(!index.Lookup(180).mapped && index.Lookup(179).backed,
         "independent mapping kinds");
 
+  GpuMappingIndex direct;
+  GpuMappingIndex::Range r{};
+  direct.Replace(Kind::Direct, {100, 200, true, 17, 0x3000});
+  direct.Replace(Kind::Direct, {120, 160, true, 21, 0x9000});
+  direct.Erase(Kind::Direct, 170, 180);
+  Check(direct.TryLookupDirect(110, &r) && r.backing == 0x3000 &&
+        r.end == 120 && r.wait_point == 17, "left tail retains origin and fence");
+  Check(direct.TryLookupDirect(150, &r) && r.backing == 0x9000 &&
+        r.wait_point == 21, "replacement has independent backing and fence");
+  Check(!direct.TryLookupDirect(175, &r) &&
+        direct.TryLookupDirect(181, &r) && r.backing == 0x3050 &&
+        r.wait_point == 17 && !direct.Lookup(181).ready, "split right tail and hole");
+  direct.Confirm(17);
+  Check(direct.Lookup(181).ready && !direct.Lookup(150).ready,
+        "earlier confirmation does not publish replacement");
+
   // Differential coverage against byte-addressed state exercises overlapping
   // replacements, holes, boundary queries and split tails without duplicating
   // the interval implementation.

@@ -147,6 +147,8 @@ void AmmBindBatchBegin();
 bool AmmBindBatchEnd();
 int ReserveAmmMemory(uint64_t vaddr, size_t size);
 int CommitAmmMemory(uint64_t vaddr, size_t size, int type, int prot);
+// Bytes read through a pinned native AMM alias. Zero requests the normal guest path.
+uint64_t TryPreadAmmAlias(int fd, uint64_t offset, uint64_t va, uint64_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);

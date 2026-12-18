@@ -795,7 +795,7 @@ public:
 			// classify its cached GPU translation. Carry that fact into the bind.
 			const bool replaced = EraseViewsUnlocked(vaddr, size);
 			SetViewUnlocked(vaddr, View {size, offset, false, replaced && windows != nullptr && windows->Overlaps(vaddr, size)});
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
+			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false, 0, offset});
 		} else if (mapped_bytes > 0) {
 			// Restore placeholder over partially-mapped prefix so callers never inherit leaked VMAs.
 			::mmap(reinterpret_cast<void*>(vaddr), mapped_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -1348,7 +1348,7 @@ public:
 			}
 			it->second.gpu = landed;
 			if (landed) {
-				m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {i.vaddr, i.vaddr + i.size, true, 0ull});
+				m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {i.vaddr, i.vaddr + i.size, true, 0, i.offset});
 			}
 		}
 		m_u1_batches.fetch_add(1, std::memory_order_relaxed);
@@ -1455,7 +1455,7 @@ public:
 		if (it != m_views.end() && it->second.gen == bind_gen && it->second.size == size && it->second.offset == offset) {
 			it->second.gpu = true;
 			// A coalesced wait has the same readiness requirement as a deferred submission.
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true, deferred ? point : scoped_point});
+			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true, deferred ? point : scoped_point, offset});
 		}
 		if (scoped_point != 0) {
 			return {BindState::Batched, scoped_point, false};
@@ -1814,7 +1814,45 @@ public:
 		uint64_t bo_offset; // where the piece starts in it
 		uint64_t len;
 	};
+private:
+	struct CachedPieces {
+		uint64_t backing, size;
+		std::vector<DmabufPiece> pieces;
+	};
+	mutable std::mutex m_piece_lock;
+	mutable std::vector<CachedPieces> m_known;
+
+	static bool CachePieces() {
+		static const bool on = [] {
+			const auto* v = std::getenv("KYTY_NATIVE_GPU_PIECE_CACHE");
+			return v && std::strcmp(v, "1") == 0;
+		}();
+		return on;
+	}
+
+	// m_lock held. Drop borrowed fds BEFORE changing residency or moving
+	// any alias. No miss can refill until the entire transition finishes.
+	void InvalidatePiecesUnlocked() {
+		if (!CachePieces()) return;
+		std::lock_guard guard(m_piece_lock);
+		m_known.clear();
+	}
+
+public:
 	bool DmabufPieces(uint64_t vaddr, uint64_t size, std::vector<DmabufPiece>& out) const {
+		if (CachePieces() && size) {
+			std::lock_guard guard(m_piece_lock);
+			GpuMappingIndex::Range r {};
+			if (m_mapping_index.TryLookupDirect(vaddr, &r) && size <= r.end - vaddr) {
+				const uint64_t backing = r.backing + (vaddr - r.begin);
+				for (const auto& k: m_known) {
+					if (k.backing == backing && k.size == size) {
+						out = k.pieces;
+						return true;
+					}
+				}
+			}
+		}
 		std::lock_guard<std::mutex> lock(m_lock);
 		out.clear();
 		uint64_t covered = 0;
@@ -1839,6 +1877,15 @@ public:
 				return true;
 			});
 		});
+		if (ok && covered == size && size && CachePieces()) {
+			// Resolve afresh under m_lock. The VA may have been rebound on a miss.
+			uint64_t backing = 0;
+			if (ResolveContiguousUnlocked(vaddr, size, &backing)) {
+				std::lock_guard guard(m_piece_lock);
+				if (m_known.size() == 16) m_known.erase(m_known.begin());
+				m_known.push_back({backing, size, out});
+			}
+		}
 		return ok && covered == size;
 	}
 
@@ -2000,10 +2047,56 @@ public:
 		return range.writable;
 	}
 
+private:
+	// Sample small command/label reads from the permanent alias. Stage the
+	// bytes until we know the VA wasn't rebound. Larger snapshots still use
+	// m_lock. CPU visibility does not grant GPU readiness.
+	uint64_t TryIndexedRead(uint64_t vaddr, void* dst, uint64_t size) const {
+		static const bool on = [] {
+			const auto* v = std::getenv("KYTY_NATIVE_GPU_INDEX_READ");
+			return v && std::strcmp(v, "1") == 0;
+		}();
+		uint8_t bytes[256];
+		if (!on || size > sizeof(bytes) || !size || !m_alias) return 0;
+		GpuMappingIndex::Range r {};
+		const auto generation = m_mapping_index.Generation();
+		if (!m_mapping_index.TryLookupDirect(vaddr, &r)) return 0;
+		const auto n = std::min(size, r.end - vaddr);
+		// Stay out of a promotion or display carve (MoveBlock) without waiting for it: the generation covers
+		// rebinds, not a move of the bytes under an unchanged view. Contention falls back to the locked path.
+		if (!DirectWriteEnter()) return 0;
+		std::memcpy(bytes, m_alias + r.backing + (vaddr - r.begin), n);
+		DirectWriteLeave();
+		if (m_mapping_index.Generation() != generation) return 0;
+		std::memcpy(dst, bytes, n);
+		return n;
+	}
+
+public:
+	// Caller pins the VA with the memory operation lock and orders APR vs AMM.
+	// Clip to a published view, including at a WinMap boundary. A mover can
+	// change the alias PTEs independently, so exclude it for the syscall only.
+	template <typename Watched, typename Invalidate>
+	uint64_t PreadAlias(int fd, uint64_t offset, uint64_t va, uint64_t size, Watched watched, Invalidate invalidate) {
+		GpuMappingIndex::Range r {};
+		if (!size || !m_alias || !m_mapping_index.TryLookupDirect(va, &r)) return 0;
+		const auto n = std::min(size, r.end - va);
+		if (!m_mapping_index.ContainsReadyRange(va, n) || watched(va, n)) return 0;
+		auto* dst = m_alias + r.backing + (va - r.begin);
+		if (!DirectWriteEnter()) return 0;
+		const auto got = ::pread(fd, dst, n, static_cast<off_t>(offset));
+		DirectWriteLeave();
+		if (got <= 0) return 0;
+		const auto bytes = static_cast<uint64_t>(got);
+		if (watched(va, bytes)) invalidate(va, bytes);
+		return bytes;
+	}
+
 	// Copies up to `size` bytes of guest memory at `vaddr` (clipped to the view holding it) through
 	// the alias, which is always readable whatever the guest's own protection. Returns the bytes
 	// copied, 0 when `vaddr` is not backed.
 	uint64_t ReadGuest(uint64_t vaddr, void* dst, uint64_t size) const {
+		if (const auto n = TryIndexedRead(vaddr, dst, size)) return n;
 		std::lock_guard<std::mutex> lock(m_lock);
 		auto it = FindViewUnlocked(vaddr);
 		if (it == m_views.end()) {
@@ -2018,6 +2111,7 @@ public:
 	// ReadGuest without waiting: 0 when the lock is held elsewhere. For the PM4 translator, which must never wait on
 	// this lock (its holder may be waiting on GPU work the translator still owes). Returns the bytes copied.
 	uint64_t TryReadGuest(uint64_t vaddr, void* dst, uint64_t size) const {
+		if (const auto n = TryIndexedRead(vaddr, dst, size)) return n;
 		std::unique_lock<std::mutex> lock(m_lock, std::try_to_lock);
 		if (!lock.owns_lock()) {
 			return 0;
@@ -2119,6 +2213,7 @@ public:
 		if (CarveOverlapsUnlocked(start, block.size)) {
 			return false;
 		}
+		InvalidatePiecesUnlocked();
 		WinSettleBackingUnlocked(start, block.size);
 		::fallocate(m_mem_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(start),
 		            static_cast<off_t>(block.size));
@@ -2794,6 +2889,7 @@ public:
 			CloseBo(bo);
 			return false;
 		}
+		InvalidatePiecesUnlocked();
 		RunOnMover(job.get());
 		if (!job->moved) {
 			MappingPublicationFailed("CPU display carve");
@@ -4757,6 +4853,7 @@ private:
 			block.code = true;
 			return false;
 		}
+		InvalidatePiecesUnlocked();
 		RunOnMover(job.get());
 		const bool moved = job->moved;
 		if (!moved) {
