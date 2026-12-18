@@ -36,11 +36,13 @@ namespace Loader::BasePssr {
 using GtaPssr::Session;
 using GtaPssr::Stage;
 
-// `cmp byte [rip+disp32], from` at `rva`, whose operand is the title's Pro flag, becomes `cmp ..., to`.
+// `cmp byte [rip+disp32], from` at `rva`, whose operand is the byte at `flag` (0: the title's Pro flag), becomes
+// `cmp ..., to`.
 struct Site {
 	uint32_t rva;
 	uint8_t  from;
 	uint8_t  to;
+	uint32_t flag = 0;
 };
 
 // A byte the diagnostic watch logs whenever it changes (first two minutes of the session).
@@ -63,8 +65,10 @@ struct Unlock {
 // Marvel's Wolverine 01.001.005. KernelGetOperationMode == 3 sets the flag at 0xad13be5 (startup 0x39dc500). The
 // PSSR startup 0x3ec4100 needs it set (0x3ec4125) and picks the 3840x2160 PSML sizes with it (0x3ec417c, else
 // 3328x1872, which the HLE refuses). Its pass 0x3ec4720 runs once that startup succeeded.
-inline constexpr Site kWolverine[] = {{0x3ec4125, 1, 0}, {0x3ec417c, 0, 1}};
-// The startup's other gates: 0xbeab174 must be 0, 0xbdfa6e0 (set once its CreateContext succeeds) must be 0.
+// Run 2 (watch): a boot-time byte 0xbeab174 becomes 1 on the base SoC about 3 s in, and the startup also needs it 0
+// (0x3ec4132); the renderer tests it as "Pro flag set and this clear" throughout, so only the startup's test flips.
+inline constexpr Site kWolverine[] = {{0x3ec4125, 1, 0}, {0x3ec417c, 0, 1}, {0x3ec4132, 0, 1, 0xbeab174}};
+// The startup's gates: 0xbeab174 (above) and 0xbdfa6e0 (set once its CreateContext succeeds, must be 0).
 inline constexpr Watch kWolverineWatch[] = {
     {0xad13be4, "mode_aux"}, {0xad13be5, "pro"}, {0xbeab174, "gate_b"}, {0xbdfa6e0, "pssr_ready"}};
 
@@ -94,9 +98,10 @@ inline bool ExactFile(const Program& p, uint64_t size, const char* sha256) {
 	return std::strcmp(hex, sha256) == 0;
 }
 
-inline bool Matches(const uint8_t* p, const Site& site, uint32_t flag) {
+inline bool Matches(const uint8_t* p, const Site& site, uint32_t pro_flag) {
 	int32_t disp;
 	std::memcpy(&disp, p + 2, sizeof(disp));
+	const uint32_t flag = site.flag != 0 ? site.flag : pro_flag;
 	return p[0] == 0x80 && p[1] == 0x3d && p[6] == site.from && int64_t(site.rva) + 7 + disp == int64_t(flag);
 }
 
@@ -209,7 +214,7 @@ inline bool Install(Program* p) {
 	}
 	static const Session session {base, false, CheckStage};
 	GtaPssr::active.store(&session, std::memory_order_release);
-	std::fprintf(stderr, "[pssr-unlock] %s %s exact SELF %.12s: %zu %s comparisons on the Pro flag 0x%x unlocked\n",
+	std::fprintf(stderr, "[pssr-unlock] %s %s exact SELF %.12s: %zu %s comparisons (Pro flag 0x%x) unlocked\n",
 	             unlock->title, unlock->version, unlock->self_sha256, unlock->sites.size(), unlock->what, unlock->pro_flag);
 	return true;
 }
