@@ -760,6 +760,11 @@ struct TrackerPoint {
 		FlipMark,  // WaitUntilSafeForRendering's padding, whose wait Kyty's CP does from the CPU tail: note which EOP
 		           // flips have released by the time the GPU gets here, for the padding copy whose token is `ctx`
 		           // (SetWaitFlipMarks)
+		PssrHudless, // same-frame scene copy before HUD
+		PssrStageBlit, // opt-in diagnostic capture of post-tonemap and pre-UI display stages
+		PssrConsumer, // title post-processing sampled the PSSR output
+		HlxUse, // early writes, unpack/history or final composite draw
+		UpscalerOutput, // last GPU read of the imported image, after the gated unpack
 		UpscalerBoundary, // experimental native upscaler: the inserted pack has run (NativeUpscaler::GpuComplete, `addr` = id)
 	};
 	Kind                  kind     = Kind::End;
@@ -922,6 +927,7 @@ struct SourcePiece {
 	uint32_t dw  = 0;
 	uint32_t len = 0;
 	uint64_t va  = 0;
+	bool     direct = true; // whether the GPU can fetch these commands in place
 };
 // `pieces`, when given, gets where each stretch of `out` came from; `marks`, where in `out` each buffer the
 // top level calls or chains to begins and ends (the title's own segments of the command buffer).

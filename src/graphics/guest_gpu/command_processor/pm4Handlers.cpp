@@ -1101,9 +1101,12 @@ KYTY_CP_OP_PARSER(CpOpPssr) {
 
 	const auto packet_dw = KYTY_PM4_LEN(cmd_id) - 1;
 	EXIT_NOT_IMPLEMENTED(packet_dw < Pssr::RequestDwords || packet_dw > dw);
-	Pssr::Request request {};
-	std::memcpy(&request, buffer, sizeof(request));
-	cp.ProcessPssr(request);
+	// Version 1 (the Request) or 2 (an Extension after it; pssr.h): a malformed extension leaves version 1.
+	Pssr::Request   request {};
+	Pssr::Extension ext {};
+	bool            has_ext = false;
+	Pssr::ParsePacket(buffer, packet_dw, &request, &ext, &has_ext);
+	cp.ProcessPssr(request, has_ext ? &ext : nullptr);
 	return packet_dw;
 }
 

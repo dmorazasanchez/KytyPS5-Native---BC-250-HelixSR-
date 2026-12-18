@@ -101,8 +101,16 @@ Each was a hang before it was a rule.
   `source` once it inlines the buffer itself.
 - **A trampoline is reused only once the CP is past it.** There are 60 trampolines; the translator runs
   far ahead of the GPU (Stray has ~20 DCBs a flip). Each streamed chunk starts with a PFP WRITE_DATA of
-  its number, and `PublishStreamLocked` waits until the CP has entered the chunk that last used the
-  trampoline it is about to rewrite.
+  its number. A bare chain terminator has no chunk to write it. In that case the next head on the
+  same gfx ring writes the previous number before waiting for its own continuation. Otherwise 60
+  consecutive bare closes can leave the publisher waiting for a marker the CP cannot reach.
+  `PublishStreamLocked` and the stop path both wait for proof the CP passed the previous occupant.
+  This proof covers command fetch only. GPU resources still need their completion fences.
+  Each bare close is logged with its cause (in-fence, va, age, handles, no-slot, wait-idle,
+  end-open, blocking-wait). A trampoline wait over 100 ms prints `waiting for stream trampoline …`
+  with the current run's causes and dumps the journal once. Every stop prints
+  `stop: streams: … longest run of bare closes N`. Before the head marker, a run of 61 hung the gfx
+  ring (Dec 17).
 - **One stream at a time.** A stream still open when the next chunked DCB of the same round begins is
   ended first. With two open chains, the first CP followed a trampoline nobody had written yet (the PFP
   then parsed zeros).

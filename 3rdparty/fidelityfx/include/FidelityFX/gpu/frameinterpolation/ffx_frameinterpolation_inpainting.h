@@ -104,9 +104,10 @@ void drawDebugResetIndicators(FfxInt32x2 iPxPos, inout FfxFloat32x3 fColor, inou
 void computeInpainting(FfxInt32x2 iPxPos)
 {
     FfxBoolean bWriteColor = false;
+    FfxFloat32 finalAlpha = 1.0f;
     FfxFloat32x4 fInterpolatedColor    = RWLoadFrameinterpolationOutput(iPxPos);
 
-    const FfxFloat32 fInPaintingWeight = fInterpolatedColor.w;
+    const FfxFloat32 fInPaintingWeight = KytyHoleWeight(fInterpolatedColor.w);
     if (fInPaintingWeight > FFX_FRAMEINTERPOLATION_EPSILON)
     {
         fInterpolatedColor.rgb = ffxLerp(fInterpolatedColor.rgb, ComputeInpainting(iPxPos) * FfxFloat32(DisplaySize().x > 0), fInPaintingWeight);
@@ -120,12 +121,18 @@ void computeInpainting(FfxInt32x2 iPxPos)
 
         // kyty: a HUD-less frame Kyty rebuilds from the title's own composite can differ from the presented one by a
         // rounding step (10-bit): only larger differences are UI (in a dark scene one step is a large ratio).
-        if (any(FFX_GREATER_THAN(abs(fCurrentInterpolationSource - fPresentColor), FfxFloat32x3(0.0015, 0.0015, 0.0015))))
+        // RGBA8 scene and HUD-less copies can differ slightly after dither and filtering.
+        const FfxFloat32 tolerance = (GetDispatchFlags() & (1u << 20u)) != 0u ? 0.015f : 0.0015f;
+        if (any(FFX_GREATER_THAN(abs(fCurrentInterpolationSource - fPresentColor), FfxFloat32x3(tolerance))))
         {
             const FfxFloat32 fStaticFactor = CalculateStaticContentFactor(RawRGBToLinear(fCurrentInterpolationSource), RawRGBToLinear(fPresentColor));
 
             if (fStaticFactor > FFX_FRAMEINTERPOLATION_EPSILON)
             {
+                // Only mark strong, fully current HUD pixels, never filled holes.
+                if (KytyReconstruct() && fInPaintingWeight == 0.0f && fStaticFactor >= 0.99f &&
+                    any(FFX_GREATER_THAN(abs(fCurrentInterpolationSource - fPresentColor), FfxFloat32x3(0.10f))))
+                    finalAlpha = 254.0f / 255.0f;
                 fInterpolatedColor.rgb = ffxLerp(fInterpolatedColor.rgb, fPresentColor, fStaticFactor);
                 bWriteColor = true;
             }
@@ -144,7 +151,7 @@ void computeInpainting(FfxInt32x2 iPxPos)
 
     if (bWriteColor)
     {
-        StoreFrameinterpolationOutput(iPxPos, FfxFloat32x4(fInterpolatedColor.rgb, 1.0f));
+        StoreFrameinterpolationOutput(iPxPos, FfxFloat32x4(fInterpolatedColor.rgb, finalAlpha));
     }
     
 }

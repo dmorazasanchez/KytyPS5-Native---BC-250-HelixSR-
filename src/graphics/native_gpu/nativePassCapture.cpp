@@ -384,6 +384,11 @@ void DumpCode(uint64_t shader, uint64_t hash) {
 
 void Write(FILE* f, const Item& it) {
 	const Pass&    p           = it.p;
+	if (p.pssr) {
+		std::fprintf(f, R"({"seq":%llu,"flip":%u,"kind":"pssr","source":%u,"output":"0x%llx"})" "\n",
+		             (unsigned long long)it.seq, it.flip, p.pssr, (unsigned long long)p.shader);
+		return;
+	}
 	const uint32_t it_window   = static_cast<uint32_t>(it.window);
 	const uint32_t it_flipno   = it.flip;
 	std::string line;

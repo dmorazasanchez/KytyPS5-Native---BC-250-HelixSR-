@@ -30,6 +30,10 @@
 
 namespace Libs::Graphics::NativeGpu::WinMap {
 
+inline int Mode(const char* value) {
+	return value != nullptr && (value[0] == '1' || value[0] == '2') && value[1] == '\0' ? value[0] - '0' : 0;
+}
+
 namespace Uapi {
 // include/uapi/drm/amdgpu_drm.h of linux-cachyos-bc250 (0044), version 1.
 constexpr uint32_t kNr = 0x5B; // DRM_AMDGPU_BC250_WINMAP

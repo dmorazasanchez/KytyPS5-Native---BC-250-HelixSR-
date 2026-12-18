@@ -20,6 +20,7 @@ struct Target {
 };
 
 struct Pass {
+	uint32_t pssr = 0; // marker in stream order, shader holds the matching guest output address
 	bool     dispatch = false;
 	bool     compute_ring = false;
 	uint32_t op = 0;

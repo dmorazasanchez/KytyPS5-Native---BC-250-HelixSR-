@@ -27,6 +27,16 @@
 #if defined(KYTY_FI_LDS_SCATTER)
 shared FfxUInt32 kyty_lds_mv_x[KYTY_LDS_N];
 shared FfxUInt32 kyty_lds_mv_y[KYTY_LDS_N];
+#if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME)
+shared FfxUInt32 kyty_lds_depth[KYTY_LDS_N];
+#if FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH
+#define KYTY_LDS_DEPTH_EMPTY 0u
+#define KYTY_LDS_DEPTH_ATOMIC atomicMax
+#else
+#define KYTY_LDS_DEPTH_EMPTY 0xffffffffu
+#define KYTY_LDS_DEPTH_ATOMIC atomicMin
+#endif
+#endif
 #endif
 
 FfxUInt32 getPriorityFactorFromViewSpaceDepth(FfxFloat32 fViewSpaceDepthInMeters)
@@ -79,6 +89,9 @@ void computeGameFieldMvs(FfxInt32x2 iPxPos)
         {
             kyty_lds_mv_x[i] = 0;
             kyty_lds_mv_y[i] = 0;
+#if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME)
+            kyty_lds_depth[i] = KYTY_LDS_DEPTH_EMPTY;
+#endif
         }
         barrier();
 #endif
@@ -89,16 +102,29 @@ void computeGameFieldMvs(FfxInt32x2 iPxPos)
 
             if (IsOnScreen(iSamplePos, RenderSize()))
             {
+#if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME)
+                const FfxBoolean bScatterDepth = bilinearInfo.fWeights[iSampleIndex] > fReconstructedDepthBilinearWeightThreshold;
+#endif
 #if defined(KYTY_FI_LDS_SCATTER)
                 const FfxInt32 iEntry = KytyLdsIndex(iSamplePos);
                 if (iEntry >= 0)
                 {
                     atomicMax(kyty_lds_mv_x[iEntry], packedVectorPrimary.x);
                     atomicMax(kyty_lds_mv_y[iEntry], packedVectorPrimary.y);
+#if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME)
+                    if (bScatterDepth)
+                        KYTY_LDS_DEPTH_ATOMIC(kyty_lds_depth[iEntry], ffxAsUInt32(fDepthSample));
+#endif
                 }
                 else
 #endif
-                UpdateGameMotionVectorField(iSamplePos, packedVectorPrimary);
+                {
+                    UpdateGameMotionVectorField(iSamplePos, packedVectorPrimary);
+#if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME)
+                    if (bScatterDepth)
+                        UpdateReconstructedDepthInterpolatedFrame(iSamplePos, fDepthSample);
+#endif
+                }
             }
         }
 #if defined(KYTY_FI_LDS_SCATTER)
@@ -111,6 +137,13 @@ void computeGameFieldMvs(FfxInt32x2 iPxPos)
             {
                 UpdateGameMotionVectorField(KytyLdsPos(i), uEntry);
             }
+#if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME)
+            const FfxUInt32 uDepth = kyty_lds_depth[i];
+            if (uDepth != KYTY_LDS_DEPTH_EMPTY)
+            {
+                UpdateReconstructedDepthInterpolatedFrame(KytyLdsPos(i), ffxAsFloat(uDepth));
+            }
+#endif
         }
 #endif
     }

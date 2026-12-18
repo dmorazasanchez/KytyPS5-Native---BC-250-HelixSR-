@@ -377,6 +377,19 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 	return false;
 }
 
+// The detiler produces this registered format's bytes. A buffer-to-image copy can also
+// preserve sRGB codes in the corresponding UNORM image used by the presenter.
+[[nodiscard]] inline bool CanUploadNativeVideoOut(const ImageInfo& info, vk::Format destination) {
+	if (!info.data.Valid() || info.metadata.compression != VideoOutCompression::Uncompressed || info.HasMetadata() ||
+	    info.type != Prospero::ImageType::kColor2D || info.tile_mode != Prospero::TileMode::kRenderTarget ||
+	    info.extent.width == 0 || info.extent.height == 0 || info.extent.depth != 1 ||
+	    info.samples != 1 || info.resources.layers != 1 || info.resources.levels != 1 ||
+	    !IsSupportedVideoOutFormat(info)) return false;
+	return destination == info.pixel_format ||
+	       (destination == vk::Format::eR8G8B8A8Unorm && info.pixel_format == vk::Format::eR8G8B8A8Srgb) ||
+	       (destination == vk::Format::eB8G8R8A8Unorm && info.pixel_format == vk::Format::eB8G8R8A8Srgb);
+}
+
 [[nodiscard]] inline bool DecodePackedColorClear(vk::Format format, uint64_t clear_words,
                                                  vk::ClearColorValue& clear) {
 	vk::ClearColorValue next {};

@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <system_error>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,10 +33,6 @@ namespace Loader::GamePatch {
 namespace {
 
 constexpr uint64_t kPageSize = 0x4000;
-
-// Where the console loads a title's executable. A patch's writes are placed by their offsets, wherever the program
-// is loaded, but a number inside the patch's own code stays an address of the console's: the class of an object is
-// told by comparing its first word with one.
 constexpr uint64_t kConsoleBase = 0x400000;
 
 struct Write {
@@ -42,27 +40,30 @@ struct Write {
 	uint64_t             target_address = 0;
 	std::vector<uint8_t> off;
 	std::vector<uint8_t> on;
-	// PS Patch System XML, Type="mask": the bytes to find in the module (-1 is a wildcard, "??" in the file); the
-	// write goes to where they are, plus mask_offset. source_address is set when the module is searched.
-	std::vector<int16_t> pattern;
-	int64_t              mask_offset = 0;
+    std::vector<int16_t> pattern;
+    int64_t mask_offset=0;
 };
 
 struct CheatRecord {
     std::string name;
     bool enabled = false;
-    bool suppressed = false; // selected, but left out for this start (a fixed render preset owns its code)
+    bool suppressed = false;
     std::vector<Write> writes;
-    std::string app_ver;     // XML: the game version the patch is for, "mask" = any (found by pattern)
+    std::string app_ver;
+    std::vector<std::string> conflicts;
 };
 struct LiveCheat {
     CheatInfo info;
     uint64_t target = 0;
     uint8_t original = 0;
     uint8_t modified = 0;
+    std::vector<std::string> conflicts;
 };
 struct Plan {
+    bool xml=false;
+    std::vector<std::string> title_ids;
     bool strict_rva = false;
+    bool trainer_catalog = false;
     bool relocate_console_immediates = true;
     bool restart_only = false;
     uint64_t source_base = 0;
@@ -73,10 +74,6 @@ struct Plan {
 	std::vector<Write>       writes;
 	std::vector<std::string> mod_names;
 	std::vector<uint64_t>    cave_pages;
-	// A PS Patch System XML file: the console's addresses of one executable (AppElf), the original bytes read from the
-	// loaded module (the file has none), several title IDs, the selection kept in <file>.enabled.
-	bool                     xml = false;
-	std::vector<std::string> title_ids;
 };
 
 using Json = nlohmann::json;
@@ -85,6 +82,7 @@ std::unique_ptr<Plan> g_pending_plan;
 std::vector<uint64_t> g_applied_cave_pages;
 std::mutex g_live_mutex;
 std::vector<LiveCheat> g_live_cheats;
+std::vector<AppliedRange> g_applied_ranges;
 std::filesystem::path g_plan_path;
 std::string g_live_status = "No JSON cheat plan loaded";
 
@@ -94,8 +92,7 @@ bool Fail(std::string* error, std::string message) {
 }
 
 bool ParseBytes(const std::string& text, std::vector<uint8_t>* bytes) {
-	if (text.empty() || (text.size() % 2) != 0 ||
-	    !std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) {
+	if (text.empty() || (text.size() % 2) != 0 || !std::all_of(text.begin(), text.end(), [](unsigned char c){return std::isxdigit(c)!=0;})) {
 		return false;
 	}
 
@@ -105,15 +102,6 @@ bool ParseBytes(const std::string& text, std::vector<uint8_t>* bytes) {
 	}
 	return true;
 }
-
-// --- PS Patch System XML (the format console patch tools read from /data/.../patches/xml_prospero) ---------------
-//   <Patch><TitleID><ID>PPSA01234</ID>...</TitleID>
-//     <Metadata Title=".." Name=".." AppVer="01.002.001" AppElf="eboot.bin"><PatchList>
-//       <Line Type="bytes" Address="0x0045ec831" Value="9090" />                  console address (image at 0x400000)
-//       <Line Type="mask" Address="8b 83 ?? 0e" Offset="0x10" Value="b83c00" />   found by pattern, written at +Offset
-//     </PatchList></Metadata> ...</Patch>
-// A patch with AppVer="mask" is for any version: all its lines are patterns. The file says nothing about which patches
-// are on; that is <file>.enabled, one patch Name per line ('#' starts a comment), so the downloaded file stays as it is.
 
 std::string XmlUnescape(std::string text) {
 	static const std::pair<const char*, const char*> entities[] = {
@@ -229,7 +217,7 @@ bool ParsePattern(const std::string& text, std::vector<int16_t>* pattern) {
 			return false;
 		}
 	}
-	return !pattern->empty();
+	return !pattern->empty() && std::any_of(pattern->begin(),pattern->end(),[](int16_t v){return v>=0;});
 }
 
 std::filesystem::path SelectionPath(const std::filesystem::path& xml_path) {
@@ -264,6 +252,8 @@ bool LoadXmlPlan(const std::filesystem::path& path, Plan* plan, std::string* err
 	};
 
 	plan->xml = true;
+    plan->restart_only=true;
+    plan->relocate_console_immediates=false;
 	for (size_t at = text.find("<ID>"); at != std::string::npos; at = text.find("<ID>", at + 4)) {
 		const auto end = text.find("</ID>", at);
 		if (end == std::string::npos) break;
@@ -284,7 +274,7 @@ bool LoadXmlPlan(const std::filesystem::path& path, Plan* plan, std::string* err
 		cheat.name    = XmlAttribute(meta, "Name");
 		cheat.app_ver = XmlAttribute(meta, "AppVer");
 		const auto elf = XmlAttribute(meta, "AppElf");
-		if (cheat.name.empty()) {
+		if (cheat.name.empty() || cheat.name.find_first_of("\r\n#")!=std::string::npos) {
 			return Fail(error, "a patch in the file has no Name");
 		}
 		if (plan->process.empty()) {
@@ -298,6 +288,7 @@ bool LoadXmlPlan(const std::filesystem::path& path, Plan* plan, std::string* err
 		for (size_t line = text.find("<Line", tag_end); line != std::string::npos && line < end;
 		     line        = text.find("<Line", line + 1)) {
 			const auto line_end = text.find('>', line);
+            if(line_end==std::string::npos || line_end>=end) return Fail(error,"Malformed XML Line");
 			const auto attrs    = XmlAttributes(text.substr(line + 1, line_end - line - 1));
 			const auto type     = XmlAttribute(attrs, "Type");
 			Write      write;
@@ -316,7 +307,8 @@ bool LoadXmlPlan(const std::filesystem::path& path, Plan* plan, std::string* err
 				    (!offset_text.empty() && !ParseNumber(offset_text, &offset))) {
 					return Fail(error, "invalid mask line in patch '" + cheat.name + "'");
 				}
-				write.mask_offset = negative ? -static_cast<int64_t>(offset) : static_cast<int64_t>(offset);
+				if(offset>static_cast<uint64_t>(INT64_MAX)) return Fail(error,"Invalid XML mask offset");
+                write.mask_offset = negative ? -static_cast<int64_t>(offset) : static_cast<int64_t>(offset);
 			} else if (!ParseNumber(XmlAttribute(attrs, "Address"), &write.source_address) ||
 			           write.source_address < kConsoleBase) {
 				return Fail(error, "invalid address in patch '" + cheat.name + "'");
@@ -342,26 +334,8 @@ bool LoadXmlPlan(const std::filesystem::path& path, Plan* plan, std::string* err
 	return true;
 }
 
-// The open-world title (PPSA38500 and its two regional ids): a fixed render preset (KYTY_RENDER_PRESET_PATCH, written
-// before the cheat file is applied) changes the render-scale code at 0x62eadc0, which the community 1080p and 720p
-// resolution cheats also patch. Their original bytes no longer match, and the whole cheat file failed ("Failed to apply
-// game cheat"). Those cheats are left out for a start with a preset; the preset sets the resolution. By name, as the
-// beta fork does it (dmorazasanchez/KytyPS5-Native-beta 08b86013e); there it applied with an HLX upscaler only.
-bool RenderPresetOwnsResolution(const std::string& title_id, const std::string& cheat_name) {
-    if (title_id != "PPSA38500" && title_id != "PPSA01547" && title_id != "PPSA29660") {
-        return false;
-    }
-    const char* preset = std::getenv("KYTY_RENDER_PRESET_PATCH");
-    if (preset == nullptr || *preset == '\0') {
-        return false;
-    }
-    return cheat_name.starts_with("1080p") || cheat_name.starts_with("720p");
-}
-
 bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error) {
-	if (Common::EqualNoCase(path.extension().string(), ".xml")) {
-		return LoadXmlPlan(path, plan, error);
-	}
+    if(Common::EqualNoCase(path.extension().string(),".xml")) return LoadXmlPlan(path,plan,error);
 	std::ifstream file(path, std::ios::binary);
 	if (!file) {
 		return Fail(error, "could not read cheat file");
@@ -380,14 +354,41 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 	plan->version  = root["version"].get<std::string>();
 	plan->process  = root["process"].get<std::string>();
 
+    // The local PPSA38500 catalog lacks source_base. Its offsets are RVAs.
+    // With the story trainer selected, require strict originals (including
+    // alignment padding) and overlap checks before any writes. Never search
+    // for the first occurrence of a one-byte original such as the O2 branch.
+    if (const char* trainer = std::getenv("KYTY_KEROSENE_PROBE_PATH");
+        trainer && *trainer && plan->title_id == "PPSA38500" && plan->version == "01.002.001" &&
+        plan->process == "eboot.bin" && plan->restart_only &&
+        root.value("verified_executable_sha256", "") == "f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772") {
+        plan->trainer_catalog = true;
+        plan->strict_rva = true; // source_base defaults to zero
+    }
+
     for (const auto& mod: root["mods"]) {
         CheatRecord cheat;
         cheat.name = mod["name"].get<std::string>();
         cheat.enabled = mod.value("enabled", true);
-        cheat.suppressed = cheat.enabled && RenderPresetOwnsResolution(plan->title_id, cheat.name);
-        if (cheat.suppressed) {
-            ::printf("Game patch: '%s' left out for this start: the render preset (KYTY_RENDER_PRESET_PATCH) owns the "
-                     "resolution; it stays selected\n", cheat.name.c_str());
+        if (mod.contains("conflicts") && mod["conflicts"].is_array()) {
+            for (const auto& c: mod["conflicts"]) if (c.is_string()) cheat.conflicts.push_back(c.get<std::string>());
+        }
+        // Identical shared hooks are safe at startup because the plan deduplicates
+        // exact writes. Keep actual differing writes and alternative modes exclusive.
+        if (plan->title_id == "PPSA38500") {
+            const bool bloom = cheat.name.starts_with("No Bloom");
+            const bool flare = cheat.name.starts_with("No lens flare");
+            if (bloom || flare) std::erase_if(cheat.conflicts, [&](const std::string& n) {
+                return bloom ? n.starts_with("No lens flare") : n.starts_with("No Bloom");
+            });
+            const auto* up = std::getenv("KYTY_UPSCALER");
+            const auto* preset = std::getenv("KYTY_UPSCALE_PRESET");
+            if (cheat.enabled && up && std::string_view(up).starts_with("hlx_") && preset &&
+                std::string_view(preset) != "dynamic" &&
+                (cheat.name.starts_with("1080p") || cheat.name.starts_with("720p"))) {
+                std::printf("Game patch: %s ignored for this launch; fixed HLX preset owns resolution\n", cheat.name.c_str());
+                cheat.suppressed = true;
+            }
         }
         if (cheat.enabled && !cheat.suppressed) plan->mod_names.push_back(cheat.name);
         for (const auto& entry: mod["memory"]) {
@@ -398,10 +399,22 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
                 write.off.size() != write.on.size()) {
                 return Fail(error, "invalid mod memory bytes");
             }
-            if (cheat.enabled && !cheat.suppressed) plan->writes.push_back(write);
+            // Several independent upstream patches intentionally share an identical hook.
+            // Coalesce only exact duplicates; strict validation still rejects differing overlaps.
+            if (cheat.enabled && !cheat.suppressed && std::none_of(plan->writes.begin(), plan->writes.end(), [&](const Write& old) {
+                    return old.source_address == write.source_address && old.off == write.off && old.on == write.on;
+                })) plan->writes.push_back(write);
             cheat.writes.push_back(std::move(write));
         }
         plan->cheats.push_back(std::move(cheat));
+    }
+    for (const auto& a: plan->cheats) if (a.enabled) {
+        for (const auto& b: plan->cheats) if (b.enabled && &a != &b) {
+            if (std::find(a.conflicts.begin(), a.conflicts.end(), b.name) != a.conflicts.end() ||
+                (plan->title_id == "PPSA38500" && a.name.starts_with("Weather fix") && b.name.starts_with("Weather fix"))) {
+                return Fail(error, "Conflicting patch selections: " + a.name + " / " + b.name);
+            }
+        }
     }
 	return true;
 }
@@ -412,14 +425,10 @@ bool ValidateGame(const Plan& plan, const Program* main_program, std::string* er
 	}
 	std::string title_id;
 	std::string version;
-	if (plan.xml) {
-		if (!SystemContentParamSfoGetString("TITLE_ID", &title_id) ||
-		    std::none_of(plan.title_ids.begin(), plan.title_ids.end(),
-		                 [&](const std::string& id) { return Common::EqualNoCase(id, title_id); })) {
-			return Fail(error, "the patch file is not for this game's title ID");
-		}
-		return true;
-	}
+    if(plan.xml) {
+        if(!SystemContentParamSfoGetString("TITLE_ID",&title_id) || std::none_of(plan.title_ids.begin(),plan.title_ids.end(),[&](const std::string& id){return Common::EqualNoCase(id,title_id);})) return Fail(error,"XML patch title mismatch");
+        return true;
+    }
 	if (!SystemContentParamSfoGetString("TITLE_ID", &title_id) ||
 	    !SystemContentParamSfoGetString("APP_VER", &version) ||
 	    !Common::EqualNoCase(main_program->file_name.filename().string(), plan.process) ||
@@ -439,8 +448,7 @@ void Translate(const Program& program, uint64_t source_base, uint64_t source_add
 }
 
 bool IsInsideProgram(const Program& program, uint64_t address, size_t size) {
-	return size != 0 && address >= program.base_vaddr &&
-	       address + size <= program.base_vaddr + program.mapped_size;
+	return size != 0 && address >= program.base_vaddr && address-program.base_vaddr <= program.mapped_size && size <= program.mapped_size-(address-program.base_vaddr);
 }
 
 bool IsZero(const std::vector<uint8_t>& bytes) {
@@ -504,8 +512,6 @@ bool TranslateAndValidate(Plan* plan, const Program& program, uint64_t source_ba
 	return true;
 }
 
-// The first place in the module's loaded segments where a pattern is, as an offset from the module's start; how many
-// places there are in *count (a pattern a patch author made should be there once).
 bool FindPattern(const Program& program, const std::vector<int16_t>& pattern, uint64_t* rva, int* count) {
 	*count           = 0;
 	const auto* ehdr = program.elf->GetEhdr();
@@ -513,7 +519,7 @@ bool FindPattern(const Program& program, const std::vector<int16_t>& pattern, ui
 	const auto  same = [](uint8_t byte, int16_t want) { return want < 0 || byte == static_cast<uint8_t>(want); };
 	for (Elf64_Half index = 0; index < ehdr->e_phnum; index++) {
 		const auto& segment = phdr[index];
-		if (segment.p_type != PT_LOAD || segment.p_filesz < pattern.size()) {
+		if (segment.p_type != PT_LOAD || segment.p_filesz < pattern.size() || segment.p_vaddr>program.mapped_size || segment.p_filesz>program.mapped_size-segment.p_vaddr) {
 			continue;
 		}
 		const auto* begin = reinterpret_cast<const uint8_t*>(program.base_vaddr + segment.p_vaddr);
@@ -528,60 +534,49 @@ bool FindPattern(const Program& program, const std::vector<int16_t>& pattern, ui
 	return *count > 0;
 }
 
-// XML: the patches' executable by its name. Each line is placed (a pattern searched, an address taken as the console's)
-// and the bytes it replaces read from the module. A patch with a line that cannot be placed is left out, the others stay.
-bool MatchesXml(Plan* plan, const Program& program, uint64_t* source_base) {
-	if (!Common::EqualNoCase(program.file_name.filename().string(), plan->process)) {
-		return false;
-	}
-	*source_base = kConsoleBase;
-	plan->writes.clear();
-	plan->mod_names.clear();
-	for (auto& cheat: plan->cheats) {
-		std::string problem;
-		for (auto& write: cheat.writes) {
-			if (!write.pattern.empty()) {
-				uint64_t rva   = 0;
-				int      count = 0;
-				if (!FindPattern(program, write.pattern, &rva, &count)) {
-					problem = "its pattern is not in " + plan->process;
-					break;
-				}
-				if (count > 1) {
-					::printf("Game patch: '%s': its pattern is in %s %d times, the first is patched\n", cheat.name.c_str(),
-					         plan->process.c_str(), count);
-				}
-				write.source_address = kConsoleBase + rva + static_cast<uint64_t>(write.mask_offset);
-			}
-			Translate(program, kConsoleBase, write.source_address, &write.target_address);
-			if (!IsInsideProgram(program, write.target_address, write.on.size())) {
-				problem = "an address is outside " + plan->process;
-				break;
-			}
-			write.off.assign(reinterpret_cast<const uint8_t*>(write.target_address),
-			                 reinterpret_cast<const uint8_t*>(write.target_address) + write.on.size());
-		}
-		if (!problem.empty()) {
-			if (cheat.enabled) {
-				::printf("Game patch: '%s' left out: %s (another version of the game?)\n", cheat.name.c_str(),
-				         problem.c_str());
-			}
-			cheat.enabled = false;
-			cheat.writes.clear();
-			continue;
-		}
-		if (cheat.enabled) {
-			plan->writes.insert(plan->writes.end(), cheat.writes.begin(), cheat.writes.end());
-			plan->mod_names.push_back(cheat.name);
-		}
-	}
-	return true;
+bool MatchesXml(Plan* plan,const Program& program,uint64_t* source_base) {
+    if(!Common::EqualNoCase(program.file_name.filename().string(),plan->process)) return false;
+    std::string ver;
+    if(!SystemContentParamSfoGetString("APP_VER",&ver)) return false;
+    *source_base=kConsoleBase;plan->writes.clear();plan->mod_names.clear();
+    for(auto& c:plan->cheats) {
+        if(!c.enabled) continue;
+        if(c.app_ver!=ver && c.app_ver!="mask") return false;
+        for(auto& w:c.writes) {
+            if(c.app_ver=="mask" && w.pattern.empty()) return false;
+            if(!w.pattern.empty()) {
+                uint64_t rva=0;int count=0;
+                if(!FindPattern(program,w.pattern,&rva,&count)||count!=1) return false;
+                const auto off=w.mask_offset;
+                if(off<0 && static_cast<uint64_t>(-(off+1))+1>rva) return false;
+                if(off>=0 && static_cast<uint64_t>(off)>UINT64_MAX-rva-kConsoleBase) return false;
+                w.source_address=kConsoleBase+rva+static_cast<uint64_t>(off);
+            }
+            if(w.source_address<kConsoleBase || w.source_address-kConsoleBase>=program.mapped_size) return false;
+            Translate(program,kConsoleBase,w.source_address,&w.target_address);
+            if(!StrictWriteRange(program,w)) return false;
+            // XML cannot authorize writes to executable alignment padding.
+            const auto rva=w.target_address-program.base_vaddr;
+            bool backed=false;
+            const auto* eh=program.elf->GetEhdr();const auto* ph=program.elf->GetPhdr();
+            for(unsigned i=0;i<eh->e_phnum;++i) {
+                if(ph[i].p_type==PT_LOAD && rva>=ph[i].p_vaddr && rva-ph[i].p_vaddr<=ph[i].p_filesz && w.on.size()<=ph[i].p_filesz-(rva-ph[i].p_vaddr)) backed=true;
+            }
+            if(!backed) return false;
+            w.off.assign(reinterpret_cast<const uint8_t*>(w.target_address),reinterpret_cast<const uint8_t*>(w.target_address)+w.on.size());
+            bool duplicate=false;
+            for(const auto& old:plan->writes) {
+                if(old.target_address==w.target_address && old.on==w.on && old.off==w.off) {duplicate=true;break;}
+                if(old.target_address<w.target_address+w.on.size() && w.target_address<old.target_address+old.on.size()) return false;
+            }
+            if(!duplicate)plan->writes.push_back(w);
+        }
+        plan->mod_names.push_back(c.name);
+    }
+    return true;
 }
-
 bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
-	if (plan->xml) {
-		return MatchesXml(plan, program, source_base);
-	}
+    if(plan->xml) return MatchesXml(plan,program,source_base);
     if (plan->strict_rva) {
         if (!Common::EqualNoCase(program.file_name.filename().string(),plan->process)) return false;
         *source_base=plan->source_base;
@@ -664,6 +659,10 @@ bool AllocateCave(Plan* plan, const Program& program, std::string* error) {
 	return true;
 }
 
+// Where the console loads a title's executable. A patch's writes are placed by their offsets, wherever the program
+// is loaded, but a number inside the patch's own code stays an address of the console's: the class of an object is
+// told by comparing its first word with one.
+
 
 struct Moved {
 	uint32_t moved = 0;
@@ -732,14 +731,13 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 	}
 
 	// The title's own executable is the one whose address on the console is known.
-	// Not for a PS Patch System XML file: its patches reach the game's code relative to where they are written, and a
-	// number in them that looks like a console address is a value (a hash compared with cmp, for one).
-	if (!plan->xml && plan->relocate_console_immediates &&
-	    Common::EqualNoCase(program.file_name.filename().string(), plan->process) && program.base_vaddr != kConsoleBase) {
+	if (plan->relocate_console_immediates && Common::EqualNoCase(program.file_name.filename().string(), plan->process) && program.base_vaddr != kConsoleBase) {
 		Moved moved;
 		for (auto& write: plan->writes) {
 			MoveConsoleAddresses(&write.on, program, &moved);
 		}
+        if (plan->trainer_catalog && moved.left != 0)
+            return Fail(error, "Offline trainer refused a patch with unresolved console addresses");
 		if (moved.moved != 0 || moved.left != 0) {
 			::printf("Game cheat: %u addresses of the console's layout in the patches' code moved to the game's here, %u left as "
 			         "written (they need the upper half of the address)\n",
@@ -769,12 +767,34 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 // with all other bytes checked and the module mapping verified.
 void PublishCheats(const Plan& plan, const Program* program, uint64_t source_base) {
     std::vector<LiveCheat> items;
+    std::vector<AppliedRange> ranges;
     for (const auto& entry : plan.cheats) {
         LiveCheat c;
         c.info.name = entry.name;
+        c.conflicts = entry.conflicts;
         c.info.enabled = entry.enabled;
         c.info.applied = entry.enabled && !entry.suppressed && program != nullptr;
-        if (program && !plan.restart_only && entry.writes.size() == 1) {
+        if (program != nullptr) {
+            for (const auto& w : entry.writes) {
+                uint64_t target = w.target_address;
+                if (target == 0 && w.pattern.empty()) {
+                    Translate(*program, source_base, w.source_address, &target);
+                }
+                if (target >= program->base_vaddr && target - program->base_vaddr < program->mapped_size) {
+                    ranges.push_back({target - program->base_vaddr, w.on.size(), entry.name, entry.enabled && !entry.suppressed});
+                }
+            }
+        }
+        bool shares_write = false;
+        for (const auto& w: entry.writes) for (const auto& other: plan.cheats) {
+            if (&other == &entry) continue;
+            for (const auto& ow: other.writes) {
+                if (w.pattern.empty() && ow.pattern.empty() &&
+                    w.source_address < ow.source_address + ow.on.size() &&
+                    ow.source_address < w.source_address + w.on.size()) shares_write = true;
+            }
+        }
+        if (program && !entry.suppressed && !plan.restart_only && !shares_write && entry.writes.size() == 1) {
             const auto& w = entry.writes.front();
             uint64_t target = 0;
             Translate(*program, source_base, w.source_address, &target);
@@ -801,6 +821,7 @@ void PublishCheats(const Plan& plan, const Program* program, uint64_t source_bas
     }
     std::scoped_lock lock(g_live_mutex);
     g_live_cheats = std::move(items);
+    g_applied_ranges = std::move(ranges);
     g_live_status = program ? "Matched game; code-hook changes require a restart" : "Cheat plan loaded; waiting for a matching game module";
 }
 
@@ -871,6 +892,11 @@ std::vector<CheatInfo> ListCheats() {
     return result;
 }
 
+std::vector<AppliedRange> AppliedRanges() {
+    std::scoped_lock lock(g_live_mutex);
+    return g_applied_ranges;
+}
+
 std::string CheatStatus() {
     std::scoped_lock lock(g_live_mutex);
     return g_live_status;
@@ -882,6 +908,16 @@ CheatToggleResult ToggleCheat(size_t index) {
         return {false, false, "No cheat at this position"};
     auto& c = g_live_cheats[index];
     const bool next = !c.info.enabled;
+    if (next) for (const auto& other: g_live_cheats) {
+        if (&other == &c || !other.info.enabled) continue;
+        const auto contains = [](const auto& names, const auto& name) {
+            return std::find(names.begin(), names.end(), name) != names.end();
+        };
+        if (contains(c.conflicts, other.info.name) || contains(other.conflicts, c.info.name) ||
+            (c.info.name.starts_with("Weather fix") && other.info.name.starts_with("Weather fix"))) {
+            return {false, false, "Disable conflicting patch first: " + other.info.name};
+        }
+    }
     bool changed_live = false;
     if (c.info.live) {
         // x86 instruction-byte replacement is atomic. Reject unexpected
@@ -940,30 +976,16 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
 		::printf("Game cheat error: %s\n", error.c_str());
 		return false;
 	}
-	if (plan.xml) {
-		// A patch for another version than the game's is left out; "mask" patches find their places themselves.
-		std::string version;
-		(void)SystemContentParamSfoGetString("APP_VER", &version);
-		size_t enabled = 0;
-		for (auto& cheat: plan.cheats) {
-			if (!cheat.app_ver.empty() && !Common::EqualNoCase(cheat.app_ver, "mask") && cheat.app_ver != version) {
-				if (cheat.enabled) {
-					::printf("Game patch: '%s' is for version %s, the game is %s: left out\n", cheat.name.c_str(),
-					         cheat.app_ver.c_str(), version.c_str());
-				}
-				cheat.enabled = false;
-				cheat.writes.clear();
-			}
-			enabled += cheat.enabled ? 1 : 0;
-		}
-		::printf("Game patch: %s, %zu patches, %zu on (%s)\n", plan_path.filename().string().c_str(), plan.cheats.size(),
-		         enabled, SelectionPath(plan_path).string().c_str());
-		if (enabled == 0) {
-			for (const auto& cheat: plan.cheats) {
-				if (!cheat.writes.empty()) ::printf("  available: %s\n", cheat.name.c_str());
-			}
-		}
-	}
+    if (plan.xml) {
+        uint64_t source=0;
+        if(!MatchesXml(&plan,*main_program,&source)) {
+            ::printf("Game patch: XML validation failed; no writes applied\n");
+            return false;
+        }
+        if(!ApplyWrites(&plan,*main_program,&error)) return false;
+        PublishCheats(plan,main_program,source);
+        return true;
+    }
     if (plan.strict_rva) {
         if (!TranslateAndValidate(&plan,*main_program,plan.source_base)) {
             ::printf("Game cheat error: exact-RVA plan failed validation; no writes applied\n");
@@ -977,7 +999,7 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
         return ApplyPending(main_program) && g_pending_plan==nullptr;
     }
     PublishCheats(plan, nullptr, 0);
-	if (plan.writes.empty() && !plan.xml) {
+	if (plan.writes.empty()) {
 		return true;
 	}
 
@@ -1025,6 +1047,7 @@ void Clear() {
     {
         std::scoped_lock lock(g_live_mutex);
         g_live_cheats.clear();
+        g_applied_ranges.clear();
         g_plan_path.clear();
         g_live_status = "No JSON cheat plan loaded";
     }

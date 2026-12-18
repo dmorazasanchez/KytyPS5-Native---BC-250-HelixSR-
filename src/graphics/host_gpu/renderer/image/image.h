@@ -61,6 +61,11 @@ public:
 	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer);
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
 	            uint64_t size);
+	// Both cached images and presenter-owned snapshots use the same scratch-buffer dependencies.
+	static void RecordUpload(vk::CommandBuffer command, vk::Image destination,
+	                         std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer,
+	                         uint64_t offset, uint64_t size,
+	                         std::span<const vk::ImageMemoryBarrier2> image_barriers = {});
 	void Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
 	              uint64_t size);
 	void CopyImage(Image& source);

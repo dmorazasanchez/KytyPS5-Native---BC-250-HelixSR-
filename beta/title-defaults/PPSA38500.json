@@ -1,6 +1,8 @@
 {
+  "upscaler": "hlx_dlss_e",
   "upscale_preset": "performance",
-  "framegen": "off",
+  "upscale_output": "3840x2160",
+  "framegen": "fsr3",
   "present": "Fifo",
   "nativeRt": "1",
   "env": {
@@ -25,7 +27,6 @@
     "KYTY_NATIVE_GPU_STREAM_REHEAD": "1",
     "KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE": "1",
     "KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH": "2",
-    "KYTY_UPSCALER_KEEP_TAA_HASHES": "1",
     "KYTY_AMM_FAST_RESERVE": "1",
     "KYTY_AMM_WINMAP": "1",
     "KYTY_VBLANK_LEAD_MS": "6",

@@ -1,0 +1,497 @@
+// Fixed 2x, headless. Link the production Generator with synthetic native inputs.
+// No window, guest, driver controls, external upscaler or inter-process waits.
+#include "graphics/presentation/window/frameGen.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <filesystem>
+#include <unistd.h>
+VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
+using namespace Libs::Graphics;
+namespace {
+constexpr uint32_t N = 6;
+uint32_t GW = 1920, GH = 1080;     // guide (depth/motion) size
+uint32_t FW = 1920, FH = 1080;     // FG working/output size (HUD-less & generated output)
+uint32_t SW = 3840, SH = 2160;     // real display source size
+uint32_t working_h = 1080;         // FgPresenterWorkingHeight() (0 = full output)
+VkDeviceSize gplane = 0, hplane = 0, bytes = 0;
+constexpr VkImageSubresourceLayers layer = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+constexpr auto dma = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+GraphicContext ctx;
+VkDevice dev;
+VkDeviceMemory guides;
+uint32_t slot;
+VkQueryPool pool;
+bool detail, sdk_history, plain, hdr, of_div4, no_local;
+vk::Format format = vk::Format::eR8G8B8A8Unorm;
+struct Job {
+    char name[100];
+};
+Job jobs[160];
+uint32_t count, barriers, images;
+float total, flow, interp;
+
+void check(bool ok, const char *what) {
+    if (!ok) {
+        fprintf(stderr, "failed: %s\n", what);
+        std::exit(1);
+    }
+}
+#define VK(call) check((call) == VK_SUCCESS, #call)
+uint32_t type(VkMemoryRequirements req, VkMemoryPropertyFlags flags) {
+    auto &props = ctx.physical_device_memory_properties;
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i)
+        if ((req.memoryTypeBits & (1u << i)) &&
+            (VkMemoryPropertyFlags(props.memoryTypes[i].propertyFlags) & flags) == flags)
+            return i;
+    check(false, "memory type");
+    return 0;
+}
+VkDeviceMemory alloc(VkMemoryRequirements req, VkMemoryPropertyFlags flags, const void *next = nullptr) {
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, next, req.size, type(req, flags)};
+    VkDeviceMemory mem;
+    VK(vkAllocateMemory(dev, &ai, nullptr, &mem));
+    return mem;
+}
+void VKAPI_CALL barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                        VkDependencyFlags flags, uint32_t m, const VkMemoryBarrier *mb, uint32_t b,
+                        const VkBufferMemoryBarrier *bb, uint32_t i, const VkImageMemoryBarrier *ib) {
+    ++barriers;
+    images += i;
+    vkCmdPipelineBarrier(cmd, src, dst, flags, m, mb, b, bb, i, ib);
+}
+PFN_vkVoidFunction VKAPI_CALL proc(VkDevice device, const char *name) {
+    if (!strcmp(name, "vkCmdPipelineBarrier"))
+        return reinterpret_cast<PFN_vkVoidFunction>(barrier);
+    return vkGetDeviceProcAddr(device, name);
+}
+void mark(VkCommandBuffer cmd, const char *name) {
+    check(count < std::size(jobs), "query capacity");
+    snprintf(jobs[count].name, sizeof(Job), "%s", name);
+    vkCmdWriteTimestamp(cmd, count ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool,
+                        count);
+    ++count;
+}
+} // namespace
+extern "C" void kyty_ffx_job_hook(VkCommandBuffer cmd, const wchar_t *name, int kind, const uint32_t *dim) {
+    if (!detail)
+        return;
+    char buf[100];
+    if (dim)
+        snprintf(buf, sizeof(buf), "%ls_%ux%u", name, dim[0], dim[1]);
+    else
+        snprintf(buf, sizeof(buf), "%ls_%d", name ? name : L"end", kind);
+    mark(cmd, buf);
+}
+namespace Libs::Graphics {
+void PerformanceOverlayRecordFrameGenGpuMs(float t, float f, float i) {
+    total = t;
+    flow = f;
+    interp = i;
+}
+bool GraphicContext::CreateImage(const vk::ImageCreateInfo &ci, VulkanImage &im) {
+    VkImage image;
+    VK(vkCreateImage(dev, reinterpret_cast<const VkImageCreateInfo *>(&ci), nullptr, &image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(dev, image, &req);
+    im = {image, alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), ci.usage};
+    VK(vkBindImageMemory(dev, image, im.memory, 0));
+    return true;
+}
+void GraphicContext::DeleteImage(VulkanImage &im) {
+    vkDestroyImage(dev, im.image, nullptr);
+    vkFreeMemory(dev, im.memory, nullptr);
+    im = {};
+}
+} // namespace Libs::Graphics
+namespace NativeUpscaler {
+bool FgHasHudless() {
+    return true;
+}
+bool FgRequiresHudless() {
+    return !sdk_history;
+}
+uint32_t FgDepthFlags() {
+    return 3;
+}
+FrameGenMode FrameGen() {
+    return FrameGenMode::Fsr3;
+}
+bool FrameGenActive() {
+    return true;
+}
+bool FgMemoryTick() {
+    return true;
+}
+void FgPresenterInUse(bool) {}
+void FgNotePresenterMemory(uint32_t, uint32_t, uint64_t) {}
+void FgPresenterFailed() {}
+uint32_t FgPresenterWorkingHeight() {
+    return working_h;
+}
+int FgBufferFd(const FgFrame &, uint64_t *size) {
+    VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, guides, dma};
+    int fd;
+    VK(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetMemoryFdKHR(dev, &get, &fd));
+    *size = bytes;
+    return fd;
+}
+void FgRelease(int) {}
+bool FgTake(uint64_t after, FgFrame *f, uint64_t) {
+    f->seq = after + 1;
+    f->buffer_generation = 1;
+    f->set = slot;
+    f->capacity_w = f->render_w = GW;
+    f->capacity_h = f->render_h = GH;
+    f->output_w = SW;
+    f->output_h = SH;
+    f->depth = {2 * slot * gplane, GW, GH, GW};
+    f->motion = {(2 * slot + 1) * gplane, GW, GH, GW};
+    f->hudless = {2 * N * gplane + slot * hplane, FW, FH, FW};
+    f->hudless_ok = true;
+    f->jitter[0] = (int(slot % 3) - 1) * 0.25f;
+    f->jitter[1] = slot % 2 ? 0.25f : -0.25f;
+    f->mv_scale[0] = f->mv_scale[1] = 1;
+    f->near_plane = .1f;
+    f->far_plane = 10000;
+    f->fov_y = 1;
+    f->frame_ms = 1000.f / 30;
+    return true;
+}
+} // namespace NativeUpscaler
+namespace {
+VulkanImage image(uint32_t w, uint32_t h) {
+    vk::ImageCreateInfo ci{};
+    ci.imageType = vk::ImageType::e2D;
+    ci.extent = vk::Extent3D{w, h, 1};
+    ci.format = format;
+    ci.samples = vk::SampleCountFlagBits::e1;
+    ci.arrayLayers = ci.mipLevels = 1;
+    ci.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+               vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc;
+    VulkanImage im;
+    ctx.CreateImage(ci, im);
+    return im;
+}
+struct Buffer {
+    VkBuffer buffer;
+    VkDeviceMemory mem;
+    uint32_t *data;
+    Buffer(VkDeviceSize size, bool exportable) {
+        VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, dma};
+        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, exportable ? &ext : nullptr, 0, size,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VK(vkCreateBuffer(dev, &ci, nullptr, &buffer));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev, buffer, &req);
+        VkExportMemoryAllocateInfo ex{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr, dma};
+        mem = alloc(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    exportable ? &ex : nullptr);
+        VK(vkBindBufferMemory(dev, buffer, mem, 0));
+        void *p;
+        VK(vkMapMemory(dev, mem, 0, size, 0, &p));
+        data = static_cast<uint32_t *>(p);
+    }
+    ~Buffer() {
+        vkUnmapMemory(dev, mem);
+        vkDestroyBuffer(dev, buffer, nullptr);
+        vkFreeMemory(dev, mem, nullptr);
+    }
+};
+// RGBA8 test colour to A2B10G10R10 (treated as PQ by the HDR path): replicate the top bits.
+uint32_t encode(uint32_t c) {
+    if (!hdr)
+        return c;
+    uint32_t out = 3u << 30;
+    for (unsigned k = 0; k < 3; k++) {
+        uint32_t v = (c >> (8 * k)) & 255;
+        out |= ((v << 2) | (v >> 6)) << (10 * k);
+    }
+    return out;
+}
+// Periodic textured pan, moving foreground, static occluder, HUD only on the composite.
+void fill(uint32_t s, uint32_t *data, uint32_t *composite, int speed) {
+    auto *depth = data + 2 * s * gplane / 4;
+    auto *mv = depth + gplane / 4;
+    auto *color = data + (2 * N * gplane + s * hplane) / 4;
+    auto sample = [&](uint32_t x, uint32_t y, uint32_t rw, uint32_t rh, float *out_d, float *out_dx) {
+        const uint32_t sx = x * 1920 / rw, sy = y * 1080 / rh;
+        const bool post = (sx > 820 && sx < 900 && sy > 210);
+        const bool car = !post && sy > 740 && sy < 920 && (sx + s * 4) % 24 < 16;
+        const int dx = post ? 0 : car ? 4 : speed;
+        const uint32_t u = (sx + s * dx) % (car || speed == 4 ? 24 : 72);
+        if (out_d) *out_d = post ? .1f : car ? .04f : .001f + .00001f * (sy + u);
+        if (out_dx) *out_dx = float(dx) * float(rw) / 1920.0f;
+        uint32_t c = post  ? 0xff393939
+                     : car ? 0xff3050ac
+                           : 0xff000000 | ((u * 3 + sy / 4) % 240) | (((u / 9 * 11 + sy / 2) % 230) << 8) |
+                                 (((u * 7 + sy / 5) % 256) << 16);
+        return encode(c);
+    };
+    for (uint32_t y = 0; y < GH; y++)
+        for (uint32_t x = 0; x < GW; x++) {
+            float d = 0, dx = 0;
+            sample(x, y, GW, GH, &d, &dx);
+            const uint32_t i = y * GW + x;
+            depth[i] = std::bit_cast<uint32_t>(d);
+            mv[i] = std::bit_cast<uint16_t>(static_cast<_Float16>(dx));
+        }
+    for (uint32_t y = 0; y < FH; y++)
+        for (uint32_t x = 0; x < FW; x++)
+            color[y * FW + x] = sample(x, y, FW, FH, nullptr, nullptr);
+    for (uint32_t y = 0; y < SH; y++)
+        for (uint32_t x = 0; x < SW; x++) {
+            const uint32_t sx = x * 1920 / SW, sy = y * 1080 / SH;
+            uint32_t c = sample(x, y, SW, SH, nullptr, nullptr);
+            if (sx > 75 && sx < 260 && sy > 75 && sy < 98)
+                c = encode(0xffffffff);
+            composite[y * SW + x] = c;
+        }
+}
+void transit(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                           nullptr,
+                           VK_ACCESS_MEMORY_WRITE_BIT,
+                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                           from,
+                           to,
+                           VK_QUEUE_FAMILY_IGNORED,
+                           VK_QUEUE_FAMILY_IGNORED,
+                           image,
+                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &b);
+}
+using Clock = std::chrono::steady_clock;
+double ms(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+void run(int frames, int speed, float period, bool verify) {
+    VkCommandPool commands;
+    VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, 0};
+    VK(vkCreateCommandPool(dev, &pc, nullptr, &commands));
+    VkCommandBuffer cmd;
+    VkCommandBufferAllocateInfo ac{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, commands,
+                                   VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VK(vkAllocateCommandBuffers(dev, &ac, &cmd));
+    VkFence fence;
+    VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK(vkCreateFence(dev, &fc, nullptr, &fence));
+    VkQueryPoolCreateInfo qc{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
+                             std::size(jobs)};
+    VK(vkCreateQueryPool(dev, &qc, nullptr, &pool));
+    auto begin = [&] {
+        VK(vkResetCommandPool(dev, commands, 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VK(vkBeginCommandBuffer(cmd, &bi));
+    };
+    double submit_ms;
+    auto finish = [&] {
+        VK(vkEndCommandBuffer(cmd));
+        VK(vkResetFences(dev, 1, &fence));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd};
+        auto start = Clock::now();
+        VK(vkQueueSubmit(ctx.queue, 1, &si, fence));
+        submit_ms = ms(start, Clock::now());
+        VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000));
+    };
+    const VkExtent3D full = {SW, SH, 1};
+    Buffer inputs(bytes, true), staging(std::max<VkDeviceSize>(SW * SH, FW * FH) * 4, false);
+    guides = inputs.mem;
+    VulkanImage real[N], out = image(FW, FH);
+    for (unsigned s = 0; s < N; s++) {
+        real[s] = image(SW, SH);
+        fill(s, inputs.data, staging.data, speed);
+        begin();
+        transit(cmd, real[s].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy copy{0, 0, 0, layer, {}, full};
+        vkCmdCopyBufferToImage(cmd, staging.buffer, real[s].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        transit(cmd, real[s].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        finish();
+    }
+    {
+        std::filesystem::path freq;
+        for (const auto &hw : std::filesystem::directory_iterator("/sys/class/drm/card1/device/hwmon"))
+            if (std::filesystem::exists(hw.path() / "freq1_input"))
+                freq = hw.path() / "freq1_input";
+        FrameGen::Generator fg(ctx);
+        fg.SetHdr(hdr);
+        MasterSemaphore timeline;
+        for (int n = 0; n < frames; n++) {
+            slot = n % N;
+            auto &src = real[slot];
+            FrameGen::Target a{src.image, format, {SW, SH}, src.usage, uint64_t(n + 1)};
+            FrameGen::Target b{out.image, a.format, {FW, FH}, out.usage};
+            begin();
+            count = barriers = images = 0;
+            vkCmdResetQueryPool(cmd, pool, 0, std::size(jobs));
+            auto start = Clock::now();
+            mark(cmd, "inputs");
+            check(fg.Begin(cmd, a), "Begin");
+            transit(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            transit(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            check(fg.Record(cmd, a, b) == (n != 0), "Record/reset");
+            mark(cmd, "stop");
+            double record = ms(start, Clock::now());
+            transit(cmd, src.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            if (verify && n >= frames - int(N)) {
+                transit(cmd, out.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                VkBufferImageCopy copy{0, 0, 0, layer, {}, {FW, FH, 1}};
+                vkCmdCopyImageToBuffer(cmd, out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, 1,
+                                       &copy);
+            }
+            finish();
+            auto end = Clock::now();
+            fg.Submitted(n + 1);
+            timeline.completed = n + 1;
+            total = 0;
+            fg.Retire(timeline);
+            check(plain || total > 0, "timing");
+            uint64_t ticks[std::size(jobs)];
+            VK(vkGetQueryPoolResults(dev, pool, 0, count, sizeof(ticks), ticks, sizeof(uint64_t),
+                                     VK_QUERY_RESULT_64_BIT));
+            if (n == 1) {
+                printf("frame,mhz,gpu,fg,of,fi,record,submit,wall,barriers,images");
+                if (detail)
+                    for (unsigned j = 0; j < count - 1; j++)
+                        printf(",%u_%s", j, jobs[j].name);
+                puts("");
+            }
+            if (n) {
+                long long hz = 0;
+                std::ifstream(freq) >> hz;
+                printf("%d,%lld,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u", n, hz / 1000000,
+                       (ticks[count - 1] - ticks[0]) * period * 1e-6, total, flow, interp, record, submit_ms,
+                       ms(start, end), barriers, images);
+                if (detail)
+                    for (unsigned j = 0; j < count - 1; j++)
+                        printf(",%.6f", (ticks[j + 1] - ticks[j]) * period * 1e-6);
+                puts("");
+            }
+            if (verify && n >= frames - int(N)) {
+                uint64_t h = 14695981039346656037ull;
+                for (unsigned i = 0; i < FW * FH; i++)
+                    h = (h ^ staging.data[i]) * 1099511628211ull;
+                fprintf(stderr, "hash %d %016llx\n", n, (unsigned long long)h);
+            }
+        }
+        check(fg.Quiescent(), "retirement");
+        fg.ReleaseQuiescent();
+    }
+    for (auto &im : real)
+        ctx.DeleteImage(im);
+    ctx.DeleteImage(out);
+    vkDestroyQueryPool(dev, pool, nullptr);
+    vkDestroyFence(dev, fence, nullptr);
+    vkDestroyCommandPool(dev, commands, nullptr);
+}
+} // namespace
+int main(int argc, char **argv) {
+    bool probe = argc == 2 && !strcmp(argv[1], "probe");
+    int frames = !probe && argc > 1 ? atoi(argv[1]) : 180;
+    int speed = argc > 2 ? atoi(argv[2]) : 12;
+    bool verify = false;
+    for (int i = 3; i < argc; i++) {
+        const char *f = argv[i];
+        bool known = true;
+        if (!strcmp(f, "jobs")) detail = true;
+        else if (!strcmp(f, "sdk")) sdk_history = true;
+        else if (!strcmp(f, "plain")) plain = true;
+        else if (!strcmp(f, "verify")) verify = true;
+        else if (!strcmp(f, "hdr")) hdr = true;
+        else if (!strcmp(f, "fg2160")) { SW = 3840; SH = 2160; FW = 3840; FH = 2160; working_h = 2160; }
+        else if (!strcmp(f, "fg1440")) { SW = 3840; SH = 2160; FW = 2560; FH = 1440; working_h = 1440; }
+        else if (!strcmp(f, "fg1080")) { SW = 1920; SH = 1080; FW = 1920; FH = 1080; working_h = 1080; }
+        else if (!strcmp(f, "guides1440")) { GW = 2560; GH = 1440; }
+        else if (!strcmp(f, "guides1080")) { GW = 1920; GH = 1080; }
+        else if (!strcmp(f, "guides720")) { GW = 1280; GH = 720; }
+        else if (!strcmp(f, "guides540")) { GW = 960; GH = 540; }
+        else if (!strcmp(f, "ofdiv4")) of_div4 = true;
+        else if (!strcmp(f, "nolocal")) no_local = true;
+        else known = false;
+        check(known, "usage: fg_bench [probe | frames [pan [jobs|verify|sdk|plain|hdr|fg2160|fg1440|fg1080|guides1440|guides1080|guides720|guides540|ofdiv4|nolocal ...]]]");
+    }
+    gplane = (VkDeviceSize(GW) * GH * 4 + 65535) & ~VkDeviceSize(65535);
+    hplane = (VkDeviceSize(FW) * FH * 4 + 65535) & ~VkDeviceSize(65535);
+    bytes = 2 * N * gplane + N * hplane;
+    if (hdr)
+        format = vk::Format::eA2B10G10R10UnormPack32;
+    check(!(detail && plain), "jobs needs timing (not plain)");
+    check(frames >= 18 && frames <= 1200 && (speed == 0 || speed == 4 || speed == 12 || speed == 24),
+          "frames [18..1200], pan [0,4,12,24]");
+    for (auto key : {"KYTY_FRAMEGEN_CAMERA_NEAR", "KYTY_FRAMEGEN_CAMERA_FAR", "KYTY_FRAMEGEN_CAMERA_FOV_DEG",
+                     "KYTY_FRAMEGEN_DEPTH_INFINITE", "KYTY_FRAMEGEN_DUMP", "KYTY_FRAMEGEN_DEBUG_VIEW"})
+        unsetenv(key);
+    setenv("KYTY_FRAMEGEN_TIMING", plain ? "0" : "1", 1);
+    setenv("KYTY_FRAMEGEN_LOCAL", no_local ? "0" : "0.5,0.10,0.30", 1);
+    for (auto key : {"KYTY_FRAMEGEN_EDGE", "KYTY_FRAMEGEN_STEADY", "KYTY_FRAMEGEN_RGBA8_HUD_GUARD"})
+        setenv(key, "1", 1);
+    setenv("KYTY_FRAMEGEN_PG", no_local ? "0" : "1", 1);
+    setenv("KYTY_FRAMEGEN_MV_CHECK", "0", 1);
+    setenv("KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR", of_div4 ? "4" : "2", 1);
+    VkApplicationInfo app{
+        VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "fg_bench", 1, nullptr, 0, VK_API_VERSION_1_3};
+    const char *surface = VK_KHR_SURFACE_EXTENSION_NAME;
+    VkInstanceCreateInfo ci{
+        VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, probe ? 1u : 0u, &surface};
+    VkInstance inst;
+    VK(vkCreateInstance(&ci, nullptr, &inst));
+    auto &d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    d.init(vkGetInstanceProcAddr);
+    d.init(vk::Instance(inst));
+    VkPhysicalDevice gpu;
+    uint32_t num = 1;
+    VK(vkEnumeratePhysicalDevices(inst, &num, &gpu));
+    ctx.physical_device = gpu;
+    ctx.physical_device_memory_properties = ctx.physical_device.getMemoryProperties();
+    auto props = ctx.physical_device.getProperties();
+    auto q = ctx.physical_device.getQueueFamilyProperties()[0];
+    check(strstr(props.deviceName, "BC-250") && q.timestampValidBits == 64 &&
+              (q.queueFlags & vk::QueueFlagBits::eGraphics),
+          "BC-250 graphics queue");
+    VkPhysicalDeviceAntiLagFeaturesAMD anti{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
+    VkPhysicalDevicePresentWaitFeaturesKHR wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &anti};
+    VkPhysicalDevicePresentIdFeaturesKHR id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &wait};
+    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &id};
+    VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12};
+    vkGetPhysicalDeviceFeatures2(gpu, &features);
+    fprintf(stderr, "%s ticks %.1f ns antiLag=%u presentId=%u presentWait=%u\n", props.deviceName.data(),
+            props.limits.timestampPeriod, anti.antiLag, id.presentId, wait.presentWait);
+    const char *extensions[] = {"VK_EXT_external_memory_dma_buf",
+                                "VK_KHR_external_memory_fd",
+                                "VK_KHR_swapchain",
+                                "VK_KHR_present_id",
+                                "VK_KHR_present_wait",
+                                "VK_AMD_anti_lag"};
+    float priority = 1;
+    VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &priority};
+    if (!probe)
+        v13.pNext = nullptr;
+    VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,         &features, 0, 1, &queue, 0, nullptr,
+                          probe ? uint32_t(std::size(extensions)) : 2u, extensions};
+    VK(vkCreateDevice(gpu, &dc, nullptr, &dev));
+    ctx.device = dev;
+    d.init(ctx.device);
+    if (probe) {
+        fprintf(stderr, "device procs antiLag=%d presentWait=%d\n",
+                !!vkGetDeviceProcAddr(dev, "vkAntiLagUpdateAMD"),
+                !!vkGetDeviceProcAddr(dev, "vkWaitForPresentKHR"));
+        if (anti.antiLag && d.vkAntiLagUpdateAMD) {
+            VkAntiLagDataAMD off{VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, nullptr, VK_ANTI_LAG_MODE_OFF_AMD};
+            d.vkAntiLagUpdateAMD(dev, &off);
+            fprintf(stderr, "OFF call returned\n");
+        }
+    } else {
+        d.vkGetDeviceProcAddr = proc;
+        ctx.queue = ctx.device.getQueue(0, 0);
+        run(frames, speed, props.limits.timestampPeriod, verify);
+    }
+    vkDestroyDevice(dev, nullptr);
+    vkDestroyInstance(inst, nullptr);
+}

@@ -66,6 +66,9 @@ void computeOpticalFlowFieldMvs(FfxUInt32x2 dtID, FfxFloat32x2 fOpticalFlowVecto
 
 void computeOpticalFlowVectorField(FfxInt32x2 iPxPos)
 {
+    // Ignore padded lanes and keep both 3x3 neighbourhoods inside the supplied flow texture.
+    const FfxInt32x2 grid = GetOpticalFlowSize2();
+    if (!IsOnScreen(iPxPos, grid)) return;
     FfxFloat32x2 fOpticalFlowVector = FfxFloat32x2(0.0, 0.0);
     FfxFloat32x2 fOpticalFlowVector3x3Avg = FfxFloat32x2(0.0, 0.0);
     FfxInt32 size = 1;
@@ -75,6 +78,7 @@ void computeOpticalFlowVectorField(FfxInt32x2 iPxPos)
         for(FfxInt32 x = -size; x <= size; x++) {
 
             FfxInt32x2 samplePos = iPxPos + FfxInt32x2(x, y);
+            if (!IsOnScreen(samplePos, grid)) continue;
 
             FfxFloat32x2 vs = LoadOpticalFlow(samplePos);
             FfxFloat32   fConfidenceFactor = ffxMax(FFX_FRAMEINTERPOLATION_EPSILON, LoadOpticalFlowConfidence(samplePos));
@@ -90,6 +94,7 @@ void computeOpticalFlowVectorField(FfxInt32x2 iPxPos)
         }
     }
 
+    if (sw <= FFX_FRAMEINTERPOLATION_EPSILON) return;
     fOpticalFlowVector3x3Avg /= sw;
 
 
@@ -98,6 +103,7 @@ void computeOpticalFlowVectorField(FfxInt32x2 iPxPos)
         for(FfxInt32 x = -size; x <= size; x++) {
 
             FfxInt32x2 samplePos = iPxPos + FfxInt32x2(x, y);
+            if (!IsOnScreen(samplePos, grid)) continue;
 
             FfxFloat32x2 vs = LoadOpticalFlow(samplePos);
 

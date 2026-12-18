@@ -1,6 +1,10 @@
 #include "common/liveFlags.h"
 
+#include <charconv>
 #include <chrono>
+#include <filesystem>
+#include <optional>
+#include <string_view>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -21,7 +25,10 @@ std::mutex                 g_mutex;   // g_values, g_log
 std::map<std::string, int> g_values;  // the live file's NAME=VALUE pairs
 std::FILE*                 g_log = nullptr;
 
-std::string Dir(const char* xdg, const char* fallback) {
+std::string Dir(const char* root, const char* xdg, const char* fallback) {
+	if (const char* v = std::getenv(root); v != nullptr && *v != '\0') {
+		return v;
+	}
 	if (const char* v = std::getenv(xdg); v != nullptr && *v != '\0') {
 		return std::string(v) + "/KytyPS5-Native";
 	}
@@ -32,7 +39,9 @@ std::string Dir(const char* xdg, const char* fallback) {
 // Under g_mutex.
 void WriteLocked(const char* line) {
 	if (g_log == nullptr) {
-		const std::string dir = Dir("XDG_DATA_HOME", "/.local/share") + "/logs";
+		const std::string dir = Dir("KYTYPS5_STATE_ROOT", "XDG_DATA_HOME", "/.local/share") + "/logs";
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
 		g_log                 = std::fopen((dir + "/live.log").c_str(), "a");
 		if (g_log == nullptr) {
 			return;
@@ -45,6 +54,20 @@ void WriteLocked(const char* line) {
 	std::strftime(stamp, sizeof(stamp), "%H:%M:%S", &tm);
 	std::fprintf(g_log, "%s %s\n", stamp, line);
 	std::fflush(g_log);
+}
+
+// Validate the local bounded controls while retaining the backend's other
+// integer switches, including signed defaults and multi-valued stream modes.
+std::optional<int> ParseValue(std::string_view name, std::string_view value) {
+	int v = 0;
+	auto [end, err] = std::from_chars(value.data(), value.data() + value.size(), v);
+	if (err != std::errc{} || end != value.data() + value.size()) return {};
+	if ((name == "KYTY_APR_DIRECT" || name == "KYTY_AMM_FAST_RESERVE") && (v < 0 || v > 2)) return {};
+	if (name == "KYTY_AUDIO_PROPAGATION_REFLECT" && (v < 0 || v > 100)) return {};
+	if ((name == "KYTY_AMM_DEMOTE" || name == "KYTY_AMM_RESIDENT_PACK" || name == "KYTY_AMPR_CROSS_WAKE" ||
+	     name == "KYTY_EVENT_FLAG_WAKE_UNLOCKED" || name == "KYTY_SEMAPHORE_WAKE_UNLOCKED" ||
+	     name == "KYTY_AUDIO_PROPAGATION" || name == "KYTY_AUDIO_PROPAGATION_LOG") && v != 0 && v != 1) return {};
+	return v;
 }
 
 std::map<std::string, int> Parse(const std::string& path) {
@@ -65,18 +88,18 @@ std::map<std::string, int> Parse(const std::string& path) {
 		};
 		const std::string name = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
 		if (!name.empty() && !value.empty()) {
-			values[name] = std::atoi(value.c_str());
+			if (auto v = ParseValue(name, value)) values[name] = *v;
 		}
 	}
 	return values;
 }
 
-void Poll() {
-	const std::string path = Dir("XDG_CONFIG_HOME", "/.config") + "/live";
+void Poll(std::stop_token stop) {
+	const std::string path = Dir("KYTYPS5_CONFIG_ROOT", "XDG_CONFIG_HOME", "/.config") + "/live";
 	struct ::timespec last {};
 	off_t             last_size = -1;
 	bool              existed   = false;
-	for (;;) {
+	while (!stop.stop_requested()) {
 		struct ::stat st {};
 		const bool    exists = ::stat(path.c_str(), &st) == 0;
 		if (exists != existed || (exists && (st.st_mtim.tv_sec != last.tv_sec || st.st_mtim.tv_nsec != last.tv_nsec ||
@@ -105,8 +128,10 @@ void Poll() {
 }
 
 void StartOnce() {
-	static std::once_flag once;
-	std::call_once(once, [] { std::thread(Poll).detach(); });
+	static std::jthread worker([](std::stop_token stop) {
+		const char* safe = std::getenv("KYTYPS5_SAFE_LAUNCH");
+		if (safe == nullptr || safe[0] != '1') Poll(stop);
+	});
 }
 
 } // namespace
@@ -124,7 +149,7 @@ int Lookup(const char* name, int fallback) {
 		}
 	}
 	if (const char* v = std::getenv(name); v != nullptr && *v != '\0') {
-		return std::atoi(v);
+		return ParseValue(name, v).value_or(fallback);
 	}
 	return fallback;
 }

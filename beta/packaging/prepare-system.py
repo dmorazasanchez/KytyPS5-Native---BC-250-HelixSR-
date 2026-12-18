@@ -86,6 +86,10 @@ def patched_module():
 
 def wanted():
     want = dict(PATCHED if patched_module() else STOCK)
+    # Only offer extra settings when the running patched module exposes them.
+    if patched_module():
+        for name,value in {'bc250_gfx_queues':'2','bc250_mtype_rw':'1','bc250_tlb_flush_type':'0','bc250_flush_by_runlist':'3','bc250_fault_prefault':'16'}.items():
+            if R('/sys/module/amdgpu/parameters/'+name).exists(): want[name]=value
     return want
 
 

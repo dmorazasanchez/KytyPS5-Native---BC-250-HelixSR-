@@ -102,13 +102,27 @@ FetchContent_Declare(
 	GIT_SHALLOW FALSE
 	SOURCE_SUBDIR build/cmake
 )
-# KYL4 archives (the ZArchive layout with LZ4 blocks, as HelixSR writes them). LZ4 is built in from source, as zstd
-# is, so neither the emulator nor kyl4conv needs a system liblz4. Plain zstd archives read as before either way.
-option(KYTY_ZARCHIVE_LZ4 "Read KYL4 (LZ4) ZArchives" ON)
-set(kyty_zarchive_kyl4_patch "")
+# KYL4 archives (the ZArchive layout with LZ4 blocks, as HelixSR writes them). LZ4 is built in from source (MastaG
+# b6e576250), so neither the emulator nor kyl4conv needs a system liblz4. KYTY_ZARCHIVE_FAST adds the bounded parallel
+# reader with coalesced reads (zarchive-fast-kyl4.patch).
+set(kyty_archive_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(kyty_archive_default ON)
+endif()
+option(KYTY_ZARCHIVE_LZ4 "Enable KYL4 archive reading" ${kyty_archive_default})
+option(KYTY_ZARCHIVE_FAST "Use bounded parallel archive reader with coalesced reads" ${kyty_archive_default})
+set(kyty_zarchive_patch_command "${GIT_EXECUTABLE}" apply --ignore-whitespace
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-reader.patch")
+if(KYTY_ZARCHIVE_FAST AND KYTY_ZARCHIVE_LZ4)
+    set(kyty_zarchive_patch_command "${GIT_EXECUTABLE}" apply --ignore-whitespace
+        "${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-fast-kyl4.patch")
+elseif(KYTY_ZARCHIVE_LZ4)
+    list(APPEND kyty_zarchive_patch_command COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
+        "${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-kyl4.patch"
+        COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
+        "${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-io-profile.patch")
+endif()
 if(KYTY_ZARCHIVE_LZ4)
-	set(kyty_zarchive_kyl4_patch COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
-		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-kyl4.patch")
 	# Only lib/lz4.c and lib/lz4hc.c are built (kyty_lz4 below), not lz4's own CMake project or its command-line tool.
 	FetchContent_Declare(
 		lz4
@@ -124,9 +138,7 @@ FetchContent_Declare(
 	GIT_REPOSITORY https://github.com/Exzap/ZArchive.git
 	GIT_TAG d2c717730092c7bf8cbb033b12fd4001b7c4d932
 	GIT_SHALLOW FALSE
-	PATCH_COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
-		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-reader.patch"
-		${kyty_zarchive_kyl4_patch}
+	PATCH_COMMAND ${kyty_zarchive_patch_command}
 	SOURCE_SUBDIR kyty-library-only
 )
 FetchContent_MakeAvailable(zstd zarchive_source)
@@ -153,6 +165,9 @@ add_library(zarchive STATIC
 	"${zarchive_source_SOURCE_DIR}/src/sha_256.c"
 )
 add_library(ZArchive::zarchive ALIAS zarchive)
+if(KYTY_ZARCHIVE_FAST AND KYTY_ZARCHIVE_LZ4)
+    target_compile_definitions(zarchive INTERFACE KYTY_ZARCHIVE_FAST_ENABLED=1)
+endif()
 target_include_directories(zarchive SYSTEM PUBLIC "${zarchive_source_SOURCE_DIR}/include")
 target_include_directories(zarchive PRIVATE "${zstd_SOURCE_DIR}/lib")
 target_link_libraries(zarchive PRIVATE libzstd_static)

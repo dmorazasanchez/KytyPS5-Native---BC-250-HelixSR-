@@ -33,6 +33,20 @@ FFX_STATIC const FfxFloat32 FFX_FRAMEINTERPOLATION_FLT_MIN = 1.175494351e-38f;
 
 FFX_STATIC const FfxFloat32 fReconstructedDepthBilinearWeightThreshold = FFX_FRAMEINTERPOLATION_EPSILON;
 
+// Only enabled for fixed 1440p -> 2160p RGBA8. Carry a validated current-frame
+// offset through the otherwise unused final alpha, without a new full-screen UAV.
+// Codes 0..224 = alternating X/Y in quarter 4K pixels, 225 = invalid, 226..255 =
+// positive hole weights. Final writes mark strong HUD with 254 and reject with 255.
+FfxBoolean KytyReconstruct()
+{
+    return (GetDispatchFlags() & (1u << 21u)) != 0u;
+}
+
+FfxFloat32 KytyHoleWeight(FfxFloat32 alpha)
+{
+    return KytyReconstruct() ? ffxSaturate((alpha * 255.0f - 225.0f) / 30.0f) : alpha;
+}
+
 FfxFloat32 RGBToLuma(FfxFloat32x3 fLinearRgb)
 {
     return dot(fLinearRgb, FfxFloat32x3(0.2126f, 0.7152f, 0.0722f));
@@ -366,6 +380,26 @@ void LoadInpaintedGameFieldMv(FfxFloat32x2 fUv, out VectorFieldEntry vfElement)
     vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector * KytyPrevScale());
     vfElement.fVelocity   = length(vfElement.fMotionVector);
 }
+
+// Kyty: lean motion-vector-only lookup for occluder checks (skips unused bounds/length/priority unpacking).
+FfxFloat32x2 LoadInpaintedGameFieldMvVec(FfxFloat32x2 fUv)
+{
+    const FfxInt32x2 iPxSample = FfxInt32x2(fUv * RenderSize());
+    const FfxUInt32x2 packedGameFieldMv = LoadGameFieldMv(iPxSample);
+    const FfxUInt32 uHighPriority = (packedGameFieldMv.x >> PRIORITY_HIGH_OFFSET) & PRIORITY_HIGH_MAX;
+    if (uHighPriority > 0u)
+    {
+        return FfxFloat32x2(ffxUnpackF32(packedGameFieldMv.x).x, ffxUnpackF32(packedGameFieldMv.y).x);
+    }
+    FfxInt32x2 iTexSize = RenderSize();
+    FfxFloat32x4 fInPaintedVector = FfxFloat32x4(0.0, 0.0, 0.0, 0.0);
+    for (FfxInt32 iMipLevel = 0; iMipLevel < 11 && (fInPaintedVector.w == 0.0f); iMipLevel++)
+    {
+        iTexSize /= 2;
+        fInPaintedVector = ComputeMvInpaintingLevel(fUv, iMipLevel, iTexSize);
+    }
+    return fInPaintedVector.xy;
+}
 #endif
 #endif
 
@@ -386,20 +420,19 @@ void SampleOpticalFlowMotionVectorField(FfxFloat32x2 fUv, out VectorFieldEntry v
         const FfxInt32x2 iOffset    = bilinearInfo.iOffsets[iSampleIndex];
         const FfxInt32x2 iSamplePos = bilinearInfo.iBasePos + iOffset;
 
-        if (IsOnScreen(iSamplePos, FfxInt32x2(GetOpticalFlowSize2() * scaleFactor)))
-        {
-            const FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
+        // Kyty: as for the color taps, keep border normalization while
+        // allowing independent loads. Invalid taps unpack a zero vector.
+        const FfxBoolean inside = IsOnScreen(iSamplePos, FfxInt32x2(GetOpticalFlowSize2() * scaleFactor));
+        const FfxFloat32 fWeight = inside ? bilinearInfo.fWeights[iSampleIndex] : 0.0f;
+        const FfxInt32x2 pos = inside ? iSamplePos : FfxInt32x2(0, 0);
+        const FfxUInt32x2 packedMv = LoadOpticalFlowFieldMv(pos);
+        VectorFieldEntry fOfVectorSample = NewVectorFieldEntry();
+        UnpackVectorFieldEntries(inside ? packedMv : FfxUInt32x2(0, 0), fOfVectorSample);
 
-            VectorFieldEntry fOfVectorSample = NewVectorFieldEntry();
-            FfxInt32x2 packedOpticalFlowMv = FfxInt32x2(LoadOpticalFlowFieldMv(iSamplePos));
-            UnpackVectorFieldEntries(packedOpticalFlowMv, fOfVectorSample);
-
-            vfElement.fMotionVector += fOfVectorSample.fMotionVector * fWeight;
-            vfElement.uHighPriorityFactor += fOfVectorSample.uHighPriorityFactor * fWeight;
-            vfElement.uLowPriorityFactor += fOfVectorSample.uLowPriorityFactor * fWeight;
-
-            fWeightSum += fWeight;
-        }
+        vfElement.fMotionVector += fOfVectorSample.fMotionVector * fWeight;
+        vfElement.uHighPriorityFactor += fOfVectorSample.uHighPriorityFactor * fWeight;
+        vfElement.uLowPriorityFactor += fOfVectorSample.uLowPriorityFactor * fWeight;
+        fWeightSum += fWeight;
     }
 
     if (fWeightSum > 0.0f)

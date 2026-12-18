@@ -22,6 +22,7 @@ namespace {
 std::atomic<bool>     g_gamescope_vrr {false};
 std::atomic<uint32_t> g_display_hz {0};
 std::atomic<bool>     g_pegged {false};
+std::atomic<bool>     g_fg_paused {false};
 std::once_flag        g_started;
 
 // KYTY_VRR: -1 unset (follow gamescope), 0 off, 1 on.
@@ -185,11 +186,10 @@ void Poll() {
 } // namespace
 
 bool Active() {
-	if (g_pegged.load(std::memory_order_relaxed)) {
-		return false;
-	}
-	const int mode = Mode();
-	return mode == 1 || (mode < 0 && g_gamescope_vrr.load(std::memory_order_relaxed));
+	const int  mode    = Mode();
+	const bool enabled = mode == 1 || (mode < 0 && g_gamescope_vrr.load(std::memory_order_relaxed));
+	return ShouldPaceVrr(enabled, g_pegged.load(std::memory_order_relaxed),
+	                     g_fg_paused.load(std::memory_order_relaxed));
 }
 
 uint32_t DisplayHz() {
@@ -200,6 +200,13 @@ void SetPegged(bool pegged) {
 	if (g_pegged.exchange(pegged, std::memory_order_relaxed) != pegged && Mode() != 0) {
 		std::fprintf(stderr, "video out: the title %s the output %s a fixed rate\n", pegged ? "pegs" : "unpegs",
 		             pegged ? "to" : "from");
+	}
+}
+
+void SetFrameGenPaused(bool paused) {
+	if (g_fg_paused.exchange(paused, std::memory_order_relaxed) != paused && Mode() != 0) {
+		std::fprintf(stderr, "video out: VRR pacing %s while dynamic FSR 3 frame generation is %s\n",
+		             paused ? "paused" : "resumed", paused ? "active" : "inactive");
 	}
 }
 

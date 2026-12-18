@@ -1,0 +1,33 @@
+#version 450
+// 32-bit, single-level render-target detiling from concatenated DMA-BUF pieces.
+// Each piece is dword aligned. Constant descriptor indices avoid requiring
+// dynamic/non-uniform storage-buffer array indexing features.
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer Input { uint data[]; } inputs[8];
+layout(set=0,binding=1,std430) writeonly buffer Output { uint data[]; } output_buffer;
+layout(push_constant,std430) uniform Params {
+    uint end_word[8];
+    uint base_word[8];
+    uint width, height, pitch_words, blocks_per_row, src_word, dst_word;
+} p;
+uint read_word(uint a) {
+    if (a < p.end_word[0]) return inputs[0].data[p.base_word[0]+a];
+    if (a < p.end_word[1]) return inputs[1].data[p.base_word[1]+a-p.end_word[0]];
+    if (a < p.end_word[2]) return inputs[2].data[p.base_word[2]+a-p.end_word[1]];
+    if (a < p.end_word[3]) return inputs[3].data[p.base_word[3]+a-p.end_word[2]];
+    if (a < p.end_word[4]) return inputs[4].data[p.base_word[4]+a-p.end_word[3]];
+    if (a < p.end_word[5]) return inputs[5].data[p.base_word[5]+a-p.end_word[4]];
+    if (a < p.end_word[6]) return inputs[6].data[p.base_word[6]+a-p.end_word[5]];
+    if (a < p.end_word[7]) return inputs[7].data[p.base_word[7]+a-p.end_word[6]];
+    return 0u; // unreachable for a validated complete range
+}
+void main() {
+    uint x=gl_GlobalInvocationID.x, y=gl_GlobalInvocationID.y;
+    if (x>=p.width || y>=p.height) return;
+    // Same 4-byte swizzle as gpu_tiler_render_target.comp.
+    uint swizzle=((y<<4)&0x070u)^((y<<5)&0xf00u)^((y<<9)&0x1000u)^((y<<8)&0x4000u)^
+                 ((x<<2)&0x00cu)^((x<<5)&0x380u)^((x<<4)&0x400u)^((x<<6)&0x800u)^((x<<9)&0xa000u);
+    uint block=(y/128u)*p.blocks_per_row+x/128u;
+    uint a=p.src_word+block*16384u+(swizzle>>2);
+    output_buffer.data[p.dst_word+y*p.pitch_words+x]=read_word(a);
+}

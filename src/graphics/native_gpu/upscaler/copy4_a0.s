@@ -14,7 +14,7 @@
   s_and_saveexec_b64 s[22:23], vcc
   s_cbranch_execz .Lend
   s_waitcnt lgkmcnt(0)
-  image_load v[4:7], v[1:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+  image_load v[4:6], v[1:2], s[8:15] dmask:0x7 dim:SQ_RSRC_IMG_2D unorm
   s_waitcnt vmcnt(0)
   v_mov_b32 v7, 0 // the title's FSR3 output alpha is 0 (probe 2026-11-08)
   image_store v[4:7], v[1:2], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm

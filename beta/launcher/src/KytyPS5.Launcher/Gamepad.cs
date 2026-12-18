@@ -41,6 +41,7 @@ internal sealed class Gamepad : IDisposable
             SDL_GameControllerClose(_pad); _pad = IntPtr.Zero; _previous = 0; _repeats.Clear();
         }
         var now = Environment.TickCount64;
+        var justOpened = false;
         if (_pad == IntPtr.Zero && now >= _scanAt)
         {
             _scanAt = now + 1000;
@@ -49,7 +50,12 @@ internal sealed class Gamepad : IDisposable
                 if (_preferredIndex is { } preferred && i != preferred) continue;
                 if (SDL_IsGameController(i) == 0) continue;
                 _pad = SDL_GameControllerOpen(i);
-                if (_pad != IntPtr.Zero) { Name = Marshal.PtrToStringUTF8(SDL_GameControllerName(_pad)) ?? "Controller"; break; }
+                if (_pad != IntPtr.Zero)
+                {
+                    Name = Marshal.PtrToStringUTF8(SDL_GameControllerName(_pad)) ?? "Controller";
+                    justOpened = true;
+                    break;
+                }
             }
         }
         Connected = _pad != IntPtr.Zero;
@@ -62,6 +68,13 @@ internal sealed class Gamepad : IDisposable
         if (x > 16000) buttons |= 1u << 14;
         if (y < -16000) buttons |= 1u << 11;
         if (y > 16000) buttons |= 1u << 12;
+        if (justOpened)
+        {
+            // Require any button still held from an exited game or OS menu to be released first.
+            _previous = buttons;
+            _repeats.Clear();
+            return result;
+        }
         var mapping = new (int, PadAction)[] { (11, PadAction.Up), (12, PadAction.Down),
             (13, PadAction.Left), (14, PadAction.Right), (0, PadAction.Accept), (1, PadAction.Back),
             (2, PadAction.Library), (3, PadAction.Settings), (9, PadAction.Previous), (10, PadAction.Next),

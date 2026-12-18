@@ -25,7 +25,13 @@ internal sealed partial class ConsoleWindow
         stack.Children.Add(Text(title, 39, weight: FontWeight.Light));
         if (!string.IsNullOrEmpty(description)) stack.Children.Add(Text(description, 19, "#AEBFD3"));
         var layout = new Grid { RowDefinitions = new("*,Auto") };
-        layout.Children.Add(stack);
+        var scroller = new ScrollViewer
+        {
+            Content = stack,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto
+        };
+        layout.Children.Add(scroller);
         var hints = Text(_pad.Connected ? "D-pad  Navigate      ✕  Select      ○  Back" : "Arrows  Navigate      Enter  Select      Esc  Back", 17, "#AEBFD3");
         Grid.SetRow(hints, 1); layout.Children.Add(hints);
         _modal = new Border { Background = Brush("#0B111C"), Padding = new(90, 42), Child = layout };
@@ -234,19 +240,44 @@ internal sealed partial class ConsoleWindow
         }
     }
 
+    private static bool CanReturnToDesktopMode()
+    {
+        var control = Environment.GetEnvironmentVariable("KYTYPS5_SESSION_CONTROL") ?? "/var/lib/kyty-beta-system/session/ps5-minimal-control";
+        if (!File.Exists(control)) return false;
+        if (Environment.GetEnvironmentVariable("KYTYPS5_SESSION_UI_CHECK") == "1") return true;
+        if (Environment.GetEnvironmentVariable("PS5_MINIMAL_SESSION") == "1") return true;
+        var desktop = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? "";
+        var wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") ?? "";
+        return desktop.Contains("gamescope", StringComparison.OrdinalIgnoreCase) ||
+               wayland.StartsWith("gamescope", StringComparison.OrdinalIgnoreCase);
+    }
+
     private void ShowSystem()
     {
         var stack = BeginModal("Control centre", _gameProcess is null ? "KytyPS5  /  Ready to play" : "A game session is running.");
-        var items = new List<(string, Action)> { ("Back", CloseModal), ("Global settings", () => { CloseModal(); ShowSettings(null); }),
-            ("Session log", ShowLog), ("Open terminal", () => { CloseModal(); StartTool("/usr/bin/konsole"); }) };
-        if (_gameProcess is not null) items.Add(("Stop game", () => Confirm("Stop game?", "Unsaved game progress may be lost.", "Stop game", () => StopGame())));
-        foreach (var item in items) ModalButtons(stack, item);
-        if (File.Exists((Environment.GetEnvironmentVariable("KYTYPS5_SESSION_CONTROL") ?? "/var/lib/kyty-beta-system/session/ps5-minimal-control")))
-            ModalButtons(stack, ("Return to Desktop Mode", () => Confirm("Return to Desktop Mode?", "Save your game first. The PS5 session will close and KDE will open.", "Switch to desktop", () => StartTool("/usr/bin/pkexec", (Environment.GetEnvironmentVariable("KYTYPS5_SESSION_CONTROL") ?? "/var/lib/kyty-beta-system/session/ps5-minimal-control"), "desktop"))));
-        ModalButtons(stack, ("Exit KytyPS5", () => Confirm("Exit KytyPS5?", _gameProcess is null ? "Close the launcher?" : "The running game will be stopped.", "Exit", () => { StopGame(); _closing = true; Close(); })));
-        ModalButtons(stack, ("Shut down", () => Confirm("Shut down the system?",
+        var top = new List<(string, Action)> { ("Back", CloseModal) };
+        if (_gameProcess is not null) top.Add(("Stop game", () => Confirm("Stop game?", "Unsaved game progress may be lost.", "Stop game", () => StopGame())));
+        ModalButtons(stack, top.ToArray());
+        ModalButtons(stack,
+            ("Global settings", () => { CloseModal(); ShowSettings(null); }),
+            ("Hardware Centre", () => { CloseModal(); ShowSettings(null, "Hardware"); }));
+        ModalButtons(stack,
+            ("Archive Converter", () => { CloseModal(); ShowSettings(Selected, "Converter"); }),
+            ("Patches & Recovery", () => { CloseModal(); ShowSettings(Selected, "Recovery"); }));
+        ModalButtons(stack,
+            ("AutoTune & Graphics Lab", () => { CloseModal(); ShowSettings(Selected, "Lab"); }),
+            ("Updates & HelixSR", () => { CloseModal(); ShowSettings(null, "Updates"); }));
+        ModalButtons(stack,
+            ("Session log", ShowLog),
+            ("Open terminal", () => { CloseModal(); StartTool("/usr/bin/konsole"); }));
+        var power = new List<(string, Action)>();
+        if (CanReturnToDesktopMode())
+            power.Add(("Return to Desktop Mode", () => Confirm("Return to Desktop Mode?", "Save your game first. The PS5 session will close and KDE will open.", "Switch to desktop", () => StartTool("/usr/bin/pkexec", (Environment.GetEnvironmentVariable("KYTYPS5_SESSION_CONTROL") ?? "/var/lib/kyty-beta-system/session/ps5-minimal-control"), "desktop"))));
+        power.Add(("Exit KytyPS5", () => Confirm("Exit KytyPS5?", _gameProcess is null ? "Close the launcher?" : "The running game will be stopped.", "Exit", () => { StopGame(); _closing = true; Close(); })));
+        power.Add(("Shut down", () => Confirm("Shut down the system?",
             _gameProcess is null ? "The computer will power off." : "Save your game first. The computer will power off.",
             "Shut down", () => StartTool("/usr/bin/systemctl", "--no-ask-password", "poweroff"))));
+        ModalButtons(stack, power.ToArray());
         Focus(_modalRows[0][0]);
     }
 

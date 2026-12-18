@@ -35,7 +35,9 @@
 #define SearchBufferSizeY  (CompareSize + SearchRadiusY*2)
 
 FFX_GROUPSHARED FfxUInt32 pixels[CompareSize][CompareSize / 4];
-FFX_GROUPSHARED FfxUInt32 searchBuffer[1][SearchBufferSizeY * SearchBufferSizeX];
+// Kyty: 4 byte-aligned views of the 24x24 search window (2304 B LDS total) so every QSad
+// alignment reads an opaque 32-bit word and compiles to native RDNA2 v_msad_u8 + accumulate.
+FFX_GROUPSHARED FfxUInt32 searchBuffer[4][SearchBufferSizeY * SearchBufferSizeX];
 #define bankBreaker 1
 FFX_GROUPSHARED FfxUInt32 sadMapBuffer[4][SearchRadiusY * 2][(SearchRadiusX * 2) / 4 + bankBreaker];
 
@@ -101,6 +103,21 @@ void LoadSearchBuffer(FfxInt32 iLocalIndex, FfxInt32x2 iPxPosShifted)
         searchBuffer[0][id] = LoadSecondImagePackedLuma(FfxInt32x2(x, y));
     }
     FFX_GROUP_MEMORY_BARRIER;
+#if FFX_OPTICALFLOW_USE_MSAD4_INSTRUCTION == 0
+    for (FfxInt32 id = iLocalIndex; id < SearchBufferSizeX * SearchBufferSizeY; id += ThreadCount)
+    {
+        const FfxInt32 idx = id % SearchBufferSizeX;
+        if (idx < SearchBufferSizeX - 1)
+        {
+            const FfxUInt32 a0 = searchBuffer[0][id];
+            const FfxUInt32 a1 = searchBuffer[0][id + 1];
+            searchBuffer[1][id] = (a0 >> 8u)  | (a1 << 24u);
+            searchBuffer[2][id] = (a0 >> 16u) | (a1 << 16u);
+            searchBuffer[3][id] = (a0 >> 24u) | (a1 << 8u);
+        }
+    }
+    FFX_GROUP_MEMORY_BARRIER;
+#endif
 }
 
 FfxUInt32x4 CalculateQSads2(FfxInt32x2 iSearchId)
@@ -138,12 +155,18 @@ FfxUInt32x4 CalculateQSads2(FfxInt32x2 iSearchId)
 #else
     for (FfxInt32 dy = 0; dy < CompareSize; dy++)
     {
-        FfxInt32 rowOffset = (iSearchId.y + dy) * SearchBufferSizeX;
-        FfxUInt32 a0 = searchBuffer[0][rowOffset + iSearchId.x];
-        FfxUInt32 a1 = searchBuffer[0][rowOffset + iSearchId.x + 1];
-        FfxUInt32 a2 = searchBuffer[0][rowOffset + iSearchId.x + 2];
-        sad += QSad(a0, a1, pixels[dy][0]);
-        sad += QSad(a1, a2, pixels[dy][1]);
+        const FfxInt32 off0 = (iSearchId.y + dy) * SearchBufferSizeX + iSearchId.x;
+        const FfxInt32 off1 = off0 + 1;
+        const FfxUInt32 p0 = pixels[dy][0];
+        const FfxUInt32 p1 = pixels[dy][1];
+        sad.x += Sad(searchBuffer[0][off0], p0);
+        sad.y += Sad(searchBuffer[1][off0], p0);
+        sad.z += Sad(searchBuffer[2][off0], p0);
+        sad.w += Sad(searchBuffer[3][off0], p0);
+        sad.x += Sad(searchBuffer[0][off1], p1);
+        sad.y += Sad(searchBuffer[1][off1], p1);
+        sad.z += Sad(searchBuffer[2][off1], p1);
+        sad.w += Sad(searchBuffer[3][off1], p1);
     }
 #endif
 

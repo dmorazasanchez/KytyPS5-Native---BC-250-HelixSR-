@@ -5,6 +5,8 @@ export KYTYPS5_BUNDLE_ROOT="$bundle_root"
 export KYTYPS5_CONFIG_ROOT="${KYTYPS5_CONFIG_ROOT:-${XDG_CONFIG_HOME:-$HOME/.config}/KytyPS5-Beta}"
 export KYTYPS5_PROFILE_ROOT="${KYTYPS5_PROFILE_ROOT:-$KYTYPS5_CONFIG_ROOT/profiles}"
 export KYTYPS5_DATA_ROOT="${KYTYPS5_DATA_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Beta}"
+export KYTYPS5_CACHE_ROOT="${KYTYPS5_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/KytyPS5-Beta}"
+export KYTYPS5_STATE_ROOT="${KYTYPS5_STATE_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/KytyPS5-Beta}"
 export KYTYPS5_AUDIO_ROOT="${KYTYPS5_AUDIO_ROOT:-$KYTYPS5_DATA_ROOT/audio}"
 export KYTYPS5_PATCH_ROOT="$KYTYPS5_DATA_ROOT/runtime/_Patches"
 export KYTYPS5_FFMPEG="$bundle_root/bin/ffmpeg"
@@ -24,32 +26,43 @@ case "${1:-}" in
     --version) cat "$bundle_root/VERSION"; exit 0 ;;
     --help)
         cat <<'HELP'
-KytyPS5 Beta for AMD BC-250 Linux
+KytyPS5 Native for AMD BC-250 Linux
   (no arguments)             Open the controller-first launcher
-  --prepare-system           Set the GPU driver options, 14 GiB GTT and GPU helper this PC needs (sudo, once;
-                             reboot after). --status shows them, --dry-run previews, --revert undoes.
+  --prepare-system           Optional BC-250 host presets. Use --status or --dry-run to review changes.
+                             Applying and reverting presets require administrator access.
   --doctor                   Check host requirements without launching a game
   --install-desktop          Add KytyPS5 to the application menu (then add it to Steam as a non-Steam game)
-  --install-gaming-mode      Install PS5 Minimal Mode, the low-RAM game session (sudo)
+  --install-gaming-mode      Install PS5 Gaming Mode (Gamescope DRM session; sudo)
   --setup-lossless DLL       Use your Lossless.dll for Lossless Scaling frame generation (only needed when
                              Lossless Scaling is not installed through Steam)
-  --setup-helix-dlss         Optional: build HLX DLSS with HelixSR's official setup (HLX FSR 4 is ready already)
+  --setup-helix-dlss [ZIP]   Optional: build HLX DLSS (Vulkan + DX12) from official HelixSR (auto-download or ZIP)
+  --check-updates            Check GitHub for KytyPS5 Native BC-250 and HelixSR updates
+  --update                   Download, verify (SHA-256), and install the latest KytyPS5 AppImage
+  --update-helix             Download and install official HelixSR HLX FSR 4 (add --build-dlss for DLSS)
   --install-helper           Install/update only the GPU helper (sudo; --prepare-system includes it)
+                             Optional --disable-zswap-shrinker changes system-wide swap policy.
+                             --install-gaming-mode --allow-session-swap opts out of session swap protection.
+  --install-zswap-helper     Opt-in: install narrowly scoped per-game zswap shrinker helper (sudo)
+  --uninstall-zswap-helper   Remove only the per-game zswap shrinker helper (sudo)
   --uninstall-system         Remove the helper and Minimal Mode (saves and settings are kept)
   --verify                   Run isolated launcher verification
   --runtime [emulator args]  Run the packaged runtime selector
-  --import-upscalers ...     Import a HelixSR release you prepared yourself (advanced)
+                             KYTYPS5_SAFE_LAUNCH=1 disables optional upscaling/FG and uses serial archive reader
+                             KYTYPS5_UNMAP_BATCH=0 disables unmap batching for troubleshooting
+  --import-upscalers ...     Import optional HelixSR 3.4.1 files, Proton, or frame generation components
   --collect-report [path]    Save a local diagnostic report
   --version                  Print the release version
-First time: --prepare-system, reboot, then start KytyPS5 and add your game folder. See README.md.
+Open the launcher and add your game folder or archive. Use --doctor to investigate host requirements.
 HELP
         exit 0 ;;
     --doctor) shift; exec "$bundle_root/bin/python3" "$bundle_root/doctor.py" "$@" ;;
     --install-desktop) shift; exec "$bundle_root/bin/python3" "$bundle_root/install-desktop.py" "$@" ;;
-    --install-helper|--install-gaming-mode|--uninstall-system)
+    --install-helper|--install-zswap-helper|--uninstall-zswap-helper|--install-gaming-mode|--uninstall-system)
         action="$1"; shift
         launcher_path="${APPIMAGE:-$bundle_root/AppRun}"
-        if [[ $EUID == 0 ]]; then
+        is_dry=0
+        for a in "$@"; do [[ "$a" == --dry-run ]] && is_dry=1; done
+        if [[ $EUID == 0 || $is_dry == 1 ]]; then
             exec "$bundle_root/bin/python3" "$bundle_root/install-system.py" "$action" --launcher "$launcher_path" "$@"
         fi
         # Root cannot always read a user's FUSE mount. Stage the small installer payload first.
@@ -59,6 +72,7 @@ HELP
         mkdir "$install_stage/system"
         case "$action" in
             --install-helper) cp "$bundle_root/system/kyty-lodhw" "$install_stage/system/" ;;
+            --install-zswap-helper) cp "$bundle_root/system/kyty-zswap-helper" "$install_stage/system/" ;;
             --install-gaming-mode) cp -a "$bundle_root/system/session" "$bundle_root/system/session-runtime" "$install_stage/system/" ;;
         esac
         sudo -- /usr/bin/python3 "$install_stage/install-system.py" "$action" --payload "$install_stage" --launcher "$launcher_path" --user "$(id -un)" "$@"
@@ -93,49 +107,158 @@ HELP
         exec "$bundle_root/bin/python3" "$bundle_root/prepare-runtime.py" --setup-lossless "$1" ;;
     --setup-helix-dlss)
         shift
-        # HelixSR's own setup builds HLX DLSS's network on this PC from NVIDIA's DLSS DLL (it asks before
-        # downloading it). Its files must not be shared, so they are made here and never shipped.
-        release="$KYTYPS5_DATA_ROOT/upscalers/helixsr-release/HelixSR-3.4.1"
-        if [[ ! -x "$release/helixsr-setup.sh" ]]; then
-            mkdir -p "$KYTYPS5_DATA_ROOT/upscalers/helixsr-release"
-            "$bundle_root/bin/python3" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
-                "$bundle_root/upscalers/HelixSR-3.4.1.zip" "$KYTYPS5_DATA_ROOT/upscalers/helixsr-release"
-            chmod +x "$release/helixsr-setup.sh" "$release/helixsr-uninstall.sh"
-            find "$release/setup" -type f \( -name '*.sh' -o -name 'launch_synth' \) -exec chmod +x {} +
-        fi
-        # The setup runs its shader compiler through Wine: offer the bundled Wine 11.0 when the PC has no Proton/Wine.
-        shim="$(mktemp -d "${TMPDIR:-/tmp}/kyty-helix-wine.XXXXXXXX")"
-        trap 'rm -rf -- "$shim"' EXIT
-        ln -s "$bundle_root/proton/files/bin/wine" "$shim/wine"
-        echo "HelixSR's setup will ask before downloading NVIDIA's DLSS DLL. When it shows a list of PC games at the"
-        echo "end, press Enter on an empty line: KytyPS5 does not need HelixSR in any PC game."
-        echo
-        PATH="$shim:$PATH" "$release/helixsr-setup.sh" --no-fg "$@" || true
-        if "$bundle_root/bin/python3" - "$release" "$KYTYPS5_DATA_ROOT/upscalers/dlls/hlx-dlss" <<'PY'
-import shutil, subprocess, sys
-from pathlib import Path
-rel, dest = Path(sys.argv[1]), Path(sys.argv[2])
-dll = rel / 'HelixSR/helixsr.dll'
-# The ZIP's DLL holds only code; the built one carries the network (several times larger).
-if not dll.is_file() or dll.stat().st_size < 20_000_000: sys.exit(1)
-dest.mkdir(parents=True, exist_ok=True)
-shutil.copy2(dll, dest / 'helixsr.dll')
-shutil.copy2(rel / 'HelixSR/helixsr.ini', dest / 'helixsr.ini')
-PY
-        then echo; echo "HLX DLSS is ready: choose it as the upscaler in a game's settings."
-        else echo; echo "HLX DLSS was not built (see HelixSR's messages above). HLX FSR 4 keeps working."; exit 1
-        fi
-        exit 0 ;;
+        export KYTY_HLX_PROTON="${KYTY_HLX_PROTON:-$KYTYPS5_DATA_ROOT/upscalers/proton}"
+        exec "$bundle_root/setup-helix-dlss.sh" "$@" ;;
+    --check-updates)
+        shift
+        exec "$bundle_root/bin/python3" -I "$bundle_root/updater.py" check "$@" ;;
+    --update)
+        shift
+        exec "$bundle_root/bin/python3" -I "$bundle_root/updater.py" update-kyty "$@" ;;
+    --update-helix)
+        shift
+        export KYTY_HLX_PROTON="${KYTY_HLX_PROTON:-$KYTYPS5_DATA_ROOT/upscalers/proton}"
+        exec "$bundle_root/bin/python3" -I "$bundle_root/updater.py" update-helix "$@" ;;
     --collect-report) shift; exec "$bundle_root/bin/python3" "$bundle_root/collect-report.py" "$@" ;;
     --verify)
         verify_dir="$(mktemp -d "${TMPDIR:-/tmp}/kyty-beta-verify.XXXXXXXX")"
         trap 'rm -rf -- "$verify_dir"' EXIT
         export KYTYPS5_CONFIG_ROOT="$verify_dir/config" KYTYPS5_PROFILE_ROOT="$verify_dir/profiles" KYTYPS5_AUDIO_ROOT="$verify_dir/audio"
         export KYTYPS5_PATCH_ROOT="$verify_dir/patches"
+        export KYTYPS5_CACHE_ROOT="$verify_dir/cache" KYTYPS5_STATE_ROOT="$verify_dir/state"
         export SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy
         "$bundle_root/runtime/run-elf" "$bundle_root/dotnet/dotnet" "$bundle_root/launcher/KytyPS5.dll" "$@"
         exit $? ;;
 esac
-"$bundle_root/bin/python3" "$bundle_root/prepare-runtime.py" --init
 if [[ "${1:-}" == --runtime ]]; then shift; exec "$bundle_root/runtime-selector.sh" "$@"; fi
-exec "$bundle_root/runtime/run-elf" "$bundle_root/dotnet/dotnet" "$bundle_root/launcher/KytyPS5.dll" "$@"
+"$bundle_root/bin/python3" "$bundle_root/prepare-runtime.py" --init
+
+# One-shot CLI queries, UI smoke tests, or explicit opt-out run the launcher directly without handoff.
+direct_gui=0
+if [[ "${KYTYPS5_KEEP_GUI_OPEN:-0}" == "1" || -n "${KYTYPS5_UI_SMOKE_DIR:-}" || -n "${KYTYPS5_POINTER_TEST_DIR:-}" ]]; then
+    direct_gui=1
+else
+    for arg in "$@"; do
+        case "$arg" in
+            --list-games|--inspect-launch|--audio-output-check|--audio-device-probe|--prepare-music)
+                direct_gui=1; break ;;
+        esac
+    done
+fi
+if [[ "$direct_gui" == "1" ]]; then
+    exec "$bundle_root/runtime/run-elf" "$bundle_root/dotnet/dotnet" "$bundle_root/launcher/KytyPS5.dll" "$@"
+fi
+
+# Cache initial host evidence without holding up the launcher.
+if [[ ! -s "$KYTYPS5_STATE_ROOT/first-run-doctor.json" ]]; then
+    (
+        probe="$(mktemp "$KYTYPS5_STATE_ROOT/.doctor.XXXXXXXX")"
+        trap 'rm -f -- "$probe"' EXIT
+        "$bundle_root/bin/python3" -I "$bundle_root/doctor.py" --json > "$probe" || true
+        if [[ -s "$probe" ]]; then mv -f -- "$probe" "$KYTYPS5_STATE_ROOT/first-run-doctor.json"; fi
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
+# Close-on-launch handoff: the Avalonia/.NET GUI writes handoff.json and exits before a game starts
+# (freeing ~250 MiB RAM + pinned GPU GTT on BC-250). AppRun stays alive as a ~3 MiB shell supervisor
+# (preserving Gamescope / Gaming Mode), runs the game directly, and reopens the GUI when the game exits.
+handoff_dir="$(mktemp -d "${TMPDIR:-/tmp}/kyty-handoff.XXXXXXXX")"
+child_pid=
+cleanup_handoff() {
+    if [[ -n "${child_pid:-}" ]] && kill -0 "$child_pid" 2>/dev/null; then
+        kill -TERM "$child_pid" 2>/dev/null || true
+        wait "$child_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$handoff_dir"
+}
+trap cleanup_handoff EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+while true; do
+    rm -f -- "$handoff_dir/handoff.json" "$handoff_dir/launch.sh" "$handoff_dir/meta.json"
+    gui_rc=0
+    KYTYPS5_HANDOFF_DIR="$handoff_dir" \
+        "$bundle_root/runtime/run-elf" "$bundle_root/dotnet/dotnet" "$bundle_root/launcher/KytyPS5.dll" "$@" &
+    child_pid=$!
+    wait "$child_pid" || gui_rc=$?
+    child_pid=
+
+    if [[ ! -f "$handoff_dir/handoff.json" ]]; then
+        exit "$gui_rc"
+    fi
+
+    relaunch_target="$("$bundle_root/bin/python3" -I - "$handoff_dir/handoff.json" <<'PY'
+import json, sys
+from pathlib import Path
+req = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+if req.get('action') == 'relaunch' and req.get('target'):
+    print(req['target'])
+PY
+    )" || relaunch_target=""
+    if [[ -n "$relaunch_target" && -x "$relaunch_target" ]]; then
+        rm -rf -- "$handoff_dir"
+        trap - EXIT INT TERM
+        exec "$relaunch_target" "$@"
+    fi
+
+    log_file="$("$bundle_root/bin/python3" -I - "$handoff_dir" <<'PY'
+import json, os, re, shlex, sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+req_path = d / 'handoff.json'
+req = json.loads(req_path.read_text(encoding='utf-8'))
+req_path.unlink(missing_ok=True)
+
+log_file = req.get('log_file') or str(d / 'game.log')
+Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+
+lines = ['#!/usr/bin/env bash', 'set -euo pipefail', 'unset KYTYPS5_HANDOFF_DIR']
+for k, v in (req.get('env') or {}).items():
+    if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k):
+        lines.append(f'export {k}={shlex.quote(str(v))}')
+cmd = [str(req['exe'])] + [str(a) for a in (req.get('args') or [])]
+lines.append('exec ' + ' '.join(shlex.quote(c) for c in cmd))
+
+launch = d / 'launch.sh'
+launch.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+os.chmod(launch, 0o700)
+
+meta = {
+    'game_name': req.get('game_name', ''),
+    'title_id': req.get('title_id', ''),
+    'activity': req.get('activity'),
+    'log_file': log_file,
+}
+(d / 'meta.json').write_text(json.dumps(meta), encoding='utf-8')
+print(log_file)
+PY
+    )" || {
+        echo '[KytyPS5] Invalid launcher handoff request; reopening launcher.' >&2
+        continue
+    }
+
+    game_rc=0
+    "$handoff_dir/launch.sh" >"$log_file" 2>&1 &
+    child_pid=$!
+    wait "$child_pid" || game_rc=$?
+    child_pid=
+
+    if [[ -n "${KYTYPS5_LABWC_CONFIG:-}" ]]; then
+        "$bundle_root/bin/python3" -I "$bundle_root/session-hdr.py" off || true
+    fi
+
+    "$bundle_root/bin/python3" -I - "$handoff_dir" "$game_rc" <<'PY'
+import json, sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+rc = int(sys.argv[2])
+meta = json.loads((d / 'meta.json').read_text(encoding='utf-8'))
+meta['exit_code'] = rc
+tmp = d / 'result.json.new'
+tmp.write_text(json.dumps(meta) + '\n', encoding='utf-8')
+tmp.replace(d / 'result.json')
+PY
+done

@@ -44,6 +44,8 @@ public:
 
 	// Consume scratch results before the next acquisition, or pass their buffer as input.
 	[[nodiscard]] Result Detile(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info);
+	// Empty result means the caller must gather into the legacy mirror.
+	[[nodiscard]] Result DetileFragments(std::span<const vk::DescriptorBufferInfo> pieces, const ImageInfo& info);
 	void Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity, vk::Buffer tiled,
 	          uint64_t tiled_offset, uint64_t tiled_capacity, const ImageInfo& info,
 	          uint32_t levels = 0);
@@ -139,6 +141,10 @@ private:
 	vk::Pipeline                            m_d32_to_d16      = nullptr;
 	vk::Pipeline                            m_color_transform = nullptr;
 	vk::Pipeline                            m_color_clear     = nullptr;
+	vk::DescriptorSetLayout                 m_fragment_descriptors = nullptr;
+	vk::PipelineLayout                      m_fragment_layout = nullptr;
+	vk::Pipeline                            m_fragment_pipeline = nullptr;
+	bool                                    m_fragment_attempted = false;
 	std::unique_ptr<Buffer>                 m_clear_predicates;
 };
 

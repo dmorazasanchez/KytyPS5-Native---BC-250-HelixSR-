@@ -430,9 +430,9 @@ bool ImportTexture(int fd, uint64_t va, uint64_t size, uint32_t format, uint32_t
 std::string SpawnHlxServer() {
 	const char* home   = std::getenv("KYTY_HLX_HOME");
 	const char* proton = std::getenv("KYTY_HLX_PROTON");
-	const std::string h = home != nullptr ? home : "/home/david/kyty-native-upscaling-20261108/experiments/native-upscaling";
+	const std::string h = home != nullptr ? home : "./upscalers";
 	const std::string w = std::string(proton != nullptr ? proton
-	                                                    : "/home/david/.local/share/Steam/compatibilitytools.d/proton-cachyos-11.0-20261005-slr-x86_64/files") +
+	                                                    : "./upscalers/proton") +
 	                      "/bin/wine";
 	const char*       run  = std::getenv("XDG_RUNTIME_DIR");
 	const std::string sock = std::string(run != nullptr ? run : "/tmp") + "/kyty-hlx-" + std::to_string(getpid()) + ".sock";

@@ -735,6 +735,33 @@ std::pair<vk::Buffer, uint64_t> BufferCache::ObtainImageSourceInPlace(uint64_t v
 	return {buffer != nullptr ? buffer->Handle() : vk::Buffer {}, offset};
 }
 
+std::vector<vk::DescriptorBufferInfo> BufferCache::ObtainNativeImageSourcePieces(uint64_t vaddr, uint64_t size) {
+#if defined(__linux__)
+	std::vector<NativeGpu::NativeDmabufPiece> pieces;
+	if (!PresentDirectDetile() || !m_graphics.dma_buf_import_enabled ||
+	    !NativeGpu::ShadowDmabufPieces(vaddr, size, pieces) || pieces.empty() || pieces.size() > 8) return {};
+	uint64_t covered = 0;
+	for (const auto& p: pieces) {
+		if (p.len == 0 || p.bo_offset > p.bo_size || p.len > p.bo_size - p.bo_offset ||
+		    covered > size || p.len > size - covered || ((p.bo_offset | p.len) & 3u)) return {};
+		covered += p.len;
+	}
+	if (covered != size) return {};
+	std::vector<vk::DescriptorBufferInfo> result;
+	result.reserve(pieces.size());
+	for (const auto& p: pieces) {
+		const auto buffer = ImportDmabuf(p.fd, p.bo_size);
+		if (!buffer) return {};
+		result.emplace_back(buffer, p.bo_offset, p.len);
+	}
+	return result;
+#else
+	(void)vaddr;
+	(void)size;
+	return {};
+#endif
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid image source\n");

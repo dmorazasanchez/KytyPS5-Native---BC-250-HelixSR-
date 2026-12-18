@@ -26,7 +26,6 @@
 struct InterpolationSourceColor
 {
     FfxFloat32x3 fRaw;
-    FfxFloat32x3 fLinear;
     FfxFloat32   fBilinearWeightSum;
 };
 
@@ -34,7 +33,6 @@ InterpolationSourceColor NewInterpolationSourceColor()
 {
     InterpolationSourceColor c;
     c.fRaw = FfxFloat32x3(0.0, 0.0, 0.0);
-    c.fLinear = FfxFloat32x3(0.0, 0.0, 0.0);
     c.fBilinearWeightSum = 0.0;
     return c;
 }
@@ -53,23 +51,27 @@ InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x
         const FfxInt32x2 iOffset = bilinearInfo.iOffsets[iSampleIndex];
         const FfxInt32x2 iSamplePos = bilinearInfo.iBasePos + iOffset;
 
-        if (IsInRect(iSamplePos, InterpolationRectBase(), InterpolationRectSize()))
-        {
-            FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
-
-            if (isCurrent)
-                fColor += LoadCurrentBackbuffer(iSamplePos).rgb * fWeight;
-            else
-                fColor += LoadPreviousBackbuffer(iSamplePos).rgb * fWeight;
-            fWeightSum += fWeight;
-        }
+        // Kyty: issue the four independent fetches without divergent branches.
+        // Invalid taps read a safe in-bounds texel, then select zero for both the
+        // color and the weight: an HDR texel at (0,0) may be Inf/NaN, and NaN*0 is
+        // NaN. Inside taps keep the original FP32 fma(c, w, sum) and the edge
+        // renormalization (no sampler rounding).
+        const FfxBoolean inside = IsInRect(iSamplePos, InterpolationRectBase(), InterpolationRectSize());
+        const FfxInt32x2 pos = inside ? iSamplePos : FfxInt32x2(0, 0);
+        const FfxFloat32 fWeight = inside ? bilinearInfo.fWeights[iSampleIndex] : 0.0f;
+        FfxFloat32x3 fTap;
+        if (isCurrent)
+            fTap = LoadCurrentBackbuffer(pos).rgb;
+        else
+            fTap = LoadPreviousBackbuffer(pos).rgb;
+        fColor += (inside ? fTap : FfxFloat32x3(0.0f, 0.0f, 0.0f)) * fWeight;
+        fWeightSum += fWeight;
     }
 
     //normalize colors
     fColor = (fWeightSum != 0.0f) ? fColor / fWeightSum : FfxFloat32x3(0.0f, 0.0f, 0.0f);
 
     result.fRaw               = fColor;
-    result.fLinear            = RawRGBToLinear(fColor);
     result.fBilinearWeightSum = fWeightSum;
 
     return result;
@@ -80,7 +82,7 @@ void updateInPaintingWeight(inout FfxFloat32 fInPaintingWeight, FfxFloat32 fFact
     fInPaintingWeight = ffxSaturate(ffxMax(fInPaintingWeight, fFactor));
 }
 
-void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
+void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight, inout FfxFloat32 offsetCode)
 {
     const FfxFloat32x2 fUvInInterpolationRect = (FfxFloat32x2(iPxPos - InterpolationRectBase()) + 0.5f) / InterpolationRectSize();
     const FfxFloat32x2 fUvInScreenSpace       = (FfxFloat32x2(iPxPos) + 0.5f) / DisplaySize();
@@ -167,6 +169,22 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
 
         fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, ffxSaturate(fGameMvBias));
 
+        // Reuse FI's depth-tested bidirectional visibility, half motion and actual
+        // source taps. Never extrapolate, clamp fast motion or follow an OF override.
+        if (KytyReconstruct())
+        {
+            FfxFloat32x2 delta = -gameMv.fMotionVector * KytyCurScale() * FfxFloat32x2(InterpolationRectSize()) * 6.0f;
+            FfxFloat32x3 err = abs(fPrevColorGame.fRaw - fCurrColorGame.fRaw);
+            if (gameMv.bValid && gameMv.bPrimary && fDisoccludedFactor == 0.0f && fGameMvBias >= 0.95f &&
+                ffxMax(abs(delta.x), abs(delta.y)) <= 112.0f &&
+                ffxMax(ffxMax(err.x, err.y), err.z) < 0.16f)
+            {
+                // Two samples per component in every 2x2 footprint. The consumer
+                // rejects the entire footprint if either diagonal disagrees.
+                offsetCode = round(((iPxPos.x ^ iPxPos.y) & 1u) == 0u ? delta.x : delta.y) + 112.0f;
+            }
+        }
+
         // kyty: GetDebugBarColor() carries Kyty's fallback parameters (ffxFrameInterpolationDispatch): x >= 2 = the border.
         // Where a source position falls outside the screen FSR has one frame only, moved from elsewhere: a vignette drawn
         // over the picture becomes a visible frame in fast motion. There the current frame's own pixel, faded in over the
@@ -191,8 +209,9 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
             const FfxFloat32x2 fMax    = fMin + FfxFloat32x2(InterpolationRectSize()) - 1.0f;
             const FfxFloat32x2 fIn     = ffxMin(ffxMin(fA, fB) - fMin, fMax - ffxMax(fA, fB));
             const FfxFloat32   fInside = ffxMin(fIn.x, fIn.y); // < 0: a source is off screen
-            const FfxFloat32   fSoft   = ffxMax(1.0f, ffxMin(32.0f, 0.25f * length(fMvPx)));
-            const FfxFloat32   fEdge   = length(fMvPx) < 1.0f ? 0.0f : 1.0f - ffxSaturate(fInside / fSoft);
+            const FfxFloat32   fPixelScale = FfxFloat32(DisplaySize().y) / 1080.0f;
+            const FfxFloat32   fSoft   = ffxMax(fPixelScale, ffxMin(32.0f * fPixelScale, 0.25f * length(fMvPx)));
+            const FfxFloat32   fEdge   = ffxSaturate(length(fMvPx) / fPixelScale - 0.5f) * (1.0f - ffxSaturate(fInside / fSoft));
             fInterpolatedColor         = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(FfxInt32x2(iPxPos)), fEdge);
             fInPaintingWeight          = fInPaintingWeight * (1.0f - fEdge);
         }
@@ -201,8 +220,11 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
         // full. The two source colours along the vectors disagree, and the unmoved pixel agrees better: the content did not
         // move with its vector (a shadow that stays on screen over ground that moves): fade to the current frame there.
         const FfxFloat32x2 fLocalMv = gameMv.fMotionVector * fUvLetterBoxScale;
+        const FfxFloat32 fMotion1080 = length(fLocalMv * FfxFloat32x2(DisplaySize())) * 1080.0f / FfxFloat32(DisplaySize().y);
+        // Smooth subpixel activation in normalized 1080p units, rather than an abrupt resolution-dependent switch.
+        const FfxFloat32 fMotionWeight = ffxSaturate((fMotion1080 - 0.25f) / 0.75f);
         if (fLocal.x > 0.0f && fPrevColorGame.fBilinearWeightSum > 0.0f && fCurrColorGame.fBilinearWeightSum > 0.0f
-            && length(fLocalMv * FfxFloat32x2(DisplaySize())) > 0.5f)
+            && fMotionWeight > 0.0f)
         {
             // Nine taps around the pixel of both frames, in place and along the vectors. Their mean mismatch is a soft mask.
             // Their mean luminances find what it misses: inside a shadow that stays on screen while its ground moves, the
@@ -251,14 +273,14 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
                 const FfxFloat32 fSame = 1.0f - ffxSaturate((abs(fP - fQ) / (0.5f * (fP + fQ) + 0.45f) - 0.08f) / 0.17f);
                 fMaskSum = fMean + 0.5f * ffxMax(0.0f, fMask3 - fMean) * fSame;
                 // No pixel brighter than both frames around it (bright specks inside shadows).
-                fInterpolatedColor = ffxLerp(fInterpolatedColor, ffxMin(fInterpolatedColor, fCeil), fLocal.x);
+                fInterpolatedColor = ffxLerp(fInterpolatedColor, ffxMin(fInterpolatedColor, fCeil), fLocal.x * fMotionWeight);
             }
             fMask = fMaskSum * (1.0f - ffxSaturate(fDisoccludedFactor));
             const FfxFloat32 fStill = (fP + fQ) * (1.0f / 18.0f);
             const FfxFloat32 fDiff  = abs((fA + fB) * (1.0f / 18.0f) - fStill) / (fStill + 0.05f);
             const FfxFloat32 fSelf  = abs(fP - fQ) * (1.0f / 9.0f) / (fStill + 0.05f);
             const FfxFloat32 fHole  = ffxSaturate((fDiff - 0.12f) / 0.23f) * ffxSaturate(3.0f * (0.4f * fDiff - fSelf) / ffxMax(0.001f, fDiff));
-            fInterpolatedColor      = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(FfxInt32x2(iPxPos)), fLocal.x * ffxMax(fMask, fHole));
+            fInterpolatedColor      = ffxLerp(fInterpolatedColor, LoadCurrentBackbuffer(FfxInt32x2(iPxPos)), fLocal.x * fMotionWeight * ffxMax(fMask, fHole));
         }
         if (bKytyOccluder)
         {
@@ -280,9 +302,8 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
                     {
                         const FfxFloat32x2 fMove = gameMv.fMotionVector * (iSide == 0 ? KytyPrevScale() : -KytyCurScale());
                         const FfxFloat32x2 fUvS  = clamp(fUvInInterpolationRect + fMove + fOff * fStep, FfxFloat32x2(0.0f, 0.0f), FfxFloat32x2(0.999f, 0.999f));
-                        VectorFieldEntry there;
-                        LoadInpaintedGameFieldMv(fUvS, there);
-                        const FfxFloat32x2 fThere = 2.0f * there.fMotionVector * fUvLetterBoxScale * fDisp * (1080.0f / fDisp.y);
+                        const FfxFloat32x2 fThereMv = LoadInpaintedGameFieldMvVec(fUvS);
+                        const FfxFloat32x2 fThere = 2.0f * fThereMv * fUvLetterBoxScale * fDisp * (1080.0f / fDisp.y);
                         const FfxFloat32   fW     = ffxSaturate((length(fThere - fFull) - 0.35f * fMag) / (0.35f * fMag + 4.0f))
                                                * (1.0f - ffxSaturate((length(fThere) - 0.2f * fMag) / (0.2f * fMag + 1.0f)));
                         if (iSide == 0)
@@ -303,6 +324,7 @@ void computeFrameinterpolation(FfxInt32x2 iPxPos)
 {
     FfxFloat32x3 fColor            = FfxFloat32x3(0, 0, 0);
     FfxFloat32   fInPaintingWeight = 0.0f;
+    FfxFloat32   offsetCode = 225.0f;
 
     if (IsInRect(iPxPos, InterpolationRectBase(), InterpolationRectSize()) == false || FrameIndexSinceLastReset() == 0)
     {
@@ -311,9 +333,11 @@ void computeFrameinterpolation(FfxInt32x2 iPxPos)
     }
     else
     {
-        computeInterpolatedColor(iPxPos, fColor, fInPaintingWeight);
+        computeInterpolatedColor(iPxPos, fColor, fInPaintingWeight, offsetCode);
     }
 
+    if (KytyReconstruct())
+        fInPaintingWeight = (fInPaintingWeight > 0.0f ? 225.0f + ffxMax(1.0f, 30.0f * fInPaintingWeight) : offsetCode) / 255.0f;
     StoreFrameinterpolationOutput(FfxInt32x2(iPxPos), FfxFloat32x4(fColor, fInPaintingWeight));
 }
 

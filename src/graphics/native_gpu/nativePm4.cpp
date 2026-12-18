@@ -4,6 +4,7 @@
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeTimestampLog.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "loader/gtaPssr.h"
 
 #include <ctime>
 #include <algorithm>
@@ -104,6 +105,7 @@ constexpr uint32_t R_CONTEXT_STATE  = 0x1A; // Kyty's marker for Agc context-sta
 constexpr uint32_t R_DISPATCH_RESET = 0x09;
 constexpr uint32_t R_PUSH_MARKER    = 0x0B;
 constexpr uint32_t R_POP_MARKER     = 0x0C;
+constexpr uint32_t R_PSSR           = 0x1B; // libPsml's PSSR dispatch (graphics/guest_gpu/pssr.h)
 
 // kFlipPadMagic and kWaitFlipPadMagic (the padding NOPs of libSceAgc's SetFlip and WaitUntilSafeForRendering) are in
 // nativePm4.h.
@@ -131,7 +133,6 @@ constexpr uint32_t kCbColorStride    = 0xF;
 constexpr uint32_t kCbColor0View     = 0x31B;
 constexpr uint32_t kCbColor0Info     = 0x31C;
 constexpr uint32_t kCbDccEnable      = 1u << 28u; // CB_COLORn_INFO.DCC_ENABLE
-constexpr uint32_t kCbBlend0Control  = 0x1E0;     // CB_BLEND0_CONTROL (bit 30 ENABLE)
 constexpr uint32_t kCbColor0Attrib   = 0x31D;
 constexpr uint32_t kCbColor0Attrib3  = 0x3B8;
 constexpr uint32_t kCbColor0Cmask    = 0x31F;
@@ -5131,6 +5132,16 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			const uint32_t control = reg(cx, kCbColor0Info + 2u + step); // CB_COLORn_DCC_CONTROL
 			if (!DisplayDccTextureReadable(control) && !(DisplayDccImportable(control) && DisplayDccDecompressImport())) {
 				strip |= 1u << i;
+				// Changing layouts without re-registering must also invalidate the
+				// previous texture descriptor for this flip and subsequent ones.
+				bool invalidate = false;
+				for (auto& copy: display_copies) {
+					if (is_copy(copy) && copy.dcc != 0) {
+						copy.dcc = copy.dcc6 = copy.dcc7 = copy.control = 0;
+						invalidate = true;
+					}
+				}
+				if (invalidate && m_display_dcc_fn) m_display_dcc_fn(addr, 0, 0, 0, 0);
 				if (!m_strip_said) {
 					m_strip_said = true;
 					std::fprintf(stderr,
@@ -5252,17 +5263,21 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		// Frame generation: a draw into a video-out buffer marks whose frame's image that buffer holds; the title's UI
 		// composite also gets the HUD-less frame saved ahead of it (FgHudlessDraw).
 		if (!m_compute_ring && NativeUpscaler::FgWatchDisplay()) {
-			bool display = false;
-			for (uint32_t i = 0; i < 8; i++) {
-				const uint32_t step = i * kCbColorStride;
-				const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base + step)) << 8u) |
-				                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
-				if (base != 0 && ((reg(cx, kCbColor0Info + step) >> 2u) & 0x1fu) != 0) {
-					display = NativeUpscaler::FgNoteDisplayWrite(base) || display;
+			const uint32_t tmask = reg(cx, kCbTargetMask);
+			if (tmask != 0) {
+				bool display = false;
+				for (uint32_t i = 0; i < 8; i++) {
+					if (((tmask >> (i * 4u)) & 0xfu) == 0) continue;
+					const uint32_t step = i * kCbColorStride;
+					const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base + step)) << 8u) |
+					                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
+					if (base != 0 && ((reg(cx, kCbColor0Info + step) >> 2u) & 0x1fu) != 0) {
+						display = NativeUpscaler::FgNoteDisplayWrite(base) || display;
+					}
 				}
-			}
-			if (display && hudless_hook) {
-				hudless_hook();
+				if (display && hudless_hook) {
+					hudless_hook();
+				}
 			}
 		}
 #endif
@@ -5416,36 +5431,6 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			stats.pfp_syncs_emitted++;
 		}
 	};
-#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
-	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
-	hudless_hook = [&]() {
-		if (!NativeUpscaler::FgHudlessWanted()) {
-			return;
-		}
-		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
-		uint32_t       ud[16] {};
-		uint32_t       have = 0;
-		for (uint32_t i = 0; i < 16; i++) {
-			if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { // SPI_SHADER_USER_DATA_PS_*
-				ud[i] = *v;
-				have |= 1u << i;
-			}
-		}
-		std::vector<uint32_t> ins;
-		if (!NativeUpscaler::FgHudlessDraw(ps, ud, have, ins)) {
-			return;
-		}
-		body.insert(body.end(), ins.begin(), ins.end());
-		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
-		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
-		emit_barrier_raw(true);
-		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
-			const uint32_t* v = sh.Find(off);
-			EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
-		}
-	};
-#endif
 	// The barrier as a whole between the wrap's two packets; the ME's wait on our fence gets its PFP_SYNC_ME before
 	// the "on" whatever the guest's engine was (a barrier has drained the pipe already, so it costs little).
 	auto emit_barrier = [&](bool pfp) {
@@ -5906,27 +5891,33 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	};
 	std::vector<DirectRun>         direct_runs;
 	DirectRun                      direct_cur;
-	const bool direct_base = m_direct_min_dw != 0 && !m_compute_ring && !source.empty();
+	const bool direct_base = m_direct_min_dw != 0 && !m_compute_ring && std::any_of(source.begin(), source.end(), [](const auto& piece) {
+		return piece.direct;
+	});
 	bool       direct      = direct_base; // off inside a title's COND_EXEC range (SetCondExec): its count is over our dwords
-	// The GPU VA of buffer dword `at`, and how many dwords from there sit contiguously; 0 when unknown.
-	auto source_va = [&](uint32_t at, uint32_t* left) -> uint64_t {
+	// Retain the guest packet address for hooks even when the GPU must run a copy of the command.
+	auto source_va = [&](uint32_t at, uint32_t* left, bool direct_only = false) -> uint64_t {
 		auto it = std::upper_bound(source.begin(), source.end(), at,
 		                           [](uint32_t v, const SourcePiece& piece) { return v < piece.dw; });
 		if (it == source.begin()) {
 			return 0;
 		}
 		--it;
-		if (at >= it->dw + it->len) {
+		if (it->va == 0 || at - it->dw >= it->len || (direct_only && !it->direct)) {
 			return 0;
 		}
-		*left = it->dw + it->len - at;
-		return it->va + 4ull * (at - it->dw);
+		const uint64_t offset = 4ull * (at - it->dw);
+		if (offset > UINT64_MAX - it->va) {
+			return 0;
+		}
+		*left = it->len - (at - it->dw);
+		return it->va + offset;
 	};
 	// Whether every dword of buffer [dw, dw + len) has a known guest address.
 	auto source_covers = [&](uint32_t dw, uint32_t len) {
 		for (uint32_t done = 0; done < len;) {
 			uint32_t left = 0;
-			if (source_va(dw + done, &left) == 0) {
+			if (source_va(dw + done, &left, true) == 0) {
 				return false;
 			}
 			done += std::min(left, len - done);
@@ -5937,7 +5928,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		if (direct_cur.len >= m_direct_min_dw && source_covers(direct_cur.dw, direct_cur.len)) {
 			for (uint32_t done = 0; done < direct_cur.len;) {
 				uint32_t       left = 0;
-				const uint64_t va   = source_va(direct_cur.dw + done, &left);
+				const uint64_t va   = source_va(direct_cur.dw + done, &left, true);
 				const uint32_t take = std::min(left, direct_cur.len - done);
 				add_ref(va, 4ull * take, false);
 				done += take;
@@ -6518,12 +6509,57 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		return std::nullopt;
 	};
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
+	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
+	hudless_hook = [&]() {
+		if (!labels || cond.active || !NativeUpscaler::FgHudlessWanted()) {
+			return;
+		}
+		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
+		uint32_t       ud[16] {};
+		uint32_t       have = 0;
+		for (uint32_t i = 0; i < 16; i++) {
+			if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { // SPI_SHADER_USER_DATA_PS_*
+				ud[i] = *v;
+				have |= 1u << i;
+			}
+		}
+		std::vector<uint32_t> ins;
+		uint64_t writer = 0;
+		if (!NativeUpscaler::FgHudlessDraw(ps, ud, have, ins, writer)) {
+			return;
+		}
+		body.insert(body.end(), ins.begin(), ins.end());
+		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
+		emit_barrier_raw(true);
+		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
+			const uint32_t* v = sh.Find(off);
+			EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+		}
+		if (writer) {
+			TrackerPoint p;
+			p.kind = TrackerPoint::Kind::PssrHudless;
+			p.addr = writer;
+			tracker_point(std::move(p));
+			flush_points();
+		}
+	};
+	auto finish_import = [&](uint64_t token) {
+		TrackerPoint p;
+		p.kind = TrackerPoint::Kind::HlxUse;
+		p.addr = token;
+		tracker_point(std::move(p));
+		flush_points();
+	};
 	auto emit_upscaler_boundary = [&](const NativeUpscaler::Boundary& upscaler) {
 		physical_base_valid = false;
 		// Drain the accumulate waves and make every producer's writes visible to the pack's image loads.
 		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
 		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
 		emit_barrier_raw(true);
+		const uint64_t trace = upscaler.dispatch_id && upscaler.gate ? NativeUpscaler::StallStampAddr(upscaler.id, 2) : 0;
+		if (trace) EmitTimestampRelease(body, trace, m_compute_ring);
 		body.insert(body.end(), upscaler.before.begin(), upscaler.before.end());
 		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
 		body.push_back((4u << 8u) | 7u);
@@ -6536,8 +6572,25 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			TrackerPoint p;
 			p.kind = TrackerPoint::Kind::UpscalerBoundary;
 			p.addr = upscaler.id;
+			// A gated PSSR pack is immediately followed by close_segment's
+			// identical tracker store. Share its sequence with End only when
+			// nothing (including a DMA idle packet) can intervene. Keep the
+			// full pack barrier above and the independent output EOP below.
+			static const bool merge_pssr = [] {
+				const char* v = std::getenv("KYTY_PSSR_MERGE_EOP");
+				return v && std::strcmp(v, "1") == 0;
+			}();
+			const bool share_end = merge_pssr && upscaler.dispatch_id && upscaler.gate &&
+			                       upscaler.retire_id == upscaler.id && !m_compute_ring &&
+			                       !cp_dma_busy && !irq_pending && queued_points.empty();
 			tracker_point(std::move(p));
-			flush_points();
+			if (!share_end) {
+				flush_points();
+			} else {
+				static std::atomic<bool> noted {false};
+				if (!noted.exchange(true)) std::fprintf(stderr, "[native PSSR] shared pack and segment EOP id=%llu\n",
+				                                        static_cast<unsigned long long>(upscaler.id));
+			}
 		}
 		// Host memory, never GPU-visible: the rest of the frame stays on the CPU and the ring stays free.
 		// (No gate: frame generation's guide copies alone, which only need the EOP above.)
@@ -6553,13 +6606,21 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
 		}
-		// KYTY_HLX_DEFER_FREE: at end of pipe, the boundary's reads of HLX's textures are done (a composite boundary: only
-		// the previous frame's, its own draw marks it after).
-		if (upscaler.gate != 0) {
-			const uint64_t mark_id = upscaler.reads_later ? upscaler.id - 1u : upscaler.id;
-			if (const uint64_t ref = NativeUpscaler::RefDoneAddr(mark_id, m_compute_ring); ref != 0) {
-				EmitRelease32(body, ref, static_cast<uint32_t>(mark_id), m_compute_ring);
-			}
+		if (trace) EmitTimestampRelease(body, trace + 8, m_compute_ring);
+		if (!upscaler.inspect.empty()) {
+			body.insert(body.end(), upscaler.inspect.begin(), upscaler.inspect.end());
+			body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+			body.push_back((4u << 8u) | 7u);
+			emit_barrier_raw(true);
+		}
+		// A composite still has a sampling draw after this boundary.
+		if (upscaler.use && !upscaler.success_flag) finish_import(upscaler.use);
+		if (upscaler.retire_id) {
+			TrackerPoint p;
+			p.kind = TrackerPoint::Kind::UpscalerOutput;
+			p.addr = upscaler.retire_id;
+			tracker_point(std::move(p));
+			flush_points();
 		}
 		// The title's own values for every SH register the inserted dispatches wrote.
 		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
@@ -7270,6 +7331,30 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 					context_state_op(bptr[0]);
 					reg_write = true;
+				} else if (op == IT_NOP && marker == R_PSSR) {
+					// A PSSR dispatch (PS5 Pro titles): the GPU's CP skips the NOP, so nothing writes its output unless
+					// the native upscaler does (KYTY_NATIVE_PSSR, upscaler/pssrBridge.h). Never silently: noted once.
+					NoteOnce(49, "R_PSSR: native output requires KYTY_NATIVE_PSSR=linear or hlx-hdr; probe only logs inputs");
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+					uint32_t                 left = 0;
+					NativeUpscaler::Boundary pssr;
+					if (NativeUpscaler::PssrPacket(source_va(static_cast<uint32_t>(dw), &left), bptr, body_count, m_compute_ring,
+					                               cond.active, labels && m_fence_va != 0, &pssr)) {
+						// The colour may come from draws: their colour/depth metadata leaves the CB/DB caches before the
+						// texture unit reads it (as for a display copy), then the boundary's full barriers.
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+						body.push_back(0x2eu); // FLUSH_AND_INV_CB_META
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+						body.push_back(0x2cu); // FLUSH_AND_INV_DB_META
+						emit_upscaler_boundary(pssr);
+						if (pssr.dispatch_id && NativePassCapture::Active()) {
+							NativePassCapture::Pass marker_pass;
+							marker_pass.pssr = pssr.dispatch_id;
+							marker_pass.shader = pssr.output_va;
+							NativePassCapture::Submit(marker_pass);
+						}
+					}
+#endif
 				}
 				// A plain NOP (AgcCbNop, workload markers) runs in place with direct runs, as the PS5's CP skips
 				// it: dropping it cut the title's run in two (ASTRO BOT: 44k -> 63k dwords a flip run from the
@@ -8434,9 +8519,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				log_draw(op, body_count >= 1 ? bptr[0] : 0, 0, false);
 				bool skipped = skip_draw();
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				uint64_t composite_ud = 0;
+				uint64_t composite_ud = 0, composite_use = 0;
 				uint32_t composite_user = 0;
-				uint64_t composite_id = 0;
 				const uint64_t raster_ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
                 // Native 4K uses a raster postprocess consumer instead of the lower-resolution compute pass.
                 if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] == 3 && NativeUpscaler::TaaRasterConsumerMatch(raster_ps)) {
@@ -8463,31 +8547,27 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 				}
 
-				// keep_taa_shader_hashes: a post pass of a state whose chain needs the title's resolved TAA (the open-world title's
-				// focus view, its pause/loading blur)
-				if (labels && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 4 && NativeUpscaler::TaaWanted()) {
-					NativeUpscaler::NoteKeepTaaShader(raster_ps, false);
-				}
-				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
-				    NativeUpscaler::CompositeDrawCount(bptr[0])) {
+				if (!skipped && labels && !cond.active && !(header & 1u) && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
+				    NativeUpscaler::CompositeDrawCount(bptr[0]) && NativeUpscaler::CompositeShaderMatch(raster_ps)) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
 						if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
 					}
-					const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
 					uint32_t left = 0;
 					NativeUpscaler::Boundary composite;
-					if (NativeUpscaler::TakeComposite(source_va(static_cast<uint32_t>(dw), &left), ps, ud, have, &composite, &composite_ud)) {
+					if (NativeUpscaler::TakeComposite(source_va(static_cast<uint32_t>(dw), &left), raster_ps, ud, have, &composite, &composite_ud)) {
 						for (uint32_t i = 0; i < 8; ++i) {
 							const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base + i * kCbColorStride)) << 8u) |
 							                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
 							if (base != 0) NativeUpscaler::FgNoteDisplayWrite(base);
 						}
 						emit_upscaler_boundary(composite);
-						composite_id   = composite.id;
-						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, the open-world title 2)
-						EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
-						EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
+						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, GTA VI 2)
+						composite_use = composite.use;
+						std::vector<uint32_t> redirect;
+						EmitSet(redirect, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
+						EmitSet(redirect, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
+						NativeUpscaler::AppendOnSuccess(body, composite.success_flag, redirect);
 					}
 				}
 #endif
@@ -8531,87 +8611,30 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 #endif
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				// HDR HUD-less frame where the UI is blended into the scene before the composite (nativeUpscaler.h,
-				// FgHdrUiSnapshot): the UI blend's target copied before the blend; at the HDR composite, the composite drawn
-				// once over that copy and the display copied as the HUD-less frame, then the title's composite (full screen,
-				// no blending) draws over the display again.
-				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgHudlessDisplayWanted()) {
+				// PSSR frame generation: the display as the title's scene blit leaves it (its own tone mapping and
+				// dither, no UI yet) into this frame's HUD-less slot, right after the blit and before the UI blend.
+				uint64_t hud_reader = 0, stage_reader = 0;
+				std::vector<uint32_t> pssr_edges, pssr_hudless, pssr_stage;
+				if (!skipped && labels && !cond.active && !m_compute_ring && body_count >= 1 && bptr[0] == 3 &&
+				    !(dcb[dw] & 1u) && NativeUpscaler::PssrSceneBlit(raster_ps)) {
 					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
-					const uint64_t cb0  = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
-					                     (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
-					const uint32_t cw = ((a2 >> 14u) & 0x3fffu) + 1u, ch = (a2 & 0x3fffu) + 1u;
-					std::vector<uint32_t> hdr_ins;
-					if (reg(cx, kCbColor0View) == 0 &&
-					    NativeUpscaler::FgHdrUiSnapshot(raster_ps, cb0, cw, ch, (info >> 2u) & 0x1fu, (info & kCbDccEnable) != 0, hdr_ins)) {
-						emit_barrier_raw(true); // the scene's colour writes visible to the copy's image reads
-						body.insert(body.end(), hdr_ins.begin(), hdr_ins.end());
-						body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
-						body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH: the copy done before the blend writes its target
-						emit_barrier_raw(true);
-						for (const uint32_t off: NativeUpscaler::kTouchedSh) {
-							const auto* v = sh.Find(off);
-							EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
-						}
-						// The blend once more, into the snapshot with an empty UI: its dither (every pixel) lands there too, so
-						// the HUD-less frame differs from the real one only by the UI. CB_COLOR0 keeps the title's layout (no
-						// fast clear, FMASK or DCC on this target: no metadata of the title's surface is touched).
-						uint32_t ud[16] {}, have = 0;
-						for (uint32_t i = 0; i < 16; ++i) {
-							if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
-						}
-						std::vector<uint32_t> blend;
-						uint64_t              snap_cb = 0;
-						if ((info & ((1u << 13u) | (1u << 14u) | kCbDccEnable)) == 0 &&
-						    NativeUpscaler::FgHdrUiBlendReplay(ud, have, blend, &snap_cb) && snap_cb != 0) {
-							const uint32_t base_reg = reg(cx, kCbColor0Base), ext_reg = reg(cx, kCbColor0BaseExt);
-							body.insert(body.end(), blend.begin(), blend.end());
-							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0Base, PatchContext(kCbColor0Base, static_cast<uint32_t>(snap_cb >> 8u)), false);
-							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0BaseExt,
-							        PatchContext(kCbColor0BaseExt, (ext_reg & ~0xffu) | (static_cast<uint32_t>(snap_cb >> 40u) & 0xffu)), false);
-							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
-							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0Base, PatchContext(kCbColor0Base, base_reg), false);
-							EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0BaseExt, PatchContext(kCbColor0BaseExt, ext_reg), false);
-							for (uint32_t i = 0; i < 2; ++i) EmitSet(body, IT_SET_SH_REG, 0x00Cu + i, PatchSh(0x00Cu + i, ud[i]), false);
-						}
-					} else if (NativeUpscaler::FgHudlessShaderMatch(raster_ps)) {
-						NativeUpscaler::HudlessDisplay::DisplayTarget target {};
-						target.base    = cb0;
-						target.width   = cw;
-						target.height  = ch;
-						target.tile    = (a3 >> 14u) & 31u;
-						target.format  = (info >> 2u) & 0x1fu;
-						target.order   = (info >> 11u) & 0x3u;
-						target.samples = ((reg(cx, kCbColor0Attrib) >> 12u) & 0x7u) + 1u;
-						target.dcc     = (info & kCbDccEnable) != 0;
-						target.view    = reg(cx, kCbColor0View) != 0;
-						uint32_t ud[16] {}, have = 0;
-						for (uint32_t i = 0; i < 16; ++i) {
-							if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { ud[i] = *v; have |= 1u << i; }
-						}
-						const bool blend = (reg(cx, kCbBlend0Control) & (1u << 30u)) != 0;
-						if (blend) {
-							if (static std::atomic<unsigned> told {0}; told.fetch_add(1) < 2) {
-								std::fprintf(stderr, "[native upscaler] {\"event\":\"hdr_ui_skipped\",\"why\":\"HDR composite blends\"}\n");
-							}
-						} else if (NativeUpscaler::FgNoteDisplayWrite(target.base) && NativeUpscaler::FgHdrReplayDraw(raster_ps, ud, have, hdr_ins)) {
-							emit_barrier_raw(true); // the snapshot's colour writes (the blend replay) visible to the composite's reads
-							body.insert(body.end(), hdr_ins.begin(), hdr_ins.end());
-							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
-							for (uint32_t i = 0; i < 2; ++i) EmitSet(body, IT_SET_SH_REG, 0x00Cu + i, PatchSh(0x00Cu + i, ud[i]), false);
-							std::vector<uint32_t> copy;
-							if (NativeUpscaler::FgHudlessDisplayCopy(target, copy)) {
-								emit_barrier_raw(true); // the replay's colour writes visible to the copy's image reads
-								body.insert(body.end(), copy.begin(), copy.end());
-								body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
-								body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH: the copy's reads done before the title's draw
-								emit_barrier_raw(true);
-								for (const uint32_t off: NativeUpscaler::kTouchedSh) {
-									const auto* v = sh.Find(off);
-									EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
-								}
-							}
-						}
+					const uint32_t w = ((a2 >> 14u) & 0x3fffu) + 1u, h = (a2 & 0x3fffu) + 1u, tile = (a3 >> 14u) & 31u;
+					// One target, 8_8_8_8 UNORM, standard order, no DCC, the render-target tile, a single view.
+					const bool layout_ok = (reg(cx, kCbTargetMask) & ~0xfu) == 0 && ((info >> 2u) & 31u) == 10u &&
+					                       ((info >> 8u) & 7u) == 0u && ((info >> 11u) & 3u) == 0u && (info & kCbDccEnable) == 0 &&
+					                       tile == 27u && reg(cx, kCbColor0View) == 0;
+					const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
+					                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
+					if (!layout_ok) {
+						static std::atomic<unsigned> rejected {0};
+						if (rejected.fetch_add(1) < 3)
+							std::fprintf(stderr, "[pssr framegen] scene blit layout: info=0x%x a3=0x%x mask=0x%x view=0x%x size=%ux%u\n", info,
+							             a3, reg(cx, kCbTargetMask), reg(cx, kCbColor0View), w, h);
+					} else {
+						const uint64_t table = reg(sh, 0x00eu) | (uint64_t(reg(sh, 0x00fu) & 0xffffu) << 32u);
+						if ((reg(cx, kCbTargetMask) & 7u) == 7u) NativeUpscaler::PssrEdgeAA(table, base, w, h, pssr_edges);
+						if (!NativeUpscaler::PssrStageBlitCapture(table, base, w, h, pssr_stage, stage_reader)) pssr_stage.clear();
+						if (!NativeUpscaler::FgPssrHudlessCopy(base, w, h, pssr_hudless, hud_reader)) pssr_hudless.clear();
 					}
 				}
 #endif
@@ -8621,54 +8644,36 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				// The title's own scene composite, into the 8_8_8_8 display it blends its UI onto afterwards, while HLX's
-				// composite route is not the one drawing it (the game's dynamic resolution): once this draw has run the
-				// target holds this frame's scene without UI, so copy it as the frame generation HUD-less frame.
-				if (!skipped && !m_compute_ring && labels && !cond.active && body_count >= 1 && bptr[0] == 3 &&
-				    NativeUpscaler::FgHudlessDisplayWanted() && NativeUpscaler::FgHudlessShaderMatch(raster_ps)) {
-					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
-					NativeUpscaler::HudlessDisplay::DisplayTarget target {};
-					target.base    = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
-					              (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
-					target.width   = ((a2 >> 14u) & 0x3fffu) + 1u;
-					target.height  = (a2 & 0x3fffu) + 1u;
-					target.tile    = (a3 >> 14u) & 31u;
-					target.format  = (info >> 2u) & 0x1fu;
-					target.order   = (info >> 11u) & 0x3u;
-					target.samples = ((reg(cx, kCbColor0Attrib) >> 12u) & 0x7u) + 1u;
-					target.dcc     = (info & kCbDccEnable) != 0;
-					target.view    = reg(cx, kCbColor0View) != 0;
-					// The copy is only ever of a video-out buffer (a draw into another surface with the composite's code
-					// leaves the HUD-less slots alone). FgNoteDisplayWrite answers that without recording it again.
-					std::vector<uint32_t> copy;
-					const bool display = NativeUpscaler::FgNoteDisplayWrite(target.base);
-					if (static std::atomic<unsigned> seen {0}; !display && seen.fetch_add(1) < 4) {
-						std::fprintf(stderr, "[native upscaler] {\"event\":\"hudless_not_display\",\"target\":\"0x%llx\",\"size\":[%u,%u],"
-						                     "\"tile\":%u,\"format\":%u,\"order\":%u,\"dcc\":%u}\n",
-						             static_cast<unsigned long long>(target.base), target.width, target.height, target.tile, target.format,
-						             target.order, target.dcc ? 1u : 0u);
-					}
-					if (display && NativeUpscaler::FgHudlessDisplayCopy(target, copy)) {
-						emit_barrier_raw(true); // the composite's colour writes visible to the copy's image reads
-						body.insert(body.end(), copy.begin(), copy.end());
-						body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
-						body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH: the copy's stores in memory for the presenter
+				if (!pssr_edges.empty() || !pssr_stage.empty() || !pssr_hudless.empty()) {
+					emit_barrier_raw(true); // scene blit -> AA -> stage capture -> HUD-less copy -> title UI
+					for (const auto* pass: {&pssr_edges, &pssr_stage, &pssr_hudless}) {
+						if (pass->empty()) continue;
+						body.insert(body.end(), pass->begin(), pass->end());
 						emit_barrier_raw(true);
-						for (const uint32_t off: NativeUpscaler::kTouchedSh) {
-							const auto* v = sh.Find(off);
-							EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
-						}
+					}
+					for (const uint32_t off: NativeUpscaler::kTouchedSh) {
+						const auto* v = sh.Find(off);
+						EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+					}
+					if (stage_reader) {
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrStageBlit;
+						p.addr = stage_reader;
+						tracker_point(std::move(p));
+						flush_points();
+					}
+					if (hud_reader) {
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrHudless;
+						p.addr = hud_reader;
+						tracker_point(std::move(p));
+						flush_points();
 					}
 				}
-#endif
-#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				if (composite_ud != 0) {
+				if (composite_use) {
+					finish_import(composite_use); // EOP after the last raster sample, including the HUD copy
 					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
 					EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, PatchSh(0x00Du + composite_user, reg(sh, 0x00Du + composite_user)), false);
-					// KYTY_HLX_DEFER_FREE: at end of pipe, the composite draw that sampled HLX's output has finished.
-					if (const uint64_t ref = NativeUpscaler::RefDoneAddr(composite_id, m_compute_ring); ref != 0) {
-						EmitRelease32(body, ref, static_cast<uint32_t>(composite_id), m_compute_ring);
-					}
 				}
 #endif
 				stats.draws++;
@@ -8785,15 +8790,12 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				NativeUpscaler::Boundary upscaler;
 				bool                     upscaler_hit = false;
 				if (labels && !cond.active && (NativeUpscaler::Enabled() || NativeUpscaler::TaaWanted())) {
+					const uint64_t cs_va =
+					    (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u);
 					uint32_t left = 0;
 					// A TAA title (taa_paths_v1 / taa_static_v1): its TAA pass is recognised here and queued for TakeBoundary,
 					// on whichever ring the title runs it (ASTRO BOT resolves on its asynchronous compute queues).
-					if (NativeUpscaler::TaaWanted()) {
-						// keep_taa_shader_hashes: a post pass of a state whose chain needs the title's resolved TAA (the open-world
-						// title's focus view: its depth-of-field dispatches follow the TAA; the frames after them keep the TAA)
-						NativeUpscaler::NoteKeepTaaShader((static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) |
-						                                  (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u),
-						                                  true);
+					if (NativeUpscaler::TaaDispatchInterested(cs_va, m_compute_ring)) {
 						uint32_t ud[16] = {};
 						uint32_t have   = 0;
 						for (uint32_t i = 0; i < 16; i++) {
@@ -8802,9 +8804,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 								have |= 1u << i;
 							}
 						}
-						NativeUpscaler::TaaCapture(source_va(static_cast<uint32_t>(dw), &left),
-						                           (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u),
-						                           ud, have, m_compute_ring);
+						NativeUpscaler::TaaCapture(source_va(static_cast<uint32_t>(dw), &left), cs_va, ud, have, m_compute_ring);
 					}
 					// The title's other FSR3 jobs of an invocation HLX replaces: dropped (a packet that emits nothing
 					// ends the direct run before it). Their register writes stay; the boundary below still comes.
@@ -8812,10 +8812,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						stats.dispatches++;
 						break;
 					}
-					upscaler_hit  = NativeUpscaler::TakeBoundary(
-                        source_va(static_cast<uint32_t>(dw), &left),
-                        (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u),
-                        m_compute_ring, &upscaler);
+					upscaler_hit = NativeUpscaler::TakeBoundary(source_va(static_cast<uint32_t>(dw), &left), cs_va, m_compute_ring, &upscaler);
 				}
 #endif
 				cap_grid[0] = body_count >= 1 ? bptr[0] : 0;
@@ -8847,13 +8844,30 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				if (upscaler_hit && NativeUpscaler::TaaBoundaryBeforeDispatch()) emit_upscaler_boundary(upscaler);
+				uint64_t consumer = 0;
+				if (labels && !m_compute_ring && !cond.active && !upscaler_hit && body_count == 4 && !(dcb[dw] & 1u) &&
+				    ((bptr[0] == 240 && bptr[1] == 135) || (bptr[0] == 60 && bptr[1] == 34) ||
+				     (Loader::GtaPssr::Live() && ((bptr[0] == 288 && bptr[1] == 162) || (bptr[0] == 320 && bptr[1] == 180)))) &&
+				    bptr[2] == 1 && (bptr[3] & 1u) && Loader::GtaPssr::Enabled()) {
+					const auto cs = (uint64_t(reg(sh, 0x20cu)) << 8u) | (uint64_t(reg(sh, 0x20du) & 255u) << 40u);
+					const auto table = uint64_t(reg(sh, 0x242u)) | (uint64_t(reg(sh, 0x243u) & 0xffffu) << 32u);
+					consumer = NativeUpscaler::ObservePssrPass(cs, table, bptr[0]);
+				}
 #endif
 				if (m_compute_ring) {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 					body[body.size() - size] |= 2u;
 				} else {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-					if (upscaler_hit) {
+					if (consumer) {
+						// Keep the game dispatch verbatim. It must precede the EOP in this IB.
+						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrConsumer;
+						p.addr = consumer;
+						tracker_point(std::move(p));
+						flush_points();
+					} else if (upscaler_hit) {
 						if (!upscaler.skip_dispatch) {
 							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size); // a copy: work follows it
 						}
@@ -9325,7 +9339,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			}
 			for (uint32_t done = 0; run.ib2 && done < run.len;) {
 				uint32_t       left = 0;
-				const uint64_t va   = source_va(run.dw + done, &left);
+				const uint64_t va   = source_va(run.dw + done, &left, true);
 				const uint32_t take = std::min({left, run.len - done, 0xfffffu});
 				r.ib.push_back(Pkt3(IT_INDIRECT_BUFFER, 3, false));
 				r.ib.push_back(static_cast<uint32_t>(va));

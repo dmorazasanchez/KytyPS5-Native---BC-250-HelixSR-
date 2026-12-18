@@ -9,6 +9,7 @@
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
+#include "graphics/presentation/externalOverlay.h"
 #include "graphics/presentation/gameMenu.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/window/hostInput.h"
@@ -20,6 +21,7 @@
 #include "libs/ime.h"
 #include "libs/imeDialog.h"
 #include "loader/systemContent.h"
+#include "loader/basicMenuOverlay.h"
 #include "stb_image.h"
 
 #include <SDL3/SDL.h>
@@ -28,8 +30,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cfloat>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -256,10 +258,9 @@ std::atomic<bool>                    g_splash_active {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
 bool                                 g_splash_fast = false;
 
-std::vector<std::string_view> WrapTrophyTitle(std::string_view text, float font_size, float width,
-                                              ImFont* with = nullptr) {
+std::vector<std::string_view> WrapTrophyTitle(std::string_view text, float font_size, float width) {
 	std::vector<std::string_view> lines;
-	auto* const                  font = with != nullptr ? with : ImGui::GetFont();
+	auto* const                  font = ImGui::GetFont();
 	for (;;) {
 		const auto newline   = text.find('\n');
 		const auto paragraph = text.substr(0, newline);
@@ -341,32 +342,6 @@ void AddSystemFontFallbacks(ImGuiIO& io) {
 		LOGF("[Trophy] no installed fallback font for %.*s\n", static_cast<int>(locale.size()),
 		     locale.data());
 	}
-}
-
-// menu V2: the menu's proportional font (menu-design.md section 5), a font of its own after the default one, so
-// every other overlay keeps ImGui's built-in font. Not loaded without the switch. (The button icons are drawn, not
-// taken from a font: gameMenu.cpp V2DrawIcon.)
-ImFont* g_toast_font = nullptr; // menu V2: the trophy popup uses the menu's font too
-
-void AddGameMenuFont(ImGuiIO& io) {
-	if (!GameMenuV2()) {
-		return;
-	}
-	for (const char* path: {"/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-	                        "/usr/share/fonts/noto/NotoSans-Regular.ttf", "C:/Windows/Fonts/segoeui.ttf"}) {
-		std::error_code error;
-		if (std::filesystem::is_regular_file(path, error)) {
-			ImFontConfig config;
-			config.Flags = ImFontFlags_NoLoadError;
-			if (ImFont* font = io.Fonts->AddFontFromFileTTF(path, 0.0f, &config); font != nullptr) {
-				SetGameMenuFont(font);
-				g_toast_font = font;
-				std::fprintf(stderr, "game menu: font %s\n", path);
-				return;
-			}
-		}
-	}
-	std::fprintf(stderr, "game menu: no proportional font found, using the built-in one\n");
 }
 
 void ClearInputEvents() {
@@ -764,11 +739,14 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
+	const auto external      = GetExternalOverlayVisual();
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
-	            cursor.enabled || GameMenuOpen(),
+	            cursor.enabled || GameMenuOpen() || Loader::BasicMenuOverlay::active.load(std::memory_order_acquire),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
-	            PerformanceOverlayRevision() + GameMenuRevision()};
+	            PerformanceOverlayRevision() + GameMenuRevision() + Loader::BasicMenuOverlay::revision.load(std::memory_order_acquire) +
+	            external.seq,
+	        external.live};
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
@@ -971,7 +949,6 @@ struct SystemOverlay::Impl {
 		io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
 		io.BackendPlatformName = "Kyty system overlay input";
 		AddSystemFontFallbacks(io);
-		AddGameMenuFont(io);
 		ImGui::StyleColorsDark();
 		auto& style          = ImGui::GetStyle();
 		style.WindowRounding = 10.0f;
@@ -1174,11 +1151,7 @@ struct SystemOverlay::Impl {
 		info.Device                       = static_cast<VkDevice>(graphics.device);
 		info.QueueFamily                  = graphics.queue_family;
 		info.Queue                        = static_cast<VkQueue>(graphics.queue);
-		// One sampled-image descriptor per live texture: the font atlas (two while it grows), the splash images, the
-		// trophy popup's icon and the menu's trophy icons (gameMenu.cpp: at most 16 held, plus those evicted or released
-		// that the backend has not destroyed yet, a few frames). The backend's minimum (8) ran out at the fifth icon and
-		// its error check ends the process; 64 leaves room. (A descriptor is a few dozen bytes.)
-		info.DescriptorPoolSize           = 64;
+		info.DescriptorPoolSize           = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
 		info.MinImageCount                = image_count;
 		info.ImageCount                   = image_count;
 		info.UseDynamicRendering          = true;
@@ -1765,25 +1738,14 @@ struct SystemOverlay::Impl {
 			                                   ? PrepareTrophySubtitle(Config::GetConsoleLanguage())
 			                                   : trophy_notification->subtitle;
 			trophy_notification_born     = now;
-			if (GameMenuV2()) { // shrunk to the size it is drawn at (below): 175 px at 4K instead of up to 512
-				const float s             = static_cast<float>(frame_extent.height) / 2160.0f;
-				trophy_notification_image = DecodeMenuIcon(trophy_notification->icon_png, static_cast<int>(std::round(175.0f * s)));
-			} else {
-				trophy_notification_image = LoadTrophyIcon(trophy_notification->icon_png);
-			}
+			trophy_notification_image    = LoadTrophyIcon(trophy_notification->icon_png);
 			PlayTrophySound();
 		}
 		const float age = std::chrono::duration<float>(now - trophy_notification_born).count();
-		// Menu V2: the menu's card (its font, colours and corner radius), sized like the menu (s = 1 at 2160 lines);
-		// otherwise the original popup.
-		const bool   v2 = GameMenuV2();
-		ImFont*      tfont = v2 ? g_toast_font : nullptr;
-		const float  ms = static_cast<float>(frame_extent.height) / 2160.0f;
 		const float screen_scale =
-		    v2 ? 2.08f * ms
-		       : std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
-		                             static_cast<float>(frame_extent.height) / 1080.0f),
-		                    0.65f, 1.25f);
+		    std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
+		                        static_cast<float>(frame_extent.height) / 1080.0f),
+		               0.65f, 1.25f);
 		const float width = std::max(
 		    0.0f, std::min(520.0f * screen_scale, static_cast<float>(frame_extent.width) - 32.0f));
 		constexpr std::array GRADE_COLORS {
@@ -1802,18 +1764,17 @@ struct SystemOverlay::Impl {
 		const float line_height  = 30.0f * screen_scale;
 		const float text_padding = 16.0f * screen_scale;
 		const auto  title_lines  = WrapTrophyTitle(trophy_notification->name, title_size,
-		                                           width - title_offset - text_padding, tfont);
+		                                           width - title_offset - text_padding);
 		const float block_height =
 		    static_cast<float>(title_lines.size()) * line_height + 28.0f * screen_scale;
 		const float  height   = std::max(base_height, block_height + 2.0f * text_padding);
-		const float  rounding = v2 ? 28.0f * ms : 14.0f * screen_scale;
+		const float  rounding = 14.0f * screen_scale;
 		const float  fade_in  = std::clamp(age / 0.22f, 0.0f, 1.0f);
 		const float  fade_out = std::clamp((TOAST_LIFETIME - age) / 0.4f, 0.0f, 1.0f);
 		const float  alpha    = std::min(fade_in, fade_out);
 		const float  slide    = (1.0f - fade_in) * (width + 24.0f);
-		const float  margin = v2 ? static_cast<float>(frame_extent.height) * 0.05f : 32.0f; // (V2: the menu's 5 %)
-		const ImVec2 top_left {static_cast<float>(frame_extent.width) - margin - width + slide,
-		                       std::max(margin, min_top + 12.0f)};
+		const ImVec2 top_left {static_cast<float>(frame_extent.width) - 32.0f - width + slide,
+		                       std::max(32.0f, min_top + 12.0f)};
 		const ImVec2 bottom_right {top_left.x + width, top_left.y + height};
 		auto*        draw = ImGui::GetForegroundDrawList();
 		const auto   fade = [alpha](int r, int g, int b, int a) {
@@ -1822,7 +1783,7 @@ struct SystemOverlay::Impl {
 		draw->AddRectFilled({top_left.x + 3.0f, top_left.y + 5.0f},
 		                    {bottom_right.x + 3.0f, bottom_right.y + 5.0f}, fade(0, 0, 0, 90),
 		                    rounding);
-		draw->AddRectFilled(top_left, bottom_right, v2 ? fade(22, 25, 33, 248) : fade(24, 26, 32, 235), rounding);
+		draw->AddRectFilled(top_left, bottom_right, fade(24, 26, 32, 235), rounding);
 		draw->AddRect(top_left, bottom_right, fade(255, 255, 255, 28), rounding,
 		              ImDrawFlags_RoundCornersAll, 1.0f);
 
@@ -1857,20 +1818,20 @@ struct SystemOverlay::Impl {
 		draw->PushClipRect(top_left, {bottom_right.x - text_padding, bottom_right.y}, true);
 		float line_y = title_y;
 		for (const auto line : title_lines) {
-			draw->AddText(tfont, title_size, {title_x, line_y}, fade(255, 255, 255, 255),
+			draw->AddText(nullptr, title_size, {title_x, line_y}, fade(255, 255, 255, 255),
 			              line.data(), line.data() + line.size());
 			line_y += line_height;
 		}
 		const float subtitle_size = 20.0f * screen_scale;
 		const float subtitle_width =
-		    (tfont != nullptr ? tfont : ImGui::GetFont())
+		    ImGui::GetFont()
 		        ->CalcTextSizeA(subtitle_size, std::numeric_limits<float>::max(), 0.0f,
 		                        trophy_notification_subtitle.c_str())
 		        .x;
 		const float available_width = std::max(1.0f, width - text_offset - text_padding);
 		const float fitted_size = std::max(
 		    1.0f, subtitle_size * std::min(1.0f, available_width / std::max(1.0f, subtitle_width)));
-		draw->AddText(tfont, fitted_size, {text_left, line_y + 8.0f * screen_scale},
+		draw->AddText(nullptr, fitted_size, {text_left, line_y + 8.0f * screen_scale},
 		              fade(176, 180, 192, 255), trophy_notification_subtitle.c_str());
 		draw->PopClipRect();
 	}
@@ -1881,8 +1842,8 @@ struct SystemOverlay::Impl {
 		const auto now = Clock::now();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen() &&
-		    !GameMenuWantsFrame()) {
+		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() && !GameMenuOpen() && !Loader::BasicMenuOverlay::active.load(std::memory_order_acquire)) {
+			PerformanceOverlayTickTelemetry(graphics);
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1924,6 +1885,39 @@ struct SystemOverlay::Impl {
 		}
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
+        // Original Basic Menu input and actions remain in the PRX. Draw its
+        // published state as a final host overlay, not in the title's tiled buffer.
+        if (Loader::BasicMenuOverlay::active.load(std::memory_order_acquire)) {
+            const auto menu = Loader::BasicMenuOverlay::Read();
+            if (menu.open && !GameMenuOpen()) {
+                const float scale = std::min(frame_extent.width/3840.f,frame_extent.height/2160.f);
+                const float width=1100.f*scale, row=60.f*scale;
+                const float font=34.f*scale, pad=24.f*scale;
+                const float left=frame_extent.width-width-90.f*scale;
+                const float top=240.f*scale;
+                auto* draw=ImGui::GetForegroundDrawList();
+                const float bottom=top+(130.f+60.f*menu.count+64.f)*scale;
+                draw->AddRectFilled({left,top},{left+width,bottom},IM_COL32(10,12,16,248),12.f*scale);
+                draw->AddText(nullptr,44.f*scale,{left+pad,top+24.f*scale},IM_COL32(240,245,248,255),menu.title);
+                draw->AddRectFilled({left,top+94.f*scale},{left+width,top+102.f*scale},IM_COL32(0,200,120,255));
+                for (int i=0;i<menu.count;++i) {
+                    const auto& item=menu.items[i];
+                    const float y=top+112.f*scale+i*row;
+                    const bool selected=menu.first+i==menu.selected;
+                    draw->AddRectFilled({left,y},{left+width,y+row},selected?IM_COL32(0,200,120,255):(i%2?IM_COL32(28,30,35,255):IM_COL32(22,24,29,255)));
+                    const auto color=item.disabled?IM_COL32(135,135,145,255):(selected?IM_COL32(5,8,12,255):IM_COL32(235,235,240,255));
+                    const float text_width=ImGui::GetFont()->CalcTextSizeA(font,FLT_MAX,0,item.value).x;
+                    const float value_x=left+width-pad-text_width;
+                    draw->PushClipRect({left+pad,y},{std::max(left+pad,value_x-pad),y+row},true);
+                    draw->AddText(nullptr,font,{left+pad,y+(row-font)*0.5f},color,item.text);
+                    draw->PopClipRect();
+                    draw->PushClipRect({left+pad,y},{left+width-pad,y+row},true);
+                    draw->AddText(nullptr,font,{std::max(left+pad,value_x),y+(row-font)*0.5f},color,item.value);
+                    draw->PopClipRect();
+                }
+                draw->AddText(nullptr,28.f*scale,{left+pad,bottom-44.f*scale},IM_COL32(180,185,195,255),menu.footer);
+            }
+        }
 		DrawGameMenu(frame_extent);
 		ImGui::Render();
 		extent = frame_extent;

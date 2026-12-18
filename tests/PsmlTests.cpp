@@ -21,6 +21,11 @@ namespace {
 bool g_trinity = true;
 }
 
+// Use a synthetic 12 GiB direct-memory aperture without initializing the kernel.
+namespace Libs::LibKernel::Memory {
+size_t KYTY_SYSV_ABI KernelGetDirectMemorySize() { return 12ull << 30; }
+}
+
 namespace Loader {
 bool SystemContentIsTrinityMode() { return g_trinity; }
 } // namespace Loader
@@ -214,7 +219,7 @@ TEST_F(PsmlTest, HandlesPreserveAdjacentMemoryAndRejectReleasedObjects) {
   EXPECT_EQ(Function<Initialize>("3WVD91e12ZQ")(), ERROR_ALREADY_INITIALIZED);
   uint32_t size = 0;
   EXPECT_EQ(Function<GetSize>("AHalTX9wFZY")(context, &size), 0);
-  EXPECT_EQ(size, Pssr::RequestDwords + 1);
+  EXPECT_EQ(size, Pssr::PacketBodyV2 + 1);
   EXPECT_EQ(Function<Release>("jEevBXmagOQ")(shared), ERROR_INVALID_CONTEXT);
   EXPECT_EQ(Function<Predicate>("LXq+6mIxpCw")(context), 0);
   EXPECT_EQ(Function<Release>("JaLBe0P3jSU")(context), 0);
@@ -421,8 +426,16 @@ TEST_F(PsmlTest, DispatchAcceptsEqualSizedBuffersAndValidatesWithoutWriting) {
   std::vector<uint32_t> command(dwords, 0xdeadbeef);
   CommandSpace space{command.data(), dwords};
   ASSERT_EQ(Function<Dispatch>("RUNLFro+qok")(context, &space, &params), 0);
-  std::fill(command.begin(), command.end(), 0xdeadbeef);
+  // A space short of the extension (a caller that reserved the version 1
+  // size) takes the version 1 packet; one short of the Request is refused.
   space.dwords = dwords - 1;
+  ASSERT_EQ(Function<Dispatch>("RUNLFro+qok")(context, &space, &params), 0);
+  EXPECT_EQ(command[0], KYTY_PM4(dwords - 1, Pm4::IT_NOP, Pm4::R_PSSR));
+  EXPECT_TRUE(std::all_of(command.begin() + 1 + Pssr::RequestDwords,
+                          command.begin() + dwords - 1,
+                          [](uint32_t value) { return value == 0; }));
+  std::fill(command.begin(), command.end(), 0xdeadbeef);
+  space.dwords = Pssr::RequestDwords;
   EXPECT_EQ(Function<Dispatch>("RUNLFro+qok")(context, &space, &params),
             ERROR_NO_SPACE);
   space.dwords = 0x4002;
@@ -544,9 +557,11 @@ struct Mfsr2DispatchParameters {
   uint8_t encoding = 0;
   uint8_t particle_bits = 0;
   uint32_t flags = 0;
+  float sharpness = 0.0f;
 };
 static_assert(offsetof(Mfsr2DispatchParameters, x) == 0x34);
 static_assert(offsetof(Mfsr2DispatchParameters, flags) == 0x68);
+static_assert(offsetof(Mfsr2DispatchParameters, sharpness) == 0x6c);
 
 using GetRequirements = int(KYTY_SYSV_ABI *)(Requirements *, const void *);
 using Create = int(KYTY_SYSV_ABI *)(void **, const void *);
@@ -685,7 +700,13 @@ TEST_F(PsmlMfsr2Test, DispatchFillsTheReservedSpaceWithOnePacket) {
   EXPECT_EQ(std::memcmp(request.input, color.data(), sizeof(request.input)), 0);
   EXPECT_EQ(request.width, 2560u);
   EXPECT_EQ(request.height, 1440u);
-  EXPECT_TRUE(std::all_of(command.begin() + 2 + Pssr::RequestDwords,
+  Pssr::Extension ext;
+  bool has_ext = false;
+  ASSERT_TRUE(Pssr::ParsePacket(command.data() + 2, dwords - 1, &request, &ext,
+                                &has_ext));
+  EXPECT_TRUE(has_ext);
+  EXPECT_EQ(ext.source, static_cast<uint32_t>(Pssr::Source::Mfsr2));
+  EXPECT_TRUE(std::all_of(command.begin() + 2 + Pssr::PacketBodyV2,
                           command.end() - 1,
                           [](uint32_t value) { return value == 0; }));
   EXPECT_EQ(command.front(), 0xdeadbeefu);
@@ -805,6 +826,9 @@ TEST_F(PsmlMfsr2Test, DispatchChecksParametersAndResetsANewContext) {
   params.width = 1921;
   dispatch(MFSR2_RENDER_SIZE);
   params.width = 1920;
+  params.x = UINT32_MAX;
+  dispatch(MFSR2_INVALID_TEXTURE);
+  params.x = 0;
   space.dwords = Pssr::RequestDwords;
   dispatch(MFSR2_CORRUPTED);
   EXPECT_EQ(command[0], KYTY_PM4(Pssr::RequestDwords, Pm4::IT_NOP, Pm4::R_ZERO));
@@ -814,13 +838,315 @@ TEST_F(PsmlMfsr2Test, DispatchChecksParametersAndResetsANewContext) {
   space.dwords = 0x800;
   EXPECT_EQ(dispatch(0), Pssr::kReset);
   EXPECT_EQ(dispatch(0), 0u);
+  const auto serial = [&] {
+    Pssr::Extension ext{};
+    std::memcpy(&ext, command.data() + 1 + Pssr::RequestDwords, sizeof(ext));
+    return ext.context_generation;
+  };
+  const auto first = serial();
+  EXPECT_NE(first, 0u);
   EXPECT_EQ(Function<Release>("Kyy1baXgaVU")(context), 0);
+  dispatch(MFSR2_INVALID_CONTEXT);
+  EXPECT_EQ(Function<Release>("Kyy1baXgaVU")(context), MFSR2_INVALID_CONTEXT);
   context = NewContext(1920, 1080, 8);
   EXPECT_EQ(dispatch(0), Pssr::kReset);
+  EXPECT_NE(serial(), first);
   EXPECT_EQ(dispatch(0), 0u);
   EXPECT_EQ(Function<Release>("Kyy1baXgaVU")(context), 0);
 }
 
+
+// Version 2 packets: the Extension after the Request carries the inputs and
+// fields the Request has no room for, as the title passed them, and what the
+// library found about each. Nothing in it changes the Request.
+Pssr::Request ParseV2(const std::vector<uint32_t> &command,
+                      Pssr::Extension *ext) {
+  Pssr::Request request{};
+  bool has_ext = false;
+  EXPECT_TRUE(Pssr::ParsePacket(command.data() + 1,
+                                static_cast<uint32_t>(command.size()) - 1,
+                                &request, ext, &has_ext));
+  EXPECT_TRUE(has_ext);
+  return request;
+}
+
+TEST_F(PsmlTest, PacketVersion2CarriesThePreviousDepthAndMotionFields) {
+  const auto output = Texture(960, 540, 0x10000);
+  const auto input = Texture(960, 540, 0x20000);
+  const auto motion = Texture(960, 540, 0x30000);
+  const auto depth = Texture(960, 540, 0x40000);
+  const auto previous = Texture(960, 540, 0x60000);
+  DispatchParameters params{.output = output.data(),
+                            .input = input.data(),
+                            .motion = motion.data(),
+                            .previous_depth = previous.data(),
+                            .depth = depth.data(),
+                            .width = 640,
+                            .height = 360,
+                            .x = 16,
+                            .y = 8,
+                            .motion_gamma = 1.0f,
+                            .flags = 1u << 15};
+  uint32_t dwords = 0;
+  ASSERT_EQ(Function<GetSize>("AHalTX9wFZY")(context, &dwords), 0);
+  ASSERT_EQ(dwords, Pssr::PacketBodyV2 + 1);
+  std::vector<uint32_t> command(dwords, 0xdeadbeef);
+  const CommandSpace space{command.data(), dwords};
+  Pssr::Extension ext{};
+  const auto dispatch = [&] {
+    EXPECT_EQ(Function<Dispatch>("94iBp3KvIuI")(context, &space, &params), 0);
+    return ParseV2(command, &ext);
+  };
+  auto request = dispatch();
+  EXPECT_EQ(ext.magic, Pssr::ExtensionMagic);
+  EXPECT_EQ(ext.dwords, Pssr::ExtensionDwords);
+  EXPECT_EQ(ext.source, static_cast<uint32_t>(Pssr::Source::Psml));
+  EXPECT_EQ(ext.title_flags, 1u << 15);
+  EXPECT_EQ(std::to_array(ext.previous_depth), previous);
+  EXPECT_EQ(ext.present, Pssr::kHasPreviousDepth);
+  EXPECT_EQ(ext.issues, 0u);
+  EXPECT_EQ(ext.context_width, 960u);
+  EXPECT_EQ(ext.context_height, 540u);
+  EXPECT_EQ(request.flags, Pssr::kReverseDepth);
+  EXPECT_EQ(std::to_array(request.depth), depth);
+
+  // A previous depth short of the render rectangle, or at the output's
+  // address, is kept as passed and flagged unusable.
+  const auto small = Texture(640, 360, 0x60000);
+  params.previous_depth = small.data();
+  request = dispatch();
+  EXPECT_EQ(ext.issues, Pssr::kPreviousDepthInvalid);
+  EXPECT_EQ(std::to_array(ext.previous_depth), small);
+  EXPECT_EQ(request.flags, Pssr::kReverseDepth);
+  params.previous_depth = output.data();
+  dispatch();
+  EXPECT_EQ(ext.issues,
+            Pssr::kPreviousDepthInvalid | Pssr::kInputAliasesOutput);
+  params.previous_depth = nullptr;
+  dispatch();
+  EXPECT_EQ(ext.present, 0u);
+  EXPECT_EQ(ext.issues, 0u);
+  EXPECT_EQ(std::to_array(ext.previous_depth), decltype(previous){});
+
+  // Motion offset, gamma and a VR lookup are recorded; they still make the
+  // dispatch spatial, as before.
+  params.previous_depth = previous.data();
+  params.motion_offset[0] = 0.5f;
+  params.motion_gamma = 2.2f;
+  params.vr_lookup = &params;
+  request = dispatch();
+  EXPECT_EQ(request.flags, Pssr::kReverseDepth | Pssr::kSpatialOnly);
+  EXPECT_EQ(ext.present, Pssr::kHasPreviousDepth | Pssr::kHasMotionOffset |
+                             Pssr::kHasMotionGamma | Pssr::kHasVrLookup);
+  EXPECT_EQ(ext.motion_offset[0], 0.5f);
+  EXPECT_EQ(ext.motion_gamma, 2.2f);
+  EXPECT_EQ(command.size(), dwords);
+}
+
+TEST_F(PsmlTest, NonFiniteTemporalFieldsMakeTheDispatchSpatial) {
+  const auto output = Texture(960, 540, 0x10000);
+  const auto input = Texture(960, 540, 0x20000);
+  const auto motion = Texture(960, 540, 0x30000);
+  const auto depth = Texture(960, 540, 0x40000);
+  DispatchParameters params{.output = output.data(),
+                            .input = input.data(),
+                            .motion = motion.data(),
+                            .depth = depth.data(),
+                            .width = 960,
+                            .height = 540};
+  std::vector<uint32_t> command(Pssr::PacketBodyV2 + 1);
+  const CommandSpace space{command.data(),
+                           static_cast<uint32_t>(command.size())};
+  Pssr::Extension ext{};
+  const auto dispatch = [&] {
+    EXPECT_EQ(Function<Dispatch>("94iBp3KvIuI")(context, &space, &params), 0);
+    return ParseV2(command, &ext);
+  };
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  EXPECT_EQ(dispatch().flags, 0u);
+  params.jitter[1] = nan;
+  EXPECT_EQ(dispatch().flags, Pssr::kSpatialOnly);
+  EXPECT_EQ(ext.issues, Pssr::kNonFiniteJitter);
+  params.jitter[1] = 0.0f;
+  params.motion_scale[0] = -inf;
+  EXPECT_EQ(dispatch().flags, Pssr::kSpatialOnly);
+  EXPECT_EQ(ext.issues, Pssr::kNonFiniteMotionScale);
+  params.motion_scale[0] = 1.0f;
+  params.pre_exposure = nan;
+  const auto request = dispatch();
+  EXPECT_EQ(request.flags, Pssr::kSpatialOnly);
+  EXPECT_EQ(request.pre_exposure, 1.0f);
+  EXPECT_EQ(ext.issues, Pssr::kNonFinitePreExposure);
+  params.pre_exposure = 1.0f;
+  params.motion_gamma = nan;
+  EXPECT_EQ(dispatch().flags, Pssr::kSpatialOnly);
+  EXPECT_EQ(ext.issues, Pssr::kNonFiniteMotionGamma);
+  params.motion_gamma = 0.0f;
+  // An unusable depth or motion image is reported; the Request still
+  // carries it as before (the host renderer resolves it).
+  const auto small = Texture(480, 270, 0x40000);
+  params.depth = small.data();
+  EXPECT_EQ(dispatch().flags, 0u);
+  EXPECT_EQ(ext.issues, Pssr::kDepthInvalid);
+  params.depth = depth.data();
+  params.motion = output.data();
+  EXPECT_EQ(dispatch().flags, 0u);
+  EXPECT_EQ(ext.issues, Pssr::kMotionInvalid | Pssr::kInputAliasesOutput);
+}
+
+TEST_F(PsmlTest, LegacyDispatchRecordsItsSourceAndPreviousDepthSlot) {
+  const auto output = Texture(960, 540, 0x10000);
+  const auto input = Texture(960, 540, 0x20000);
+  const auto previous = Texture(960, 540, 0x60000);
+  LegacyDispatchParameters params{.output = output.data(),
+                                  .input = input.data(),
+                                  .width = 640,
+                                  .height = 360,
+                                  .flags = (1u << 15) | (1u << 16)};
+  // The legacy block shares the first resource slots (previous depth: slot 3,
+  // at +0x18, which is +0x08 into its unused bytes).
+  const uint32_t *previous_pointer = previous.data();
+  std::memcpy(params.unused.data() + 0x08, &previous_pointer,
+              sizeof(previous_pointer));
+  std::vector<uint32_t> command(Pssr::PacketBodyV2 + 1);
+  const CommandSpace space{command.data(),
+                           static_cast<uint32_t>(command.size())};
+  ASSERT_EQ(Function<Dispatch>("RUNLFro+qok")(context, &space, &params), 0);
+  Pssr::Extension ext{};
+  const auto request = ParseV2(command, &ext);
+  EXPECT_EQ(ext.source, static_cast<uint32_t>(Pssr::Source::PsmlLegacy));
+  EXPECT_EQ(ext.title_flags, 1u << 15); // its two flags, as the HLE keeps them
+  EXPECT_EQ(std::to_array(ext.previous_depth), previous);
+  EXPECT_EQ(ext.present, Pssr::kHasPreviousDepth);
+  EXPECT_EQ(request.flags, Pssr::kReverseDepth);
+}
+
+TEST(PssrPacketTest, ParsesVersion1And2BodiesAndRejectsMalformedExtensions) {
+  std::vector<uint32_t> body(Pssr::PacketBodyV2, 0);
+  Pssr::Request request{};
+  request.width = 1920;
+  std::memcpy(body.data(), &request, sizeof(request));
+  Pssr::Extension ext{};
+  ext.magic = Pssr::ExtensionMagic;
+  ext.dwords = Pssr::ExtensionDwords;
+  ext.source = static_cast<uint32_t>(Pssr::Source::Mfsr2);
+  std::memcpy(body.data() + Pssr::RequestDwords, &ext, sizeof(ext));
+  Pssr::Request parsed{};
+  Pssr::Extension out{};
+  bool has_ext = false;
+  ASSERT_TRUE(Pssr::ParsePacket(body.data(), Pssr::PacketBodyV2, &parsed, &out,
+                                &has_ext));
+  EXPECT_TRUE(has_ext);
+  EXPECT_EQ(parsed.width, 1920u);
+  EXPECT_EQ(out.source, static_cast<uint32_t>(Pssr::Source::Mfsr2));
+  // Version 1: no extension.
+  ASSERT_TRUE(Pssr::ParsePacket(body.data(), Pssr::PacketBodyV1, &parsed, &out,
+                                &has_ext));
+  EXPECT_FALSE(has_ext);
+  EXPECT_EQ(out.magic, 0u);
+  // A wrong magic or size is not an extension (the packet stays version 1).
+  body[Pssr::RequestDwords] ^= 1u;
+  ASSERT_TRUE(Pssr::ParsePacket(body.data(), Pssr::PacketBodyV2, &parsed, &out,
+                                &has_ext));
+  EXPECT_FALSE(has_ext);
+  body[Pssr::RequestDwords] ^= 1u;
+  body[Pssr::RequestDwords + 1] += 1;
+  ASSERT_TRUE(Pssr::ParsePacket(body.data(), Pssr::PacketBodyV2, &parsed, &out,
+                                &has_ext));
+  EXPECT_FALSE(has_ext);
+  // Too short for a Request.
+  EXPECT_FALSE(Pssr::ParsePacket(body.data(), Pssr::PacketBodyV1 - 1, &parsed,
+                                 &out, &has_ext));
+  EXPECT_FALSE(Pssr::ParsePacket(nullptr, Pssr::PacketBodyV2, &parsed, &out,
+                                 &has_ext));
+}
+
+TEST_F(PsmlMfsr2Test, PacketVersion2CarriesParticleMaskDepthRangeAndColorSpace) {
+  Mfsr2ContextParameters context_params;
+  context_params.shared = &shared_handle;
+  context_params.blocks = blocks.data();
+  context_params.block_count = 32;
+  context_params.color_space = 1;
+  void *context = nullptr;
+  ASSERT_EQ(Function<Create>("m9JLPc3wOQw")(&context, &context_params), 0);
+  const auto output = Texture(3840, 2160, 0x10000);
+  const auto color = Texture(2560, 1440, 0x20000);
+  const auto motion = Texture(2560, 1440, 0x30000);
+  const auto depth = Texture(2560, 1440, 0x40000);
+  const auto particles = Texture(2560, 1440, 0x60000);
+  Mfsr2DispatchParameters params{.output = output.data(),
+                                 .color = color.data(),
+                                 .motion = motion.data(),
+                                 .depth = depth.data(),
+                                 .particle_mask = particles.data(),
+                                 .width = 1920,
+                                 .height = 1080,
+                                 .depth_range = {0.25f, 1.0f},
+                                 .particle_bits = 3,
+                                 .flags = 1,
+                                 .sharpness = 0.5f};
+  std::vector<uint32_t> command(0x800);
+  const CommandSpace space{command.data(), 0x800};
+  Pssr::Extension ext{};
+  const auto dispatch = [&] {
+    EXPECT_EQ(Function<Dispatch>("lrJwpLjKXRc")(context, &space, &params), 0);
+    return ParseV2(command, &ext);
+  };
+  auto request = dispatch();
+  EXPECT_EQ(request.flags, Pssr::kReset | Pssr::kReverseDepth);
+  EXPECT_EQ(ext.source, static_cast<uint32_t>(Pssr::Source::Mfsr2));
+  EXPECT_EQ(ext.title_flags, 1u);
+  EXPECT_EQ(std::to_array(ext.particle_mask), particles);
+  EXPECT_EQ(ext.particle_bits, 3u);
+  EXPECT_EQ(ext.encoding, 0u);
+  EXPECT_EQ(ext.depth_range[0], 0.25f);
+  EXPECT_EQ(ext.depth_range[1], 1.0f);
+  EXPECT_EQ(ext.sharpness, 0.5f);
+  EXPECT_EQ(ext.color_space, 1u);
+  EXPECT_EQ(ext.context_width, 3840u);
+  EXPECT_EQ(ext.context_height, 2160u);
+  EXPECT_EQ(ext.present, Pssr::kHasParticleMask | Pssr::kHasParticleBits |
+                             Pssr::kHasDepthRange | Pssr::kHasSharpness |
+                             Pssr::kHasColorSpace);
+  EXPECT_EQ(ext.issues, 0u);
+
+  // The block GTA VI 01.002.001 fills (static stores at its one call site:
+  // no particle mask, bits, encoding, motion offset or sharpness; flags 1)
+  // stays temporal.
+  params.particle_mask = nullptr;
+  params.particle_bits = 0;
+  params.sharpness = 0.0f;
+  params.depth_range[0] = params.depth_range[1] = 0.0f;
+  request = dispatch();
+  EXPECT_EQ(request.flags, Pssr::kReverseDepth);
+  EXPECT_EQ(ext.present, Pssr::kHasColorSpace);
+  EXPECT_EQ(ext.issues, 0u);
+
+  // A particle mask short of the render rectangle is kept and flagged.
+  const auto small = Texture(1280, 720, 0x60000);
+  params.particle_mask = small.data();
+  request = dispatch();
+  EXPECT_EQ(ext.issues, Pssr::kParticleMaskInvalid);
+  EXPECT_EQ(request.flags, Pssr::kReverseDepth);
+  params.particle_mask = nullptr;
+
+  // Non-finite fields: jitter and motion scale make it spatial, the
+  // carried-only ones are flagged.
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  params.depth_range[1] = nan;
+  params.sharpness = nan;
+  request = dispatch();
+  EXPECT_EQ(request.flags, Pssr::kReverseDepth);
+  EXPECT_EQ(ext.issues,
+            Pssr::kNonFiniteDepthRange | Pssr::kNonFiniteSharpness);
+  params.depth_range[1] = 1.0f;
+  params.sharpness = 0.0f;
+  params.jitter[0] = nan;
+  EXPECT_EQ(dispatch().flags, Pssr::kReverseDepth | Pssr::kSpatialOnly);
+  EXPECT_EQ(ext.issues, Pssr::kNonFiniteJitter);
+  EXPECT_EQ(Function<Release>("Kyy1baXgaVU")(context), 0);
+}
 } // namespace
 
 int main(int argc, char **argv) {

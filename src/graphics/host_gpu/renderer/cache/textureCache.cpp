@@ -958,6 +958,26 @@ uint64_t TextureCache::ForgetDmabufs(const std::vector<uint64_t>& inodes) {
 	return m_buffer_cache.ForgetDmabufs(inodes);
 }
 
+TileManager::Result TextureCache::DetileNativeVideoOut(const ImageInfo& info, bool in_place, bool* used_in_place) {
+	if (in_place) {
+		const auto pieces = m_buffer_cache.ObtainNativeImageSourcePieces(info.data.address, info.data.size);
+		if (pieces.size() == 1) {
+			*used_in_place = true;
+			return m_tiler.Detile(pieces[0].buffer, pieces[0].offset, info);
+		}
+		if (pieces.size() > 1) {
+			if (auto result = m_tiler.DetileFragments(pieces, info); result.buffer) {
+				*used_in_place = true;
+				return result;
+			}
+		}
+	}
+	*used_in_place = false;
+	auto* source   = m_buffer_cache.ObtainNativeImageSource(info.data.address, info.data.size);
+	if (source == nullptr) return {};
+	return m_tiler.Detile(source->Handle(), 0, info);
+}
+
 bool TextureCache::DetileVideoOut(const ImageInfo& info, VideoOutUpload* out) {
 	std::scoped_lock lock {m_lock};
 	if (info.metadata.compression != VideoOutCompression::Uncompressed || info.HasMetadata() || info.samples > 1 ||

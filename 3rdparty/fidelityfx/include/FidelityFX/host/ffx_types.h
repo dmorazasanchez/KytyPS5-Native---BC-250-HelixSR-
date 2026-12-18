@@ -388,6 +388,7 @@ typedef enum FfxResourceFlags {
     FFX_RESOURCE_FLAGS_NONE             = 0,            ///< No flags.
     FFX_RESOURCE_FLAGS_ALIASABLE        = (1 << 0),     ///< A bit indicating a resource does not need to persist across frames.
     FFX_RESOURCE_FLAGS_UNDEFINED        = (1 << 1),     ///< Special case flag used internally when importing resources that require additional setup
+    KYTY_FFX_RESOURCE_FLAG_STATIC_VIEW  = (1 << 28),    ///< Kyty: caller-owned VkImage persists for the effect context lifetime; cache its VkImageView.
 } FfxResourceFlags;
 
 /// An enumeration of all resource view types.
@@ -1078,7 +1079,13 @@ typedef struct FfxClearFloatJobDescription {
 /// @ingroup SDKTypes
 typedef struct FfxComputeJobDescription {
 
+#if defined(KYTY_FFX_COMPUTE_ONLY)
+    // FI and OF schedule context-owned pipelines and drain jobs within the dispatch.
+    // Keep per-job resources by value, but don't duplicate the immutable binding tables.
+    const FfxPipelineState*         pipeline;
+#else
     FfxPipelineState                pipeline;                               ///< Compute pipeline for the render job.
+#endif
     uint32_t                        dimensions[3];                          ///< Dispatch dimensions.
     FfxResourceInternal             cmdArgument;                            ///< Dispatch indirect cmd argument buffer
     uint32_t                        cmdArgumentOffset;                      ///< Dispatch indirect offset within the cmd argument buffer
@@ -1136,7 +1143,9 @@ typedef struct FfxGpuJobDescription{
         FfxClearFloatJobDescription clearJobDescriptor;                     ///< Clear job descriptor. Valid when <c><i>jobType</i></c> is <c><i>FFX_RENDER_JOB_CLEAR_FLOAT</i></c>.
         FfxCopyJobDescription       copyJobDescriptor;                      ///< Copy job descriptor. Valid when <c><i>jobType</i></c> is <c><i>FFX_RENDER_JOB_COPY</i></c>.
         FfxComputeJobDescription    computeJobDescriptor;                   ///< Compute job descriptor. Valid when <c><i>jobType</i></c> is <c><i>FFX_RENDER_JOB_COMPUTE</i></c>.
+#if !defined(KYTY_FFX_COMPUTE_ONLY)
         FfxRasterJobDescription     rasterJobDescriptor;
+#endif
         FfxBarrierDescription       barrierDescriptor;
         FfxDiscardJobDescription    discardJobDescriptor;
     };

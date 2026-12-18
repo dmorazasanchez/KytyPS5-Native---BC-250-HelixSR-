@@ -9,8 +9,6 @@
 #include <iterator>
 #include <string>
 #include <vector>
-#include "graphics/native_gpu/upscaler/hudlessCopy.h"
-
 #include <nlohmann/json.hpp>
 
 namespace NativeUpscaler::Profiles {
@@ -84,14 +82,12 @@ struct TitleProfile {
 	float    taa_jitter_sign[2] {1.0f, 1.0f};
 	float    taa_mv_sign = -1.0f;   // motion vectors in UV units, current minus previous: FSR's scale is -render size
 	bool     taa_display_mirror_x = false; // final composite reverses X; FG's colour, guides and jitter use display coordinates
+	bool     taa_has_startup_presets = false;
 	bool     taa_startup_presets = false; // the launcher applied the profile's render constants before title initialization
-	bool     taa_has_startup_presets = false; // the profile has render presets (applied at start when HLX runs)
-	// KYTY_RENDER_PRESET_SCALED=1: the output height the startup plan's render size was chosen for (its
-	// render_preset_reference_height, StartupPresetReferenceHeight). 2160 otherwise: the shipped plans' 4K output.
-	int      taa_preset_reference_height = 2160;
+	int      taa_preset_reference_height = 2160; // output reference used when the startup plan was generated
 	uint64_t taa_composite_hash = 0; // optional lower-resolution scene/UI composite to replace with HLX's output
 	Path     taa_composite_scene;
-	// upscale_composite kind "table_bicubic_v1" (the open-world title): the composite reads its scene T# from a table
+	// upscale_composite kind "table_bicubic_v1" (Grand Theft Auto VI): the composite reads its scene T# from a table
 	// at user data pair taa_composite_ud, and its sizes through a pointer in that table (source w, h as floats at +0, +4).
 	// Kyty replaces the user data pair with a private copy of the table: HLX's output as the scene, a copy of the
 	// constants with the source size set to the output size (the bicubic lookup becomes 1:1).
@@ -101,25 +97,12 @@ struct TitleProfile {
 	uint32_t taa_composite_scene_off = 0;    // scene T# in the table
 	uint32_t taa_composite_consts_ptr = 0;   // pointer to the constants in the table
 	uint32_t taa_composite_consts_bytes = 0; // copied constants size
-	uint32_t taa_composite_scene_format = 71; // the scene's texture format (the open-world title: 50, 2_10_10_10 UNORM)
-	bool     taa_composite_ldr = false;      // the scene is display-referred (after tone mapping): no HDR, no auto exposure
-	std::vector<uint32_t> taa_composite_counts {4}; // the composite draw's vertex count(s) (DeS 4, the open-world title 3)
-	// upscale_composite "keep_taa_shader_hashes": code hashes of post passes (full-screen draws or compute dispatches) that
-	// only run in a title state whose post chain cannot work on the unresolved jittered scene the composite route leaves
-	// (the open-world title's focus view runs a depth-of-field chain on it, its pause and loading screens a blur pyramid).
-	// While one of them runs, the title's TAA keeps running and the composite upscales its resolved result (as
-	// KYTY_UPSCALER_COMPOSITE_KEEP_TAA=1 does for every frame). NoteKeepTaaShader (nativeUpscaler.cpp).
-	std::vector<uint64_t> taa_keep_taa_hashes;
-	// upscale_composite "hdr": the title's final pass when it outputs HDR, a shader of its own over another scene
-	// (the open-world title: 72d4117c259f8461 over an 11_11_10 FLOAT scene, scene-referred). Same table layout as the SDR one.
-	uint64_t taa_composite_hash_hdr         = 0;
+	uint32_t taa_composite_scene_format = 71; // the scene's texture format (GTA VI: 50, 2_10_10_10 UNORM)
+	uint64_t taa_composite_hash_hdr = 0;
 	uint32_t taa_composite_scene_format_hdr = 0;
-	bool     taa_composite_ldr_hdr          = false;
-	// upscale_composite.hdr "keep_taa_shader_hashes": post passes as in taa_keep_taa_hashes that the title runs only with
-	// its HDR output (permutations of their own, another code hash). Matched in addition to taa_keep_taa_hashes, and only
-	// while the HDR final pass is the one in use (CompositeHdr). Read only with a valid "hdr" object (shader_hash and
-	// scene_format), as the other HDR fields.
-	std::vector<uint64_t> taa_keep_taa_hashes_hdr;
+	bool taa_composite_ldr_hdr = false;
+	bool     taa_composite_ldr = false;      // the scene is display-referred (after tone mapping): no HDR, no auto exposure
+	std::vector<uint32_t> taa_composite_counts {4}; // the composite draw's vertex count(s) (DeS 4, GTA VI 3)
 	float    taa_near = 0.1f, taa_far = 10000.0f, taa_fov = 1.0f;
 	bool     taa_depth_linear = false; // "depth_linear": the depth input is view depth (converted to reversed Z at near 0.1)
 	uint32_t taa_hlx_flags = 0;     // 0: Kyty's default
@@ -128,17 +111,6 @@ struct TitleProfile {
 	bool     taa_hl_replay = false; // replay the title's own composite with a transparent UI texture
 	bool     taa_hl_rgba8  = false; // "rgba8_composite": the upscale composite saves HLX's output as an 8_8_8_8 HUD-less frame
 	uint64_t taa_hl_hash = 0;
-	// "composite_shader_hashes" (rgba8_composite only): further composites that draw the scene into the display before
-	// the UI, in output modes the main one does not run in (the open-world title at output 1080 composites without upscaling).
-	std::vector<uint64_t> taa_hl_hashes;
-	// "hdr_composite_shader_hashes" (rgba8_composite only): the pass that writes the scene into a 2_10_10_10 (HDR10) display
-	// before the UI, matched only while the title's HDR final pass is in use (CompositeHdr()). Empty: no HDR HUD-less frame.
-	std::vector<uint64_t> taa_hl_hashes_hdr;
-	// taa.hudless.hdr_ui_blend_shader_hashes: the passes that blend the UI into the scene before the HDR composite (the
-	// open-world title's b5196ef7 into its scene-referred intermediate). With HDR composites listed, frame generation
-	// takes the HDR HUD-less frame by replaying the composite over a copy of that target made before the blend
-	// (FgHdrUiSnapshot / FgHdrReplayDraw), as a copy after the composite holds the UI.
-	std::vector<uint64_t> taa_hl_hashes_hdr_ui;
 	Path     taa_hl_scene;
 	// adapter taa_static_v1 (tools/upscaler-scan static discovery, no launch): the paths come from the shaders; what only
 	// data can tell (jitter, vector convention, exposure, depth convention) is calibrated at run time (taaCalibration.h)
@@ -149,7 +121,7 @@ struct TitleProfile {
 	bool              taa_depth_target = false;
 	std::vector<Path> taa_cal_buffers, taa_cal_tables;
 	uint32_t          taa_cal_buffer_bytes = 2048; // how much of each constant buffer the calibration reads (constants.buffer_bytes)
-	bool              taa_jitter_from_image = false; // the jitter is the constant pair whose change the image shows (the open-world title: its TAA reads none)
+	bool              taa_jitter_from_image = false; // the jitter is the constant pair whose change the image shows (GTA VI: its TAA reads none)
 	uint32_t          taa_guide_lines = 720;         // guide / calibration planes are at most this many lines (factor = ceil(h / lines))
 	float             taa_mv_scale_x = 0.0f, taa_mv_scale_y = 0.0f; // calibrated: FSR scale per render pixel axis (0: unset)
 };
@@ -224,39 +196,33 @@ inline float JFloat(const Json* v, float def) {
 	return v != nullptr && v->is_number() ? v->get<float>() : def;
 }
 
-// The output height a startup render-preset plan (KYTY_RENDER_PRESET_PATCH) was made for: its
-// "render_preset_reference_height" (1080, 1440, 1800 or 2160), else the " -> HLX <w>x<h>" ending of its first mod's name
-// (beta/title-profiles/ppsa38500-render-preset.py writes both; the shipped PPSA38500-render-*.json name 3840x2160), else 2160.
-// After dmorazasanchez's StartupPresetReferenceHeight (his fork, 7cd7f8f1e). A plan that cannot be read: 2160.
-inline int StartupPresetReferenceHeight(const char* path) {
-	std::ifstream in(path);
-	if (!in) return 2160;
-	const Json plan = Json::parse(in, nullptr, false);
-	if (!plan.is_object()) return 2160;
-	uint64_t explicit_h = 0;
-	if (JU64(JGet(&plan, "render_preset_reference_height"), &explicit_h) &&
-	    (explicit_h == 1080 || explicit_h == 1440 || explicit_h == 1800 || explicit_h == 2160)) {
-		return static_cast<int>(explicit_h);
-	}
-	const Json* mods = JGet(&plan, "mods");
-	if (mods != nullptr && mods->is_array() && !mods->empty()) {
-		const std::string name = JStr(JGet(&(*mods)[0], "name"));
-		for (const int h: {1080, 1440, 1800, 2160}) {
-			if (name.ends_with(" -> HLX " + std::to_string(h * 16 / 9) + "x" + std::to_string(h))) return h;
-		}
-	}
-	return 2160;
-}
-// KYTY_RENDER_PRESET_SCALED=1 (off by default; kytyps5-run.sh sets it with a plan it generated for HLX's output height):
-// the startup plan's own reference height counts (PresetLevelFor, the composite route's HLX output). Off: 2160, as before.
-inline bool RenderPresetScaledOn() {
-	const char* v = std::getenv("KYTY_RENDER_PRESET_SCALED");
-	return v != nullptr && v[0] == '1';
-}
-
 // runtime.taa: {"shader_hash": "0x..", "color": [ud, off...], "depth": [...], "motion": [...], "output": [...],
 //               "jitter": {"path": [...], "units": "uv"|"pixels", "sign": [x, y]}, "motion_vectors": "uv_current_minus_previous",
 //               "formats": {"color": 71, ...}, "camera": {"near":, "far":, "fov":}, "hlx_flags": n}
+// Legacy static plans use the title's 4K reference. This fork also generates plans
+// against the selected HLX output, so recover the reference from the actual plan.
+inline int StartupPresetReferenceHeight(const char* path) {
+    std::ifstream in(path);
+    if (!in) return 2160;
+    const Json plan = Json::parse(in, nullptr, false);
+    if (!plan.is_object()) return 2160;
+    uint64_t explicit_h = 0;
+    if (JU64(JGet(&plan, "render_preset_reference_height"), &explicit_h) &&
+        (explicit_h == 1080 || explicit_h == 1440 || explicit_h == 1800 || explicit_h == 2160)) {
+        return static_cast<int>(explicit_h);
+    }
+    // Older generated plans already record their exact output in the first mod's name.
+    const Json* mods = JGet(&plan, "mods");
+    if (mods && mods->is_array() && !mods->empty()) {
+        const std::string name = JStr(JGet(&(*mods)[0], "name"));
+        for (const int h : {1080, 1440, 1800, 2160}) {
+            const std::string suffix = " -> HLX " + std::to_string(h * 16 / 9) + "x" + std::to_string(h);
+            if (name.ends_with(suffix)) return h;
+        }
+    }
+    return 2160;
+}
+
 inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_route = false) {
 	const Json* t = JGet(r, "taa");
 	if (t == nullptr || !t->is_object()) {
@@ -344,7 +310,7 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 	const char* preset_plan = std::getenv("KYTY_RENDER_PRESET_PATCH");
 	p.taa_startup_presets = preset_plan != nullptr && *preset_plan != '\0' &&
 	                        JGet(t, "startup_render_presets") != nullptr;
-	if (p.taa_startup_presets && RenderPresetScaledOn()) p.taa_preset_reference_height = StartupPresetReferenceHeight(preset_plan);
+	if (p.taa_startup_presets) p.taa_preset_reference_height = StartupPresetReferenceHeight(preset_plan);
 	if (const Json* composite = JGet(t, "upscale_composite"); composite != nullptr && JStr(JGet(composite, "kind")) == "scene_ui_bicubic_v1") {
 		const std::string hash = JStr(JGet(composite, "shader_hash"));
 		if (!hash.empty() && JPath(JGet(composite, "scene"), &p.taa_composite_scene)) {
@@ -379,26 +345,19 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 				}
 				if (p.taa_composite_counts.empty()) p.taa_composite_counts = {3};
 			}
-			// ["f04bb0d015b87db4", ...]: hex strings; anything else (numbers, "", "zz", null) is skipped, not an array is ignored
-			auto read_hashes = [](const Json* list, std::vector<uint64_t>* out) {
-				if (list == nullptr || !list->is_array()) return;
-				for (const auto& e: *list) {
-					const std::string a = JStr(&e);
-					const uint64_t    v = a.empty() ? 0 : std::strtoull(a.c_str(), nullptr, 16);
-					if (v != 0) out->push_back(v);
-				}
-			};
-			if (const Json* hdr = JGet(composite, "hdr"); hdr != nullptr && hdr->is_object()) {
-				const std::string hh = JStr(JGet(hdr, "shader_hash"));
-				uint64_t          hf = 0;
-				if (!hh.empty() && JU64(JGet(hdr, "scene_format"), &hf) && hf != 0 && hf < 128) {
-					p.taa_composite_hash_hdr         = std::strtoull(hh.c_str(), nullptr, 16);
-					p.taa_composite_scene_format_hdr = static_cast<uint32_t>(hf);
-					if (const Json* d = JGet(hdr, "display_referred"); d != nullptr && d->is_boolean()) p.taa_composite_ldr_hdr = d->get<bool>();
-					read_hashes(JGet(hdr, "keep_taa_shader_hashes"), &p.taa_keep_taa_hashes_hdr);
-				}
-			}
-			read_hashes(JGet(composite, "keep_taa_shader_hashes"), &p.taa_keep_taa_hashes);
+            // Experimental HDR: only a calibrated named shader and explicit opt-in.
+            const char* hdr_enabled = std::getenv("KYTY_NATIVE_HDR_COMPOSITE");
+            if (hdr_enabled && hdr_enabled[0]=='1') {
+                if (const Json* hdr = JGet(composite, "hdr"); hdr && hdr->is_object()) {
+                    uint64_t fmt=0;
+                    const std::string hh=JStr(JGet(hdr,"shader_hash"));
+                    if (!hh.empty() && JU64(JGet(hdr,"scene_format"),&fmt) && fmt>0 && fmt<128) {
+                        p.taa_composite_hash_hdr=std::strtoull(hh.c_str(),nullptr,16);
+                        p.taa_composite_scene_format_hdr=static_cast<uint32_t>(fmt);
+                        if (const Json* d=JGet(hdr,"display_referred"); d && d->is_boolean()) p.taa_composite_ldr_hdr=d->get<bool>();
+                    }
+                }
+            }
 			p.taa_composite_hash = std::strtoull(hash.c_str(), nullptr, 16);
 		}
 	}
@@ -426,24 +385,6 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
 		p.taa_hl_rgba8  = JStr(JGet(hl, "encoding")) == "rgba8_composite";
 		const std::string hh = JStr(JGet(hl, "composite_shader_hash"));
 		if (!hh.empty() && JPath(JGet(hl, "scene"), &p.taa_hl_scene)) p.taa_hl_hash = std::strtoull(hh.c_str(), nullptr, 16);
-		if (const Json* more = JGet(hl, "composite_shader_hashes"); p.taa_hl_rgba8 && p.taa_hl_hash != 0 && more != nullptr && more->is_array()) {
-			for (const auto& entry: *more) {
-				uint64_t value = 0;
-				if (HudlessDisplay::ParseHash(JStr(&entry).c_str(), &value)) p.taa_hl_hashes.push_back(value);
-			}
-		}
-		if (const Json* hdr = JGet(hl, "hdr_composite_shader_hashes"); p.taa_hl_rgba8 && p.taa_hl_hash != 0 && hdr != nullptr && hdr->is_array()) {
-			for (const auto& entry: *hdr) {
-				uint64_t value = 0;
-				if (HudlessDisplay::ParseHash(JStr(&entry).c_str(), &value)) p.taa_hl_hashes_hdr.push_back(value);
-			}
-		}
-		if (const Json* ui = JGet(hl, "hdr_ui_blend_shader_hashes"); !p.taa_hl_hashes_hdr.empty() && ui != nullptr && ui->is_array()) {
-			for (const auto& entry: *ui) {
-				uint64_t value = 0;
-				if (HudlessDisplay::ParseHash(JStr(&entry).c_str(), &value)) p.taa_hl_hashes_hdr_ui.push_back(value);
-			}
-		}
 	}
 	p.taa    = ok;
 	p.usable = ok;

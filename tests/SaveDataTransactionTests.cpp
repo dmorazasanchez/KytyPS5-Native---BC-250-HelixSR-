@@ -284,20 +284,18 @@ void TestCancelLeavesOtherResource() {
 	CHECK(NoTransactionsLeft());
 }
 
-// A failed private copy (here: its folder is a file) never fails the save: the mount writes in place, outside the
-// transaction, so the update is kept.
-void TestFailedCopyKeepsSaving() {
-	fs::remove_all(StageRoot());
-	std::ofstream(StageRoot()) << "not a directory";
-	CHECK(fs::is_regular_file(StageRoot()));
-	const int32_t       r = SaveDataCreateTransactionResource(0);
+// A failed private copy must leave the published save intact.
+void TestFailedCopyPreservesSave() {
 	SaveDataMountResult m {};
-	CHECK(Mount("NOCOPY", kCreate2, r, &m) == OK);
-	CHECK(Prepare(m, r) == OK);
+	CHECK(Mount("NOCOPY", kCreate2, 0, &m) == OK);
+	std::ofstream(Host(m) / "data") << "original";
+	CHECK(SaveDataUmount2(kUmountDefault, &m.mount_point) == OK);
+	std::ofstream(StageRoot()) << "stage path blocked";
+	CHECK(fs::is_regular_file(StageRoot()));
+	const int32_t r = SaveDataCreateTransactionResource(0);
+	CHECK(Mount("NOCOPY", kCreate2, r, &m) == SAVE_DATA_ERROR_INTERNAL);
 	CHECK(!AnyTransactionMount());
-	std::ofstream(Host(m) / "data") << "kept";
-	CHECK(SaveDataUmount2(kUmountCancel, &m.mount_point) == OK);
-	CHECK(Mount("NOCOPY", kRdonly, -1, &m) == OK && Read(Host(m) / "data") == "kept");
+	CHECK(Mount("NOCOPY", kRdonly, -1, &m) == OK && Read(Host(m) / "data") == "original");
 	CHECK(SaveDataUmount2(kUmountDefault, &m.mount_point) == OK);
 	fs::remove(StageRoot());
 }
@@ -323,6 +321,19 @@ void TestOpenWorldRealSavePaths() {
 		}
 	}
 	CHECK(Search("SAVEDATA_OW_%") == (std::vector<std::string> {"SAVEDATA_OW_A", "SAVEDATA_OW_B"}));
+	CHECK(NoTransactionsLeft());
+}
+
+void TestInterruptedPublishRestoresOldSave() {
+	SaveDataMountResult m {};
+	CHECK(Mount("RECOVER", kCreate2, 0, &m) == OK);
+	const auto live = Host(m);
+	std::ofstream(live / "data") << "original";
+	CHECK(SaveDataUmount2(kUmountDefault, &m.mount_point) == OK);
+	fs::create_directories(StageRoot());
+	fs::rename(live, StageRoot() / "RECOVER.old");
+	CHECK(Mount("RECOVER", kRdonly, -1, &m) == OK && Read(Host(m) / "data") == "original");
+	CHECK(SaveDataUmount2(kUmountDefault, &m.mount_point) == OK);
 	CHECK(NoTransactionsLeft());
 }
 
@@ -427,7 +438,8 @@ int main() {
 	TestCopyInvisibleToSearch();
 	TestOneResourceTwoMounts();
 	TestCancelLeavesOtherResource();
-	TestFailedCopyKeepsSaving();
+	TestFailedCopyPreservesSave();
+	TestInterruptedPublishRestoresOldSave();
 	TestOpenWorldRealSavePaths();
 	TestUmountCommitFailureIsReported();
 	TestFailedRestoreCannotBePublished();
@@ -436,6 +448,6 @@ int main() {
 	fs::current_path(previous);
 	fs::remove_all(temp);
 	Config::Shutdown();
-	std::printf("SaveDataTransactionTests: 15 tests passed\n");
+	std::printf("SaveDataTransactionTests: 16 tests passed\n");
 	return 0;
 }

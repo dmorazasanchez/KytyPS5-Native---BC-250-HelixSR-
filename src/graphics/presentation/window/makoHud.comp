@@ -1,0 +1,104 @@
+#version 450
+// Kyty's own MAKO FG runtime, HUD mask (makoRuntime.cpp, KYTY_MAKO_FG_HUD_MASK=1). Kyty's code, GPL-2.
+//
+// Builds the mask MAKO FG's compositor reads (binding 5 of transport) from the real frame and the title's HUD-less
+// frame (the frame generation guides' `hudless` plane, the scene before the UI, in the real frame's format):
+//   byte plane  s = how much of the pixel is a static overlay: smoothstep(lo, hi, d), d = the largest per-channel
+//               difference between the frame and the HUD-less frame at the pixel;
+//   bit planes  0 and 1 = HUD pixels: d > bit_thr anywhere in the pixel's 3x3 neighbourhood (anti-aliased edges
+//               included). Plane 0 keeps moving content from being taken from them; plane 1 lets HUD pixels read HUD.
+// The mask given to the compositor is the union of this frame's and the previous frame's (a HUD that appears or
+// fades out is covered in both frames); this frame's own values go to `cur` for the next frame.
+// One thread per 4 horizontal pixels (one word of the byte plane). The bit planes of `cur` and `mask` are zero before.
+//
+// Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kMakoHudSpv -o makoHud.spv.h makoHud.comp
+layout(local_size_x = 16, local_size_y = 4) in;
+
+layout(binding = 0) uniform sampler2D u_frame;
+layout(std430, binding = 1) readonly buffer Guides {
+	uint g[];
+};
+layout(std430, binding = 2) readonly buffer Prev {
+	uint prev[];
+};
+layout(std430, binding = 3) buffer Cur {
+	uint cur[];
+};
+layout(std430, binding = 4) buffer Mask {
+	uint mask[];
+};
+
+layout(push_constant) uniform Pc {
+	ivec2 size;
+	uint  hl_offset; // HUD-less plane, in 4-byte words
+	uint  hl_pitch;  // in texels
+	uint  wq;        // ceil(W / 4)
+	uint  w32;       // ceil(W / 32)
+	uint  packed10;  // 1: A2B10G10R10, 0: R8G8B8A8
+	uint  have_prev; // `prev` holds the previous frame's values
+	float lo;
+	float hi;
+	float bit_thr;
+	uint  pad;
+} pc;
+
+vec3 Hudless(ivec2 p) {
+	const uint v = g[pc.hl_offset + uint(p.y) * pc.hl_pitch + uint(p.x)];
+	if (pc.packed10 != 0u) {
+		return vec3(float(v & 1023u), float((v >> 10u) & 1023u), float((v >> 20u) & 1023u)) / 1023.0;
+	}
+	return unpackUnorm4x8(v).rgb;
+}
+
+float Diff(ivec2 p) {
+	p = clamp(p, ivec2(0), pc.size - 1);
+	const vec3 d = abs(texelFetch(u_frame, p, 0).rgb - Hudless(p));
+	return max(d.r, max(d.g, d.b));
+}
+
+void main() {
+	const uint wx = gl_GlobalInvocationID.x;
+	const uint y  = gl_GlobalInvocationID.y;
+	if (wx >= pc.wq || y >= uint(pc.size.y)) {
+		return;
+	}
+	const int x0 = int(wx * 4u);
+	float     d[6][3];
+	for (int i = 0; i < 6; i++) {
+		for (int j = 0; j < 3; j++) {
+			d[i][j] = Diff(ivec2(x0 - 1 + i, int(y) - 1 + j));
+		}
+	}
+	const uint word  = y * pc.wq + wx;
+	const uint bitw  = pc.wq * uint(pc.size.y) + y * pc.w32 + uint(x0) / 32u;
+	const uint shift = uint(x0) % 32u;
+	const uint pword = pc.have_prev != 0u ? prev[word] : 0u;
+	const uint pbits = pc.have_prev != 0u ? (prev[bitw] >> shift) & 15u : 0u;
+	uint own_s = 0u, own_bits = 0u, out_s = 0u, out_bits = 0u;
+	for (int i = 0; i < 4; i++) {
+		if (x0 + i >= pc.size.x) {
+			break;
+		}
+		const uint s = uint(round(smoothstep(pc.lo, pc.hi, d[i + 1][1]) * 255.0));
+		float      m = 0.0;
+		for (int a = 0; a < 3; a++) {
+			for (int b = 0; b < 3; b++) {
+				m = max(m, d[i + a][b]);
+			}
+		}
+		const uint hud = m > pc.bit_thr ? 1u : 0u;
+		own_s |= s << (8u * uint(i));
+		own_bits |= hud << uint(i);
+		out_s |= max(s, (pword >> (8u * uint(i))) & 255u) << (8u * uint(i));
+	}
+	out_bits = own_bits | pbits;
+	cur[word]  = own_s;
+	mask[word] = out_s;
+	if (own_bits != 0u) {
+		atomicOr(cur[bitw], own_bits << shift);
+	}
+	if (out_bits != 0u) {
+		atomicOr(mask[bitw], out_bits << shift);                             // plane 0
+		atomicOr(mask[bitw + uint(pc.size.y) * pc.w32], out_bits << shift); // plane 1
+	}
+}

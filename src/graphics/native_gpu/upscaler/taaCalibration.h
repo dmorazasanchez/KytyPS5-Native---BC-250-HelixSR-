@@ -240,7 +240,7 @@ inline std::optional<bool> DepthInverted(const float* depth, size_t n) {
 	return std::nullopt;
 }
 
-// ---- jitter from the image (a title whose TAA reads no jitter, only weights derived from it: the open-world title) ----
+// ---- jitter from the image (a title whose TAA reads no jitter, only weights derived from it: Grand Theft Auto VI) ----
 // Where nothing moves (motion vectors ~0), the content of two consecutive jittered frames is displaced by exactly the
 // change of the camera jitter: content rendered with jitter J shows at its unjittered position + J (FidelityFX's
 // convention: the sample at a pixel centre is the unjittered point centre - J). StaticShift measures that sub-pixel
@@ -438,7 +438,7 @@ inline std::vector<JitterFit> FitJitter(const std::vector<std::vector<std::vecto
 	if (out.size() > keep) out.resize(keep);
 	// Units from the values' own size (a Halton-like jitter reaches ~0.5 pixel), the sign from the fit: pixels (max ~0.5),
 	// UV (max x w ~0.5) or NDC (max x w ~1). The fitted slope gives the sign; its size only has to be plausible
-	// ([0.05, 1.6] of the unit): the open-world title 11-27 measured 0.11..0.49 of NDC at r 0.93..0.99 (fine detail reads short).
+	// ([0.05, 1.6] of the unit): GTA VI 11-27 measured 0.11..0.49 of NDC at r 0.93..0.99 (fine detail reads short).
 	for (auto& f: out) {
 		f.fit_kx = f.kx;
 		f.fit_ky = f.ky;

@@ -265,6 +265,7 @@ set(gpu_tiler_shader_names
 	prt
 	prt_3d
 	render_target
+	render_target_fragments
 	depth
 	promote_d16
 	demote_d16
@@ -306,6 +307,19 @@ add_custom_command(
 )
 list(APPEND kyty_emulator_src "${fault_buffer_shader_header}")
 list(APPEND kyty_emulator_src ${gpu_tiler_shader_headers})
+# Optional standalone parity test; the emulator itself uses the dynamically loaded Vulkan API.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	find_library(KYTY_MULTI_DETILE_VULKAN_LOADER NAMES vulkan)
+	if(KYTY_MULTI_DETILE_VULKAN_LOADER)
+		add_executable(multi_detile_vulkan_tests EXCLUDE_FROM_ALL
+			"${KYTY_TESTS_DIR}/MultiDetileVulkanTests.cpp"
+			"${gpu_tiler_generated_dir}/gpu_tiler_render_target_spv.h"
+			"${gpu_tiler_generated_dir}/gpu_tiler_render_target_fragments_spv.h")
+		target_include_directories(multi_detile_vulkan_tests PRIVATE "${PROJECT_BINARY_DIR}")
+		target_link_libraries(multi_detile_vulkan_tests PRIVATE Vulkan::Headers "${KYTY_MULTI_DETILE_VULKAN_LOADER}")
+	endif()
+endif()
+
 
 set(gpu_blit_generated_dir "${PROJECT_BINARY_DIR}/gpu_blit_shaders")
 function(add_gpu_blit_shader shader_name shader_file)
@@ -328,6 +342,7 @@ endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
+add_gpu_blit_shader(gpu_video_out_external gpu_video_out_external.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_postfx gpu_postfx.frag) # post-processing of the final frame (presentation/postFx.h)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
@@ -503,6 +518,28 @@ add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/VideoOutVrrTests.cpp"
 )
 target_include_directories(video_out_vrr_tests PRIVATE ${inc_headers})
+
+add_executable(native_fg_quality_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeFgQualityTests.cpp"
+)
+target_include_directories(native_fg_quality_tests PRIVATE ${inc_headers})
+
+add_executable(external_overlay_layout_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ExternalOverlayLayoutTests.cpp"
+)
+target_include_directories(external_overlay_layout_tests PRIVATE ${inc_headers})
+
+add_executable(native_gpu_flip_trace_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeGpuFlipTraceTests.cpp"
+)
+target_include_directories(native_gpu_flip_trace_tests PRIVATE ${inc_headers})
+
+add_executable(performance_overlay_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PerformanceOverlayTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/performanceOverlay.cpp"
+)
+target_include_directories(performance_overlay_tests PRIVATE ${inc_headers})
+target_link_libraries(performance_overlay_tests PRIVATE common imgui Vulkan::Headers fmt::fmt spdlog::spdlog)
 
 add_executable(slot_vector_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SlotVectorTests.cpp"
@@ -769,6 +806,8 @@ foreach(test_shader gpu_test_ms_depth gpu_test_ray_query)
 endforeach()
 
 add_kyty_full_emulator_test(agc_reset_table_cp_tests "${KYTY_TESTS_DIR}/AgcResetTableCpTests.cpp")
+add_kyty_full_emulator_test(agc_workload_inactive_tests "${KYTY_TESTS_DIR}/AgcWorkloadInactiveTests.cpp")
+target_compile_definitions(agc_workload_inactive_tests PRIVATE KYTY_AGC_WORKLOAD_CONTRACT_TEST)
 
 add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp")
 add_library(kyty_test_gtest STATIC EXCLUDE_FROM_ALL
@@ -841,18 +880,21 @@ if(BUILD_TESTING)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME memory_budget COMMAND $<TARGET_FILE:memory_budget_tests>)
 	add_test(NAME malloc_tuning COMMAND $<TARGET_FILE:malloc_tuning_tests>)
-	add_test(NAME avplayer_nv12 COMMAND $<TARGET_FILE:avplayer_nv12_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME direct_read COMMAND $<TARGET_FILE:direct_read_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
+	add_test(NAME avplayer_nv12 COMMAND $<TARGET_FILE:avplayer_nv12_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
+	add_test(NAME native_fg_quality COMMAND $<TARGET_FILE:native_fg_quality_tests>)
+	add_test(NAME external_overlay_layout COMMAND $<TARGET_FILE:external_overlay_layout_tests>)
+	add_test(NAME native_gpu_flip_trace COMMAND $<TARGET_FILE:native_gpu_flip_trace_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
@@ -864,6 +906,18 @@ if(BUILD_TESTING)
 	add_test(NAME kernel_file_system_mutex_fast COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	set_tests_properties(kernel_file_system_mutex_fast PROPERTIES ENVIRONMENT "KYTY_GUEST_MUTEX_FAST=1")
 	add_test(NAME event_flag COMMAND $<TARGET_FILE:event_flag_tests>)
+	add_test(NAME semaphore COMMAND $<TARGET_FILE:semaphore_tests>)
+	add_test(NAME acm_conv_reverb COMMAND $<TARGET_FILE:acm_conv_reverb_tests>)
+	if(LINUX)
+		foreach(sync_case IN ITEMS event_flag semaphore)
+			foreach(fast IN ITEMS 0 1)
+				foreach(unlocked IN ITEMS 0 1)
+					add_test(NAME ${sync_case}_fast${fast}_unlock${unlocked} COMMAND $<TARGET_FILE:${sync_case}_tests>)
+					set_tests_properties(${sync_case}_fast${fast}_unlock${unlocked} PROPERTIES ENVIRONMENT "KYTY_SYNC_FASTPATH=${fast};KYTY_EVENT_FLAG_WAKE_UNLOCKED=${unlocked};KYTY_SEMAPHORE_WAKE_UNLOCKED=${unlocked}")
+				endforeach()
+			endforeach()
+		endforeach()
+	endif()
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	if(TARGET guest_signal_dispatch_block_tests)
 		add_test(NAME guest_signal_dispatch_block COMMAND $<TARGET_FILE:guest_signal_dispatch_block_tests>)
@@ -874,6 +928,8 @@ if(BUILD_TESTING)
 	add_test(NAME ajm_resample COMMAND $<TARGET_FILE:ajm_resample_tests>)
 	add_test(NAME ajm_decode COMMAND $<TARGET_FILE:ajm_decode_tests>)
 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
+	add_test(NAME pad_haptics_limited COMMAND $<TARGET_FILE:pad_haptics_tests>)
+	set_tests_properties(pad_haptics_limited PROPERTIES ENVIRONMENT "KYTY_PAD_BT_RUMBLE_LIMIT=1")
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME render_resolution COMMAND $<TARGET_FILE:render_resolution_tests>)
 	add_test(NAME pad_follow COMMAND $<TARGET_FILE:pad_follow_tests>)
@@ -986,18 +1042,20 @@ if(BUILD_TESTING)
 		memory_tracker_tests
 		memory_budget_tests
 		malloc_tuning_tests
-		avplayer_nv12_tests
 		page_manager_tests
 		build_flags_tests
 		archive_file_tests
 		direct_read_tests
 		trophy_system_tests
 		avplayer_file_tests
+		avplayer_nv12_tests
 		vdecsw_tests
 		bit_array_tests
 		lru_cache_tests
 		game_restart_tests
 		video_out_vrr_tests
+		native_fg_quality_tests
+		native_gpu_flip_trace_tests
 		common_tests
 		shader_vertex_metadata_tests
 		resource_materialization_tests
@@ -1005,6 +1063,9 @@ if(BUILD_TESTING)
 		event_queue_lifetime_tests
 		kernel_file_system_tests
 		sync_on_address_tests
+		event_flag_tests
+		semaphore_tests
+		acm_conv_reverb_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
 		agc_reset_table_cp_tests
@@ -1033,6 +1094,18 @@ if(BUILD_TESTING)
 		psml_tests
 		user_service_tests
 	)
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+		add_executable(gta_render_scale_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/gtaRenderScaleProbeTest.cpp")
+		target_include_directories(gta_render_scale_tests PRIVATE "${KYTY_SOURCE_DIR}")
+		# This test executes x86-64 stubs and checks mmap/mprotect results with assert.
+		target_compile_options(gta_render_scale_tests PRIVATE -UNDEBUG)
+		add_test(NAME gta_render_scale COMMAND $<TARGET_FILE:gta_render_scale_tests>)
+		add_dependencies(kyty_tests gta_render_scale_tests)
+		add_executable(native_pssr_live_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/NativePssrLiveTests.cpp")
+		target_include_directories(native_pssr_live_tests PRIVATE "${KYTY_SOURCE_DIR}")
+		add_test(NAME native_pssr_live COMMAND $<TARGET_FILE:native_pssr_live_tests>)
+		add_dependencies(kyty_tests native_pssr_live_tests)
+	endif()
 	if(TARGET save_data_transaction_tests)
 		add_dependencies(kyty_tests save_data_transaction_tests)
 	endif()
@@ -1071,15 +1144,6 @@ if(KYTY_NATIVE_UPSCALER AND LINUX)
 	add_subdirectory("${KYTY_THIRD_PARTY_DIR}/fidelityfx" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty/fidelityfx")
 	target_compile_definitions(kyty_emulator PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
 	target_link_libraries(kyty_emulator kyty_fidelityfx)
-	# The in-process FSR 3.1 upscaler on synthetic frames: GPU time per dispatch, no game (tests/NativeFsr3Bench.cpp).
-	# Runs on the BC-250 only; not part of kyty_tests.
-	find_package(Threads REQUIRED)
-	add_executable(native_fsr3_bench EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/NativeFsr3Bench.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeFsr3.cpp")
-	target_include_directories(native_fsr3_bench PRIVATE ${inc_headers})
-	target_compile_definitions(native_fsr3_bench PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
-	target_link_libraries(native_fsr3_bench PRIVATE kyty_fidelityfx fmt::fmt Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 # BC-250 fork, release packages: link against the libm of an older distribution (a directory holding its libm.so,
 # e.g. a symlink to SteamOS's libm.so.6) so the binary also runs on that glibc. Only libm's newest symbol versions
@@ -1136,6 +1200,14 @@ endif()
 # dlopen/dlsym/dladdr for RenderDoc.
 target_link_libraries(kyty_emulator ${CMAKE_DL_LIBS})
 target_include_directories(kyty_emulator PRIVATE ${inc_headers})
+option(KYTY_PORTABLE_LIBM "Bind selected libm calls to stable x86-64 glibc symbols" OFF)
+if(KYTY_PORTABLE_LIBM AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    target_sources(kyty_emulator PRIVATE beta/packaging/portable-libm.c)
+    foreach(sym sqrtf acosf asinf atan2f log10f remainder cosh sinh)
+        target_link_options(kyty_emulator PRIVATE "-Wl,--wrap=${sym}")
+    endforeach()
+endif()
+
 
 # Direct scan-out flips (graphics/presentation/window/directPresent.cpp): each display buffer becomes a
 # DRI3 pixmap of the X11 window and a flip is one PresentPixmap, as the PS5 display engine shows the

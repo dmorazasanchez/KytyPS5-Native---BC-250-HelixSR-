@@ -262,6 +262,12 @@ bool     ProtectGuestMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode);
 bool FreeGuestMemory(uint64_t vaddr, uint64_t size);
 
+// Demotes resident GemBacking blocks wholly covered by caller-owned, unmapped direct allocations
+// (e.g. PSML scratch ranges that Helix never touches). Returns demoted bytes.
+size_t DemoteUnmappedDirectBlocks(const std::pair<uint64_t, uint64_t>* ranges, size_t count);
+// Runs the unused-AMM block demoter (urgent=true uses tighter cooldown/spare limits).
+void   DemoteUnusedAutomaticBlocks(bool urgent);
+
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 void     TestSetGpuRangeCallback(void (*callback)(bool mapped, uint64_t addr, size_t size));
 void     TestBeforeNextBackingMap(callback_func_t callback);
@@ -280,6 +286,8 @@ void     TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(
 void     TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms,
                                              size_t keep_spare, size_t max_demote,
                                              std::vector<uint64_t>* out_blocks);
+void     TestCollectDemotableDirectBlocks(const std::pair<uint64_t, uint64_t>* ranges, size_t count,
+                                          std::vector<uint64_t>* out_blocks);
 bool     TestAutomaticFastReserveMatchesLegacy(uint64_t seed, int steps, uint64_t block, std::string* error,
                                                uint64_t* fast_hits, uint64_t* reserves);
 void     TestAutomaticFastReserveBench(uint64_t block, uint64_t blocks, uint64_t size, int iterations,

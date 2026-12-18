@@ -270,7 +270,9 @@ class Decky:
                     continue
                 index = waiting.pop(data["id"])
                 if data["type"] == ERROR:
-                    finish(index, RuntimeError((data.get("error") or {}).get("message") or data.get("error")))
+                    error = data.get("error")
+                    message = error.get("message") if isinstance(error, dict) else error
+                    finish(index, RuntimeError(message or error))
                 else:
                     finish(index, data.get("result"))
                 await self.ws.send_json({"type": RECEIVED, "id": data["id"]})
@@ -329,17 +331,20 @@ async def disable():
         names = [p["name"] for p in plugins if p["name"] not in off and p["name"] not in keep]
         if not names:
             return
-        # Written before the calls: a stop half done is still turned back on after the game.
-        state = read_state()
-        write_state(state + [n for n in names if n not in state])
+        # Default to a single batch so shutdown timeouts overlap. Keep the
+        # explicit sequential option for plugins that cannot stop together.
+        serial = os.environ.get("KYTY_DECKY_PARALLEL_DISABLE") == "0"
+        for batch in ([[name] for name in names] if serial else [names]):
+            # Only record the batch about to be sent. A crash during serial
+            # shutdown must leave unrequested plugins out of recovery.
+            state = read_state()
+            write_state(state + [n for n in batch if n not in state])
 
-        def done(index, result):
-            failed = isinstance(result, Exception)
-            say(f"{names[index]}: " + (f"could not turn off ({result})" if failed else "off"))
+            def done(index, result, batch=batch):
+                failed = isinstance(result, Exception)
+                say(f"{batch[index]}: " + (f"could not turn off ({result})" if failed else "off"))
 
-        # All at once: Decky gives a plugin that does not stop when asked 5 s before it kills it, and one by
-        # one those add up to half a minute of black screen before the game.
-        await decky.call_each("utilities/disable_plugin", [(n,) for n in names], done=done)
+            await decky.call_each("utilities/disable_plugin", [(n,) for n in batch], done=done)
 
 
 async def sync_flags(decky):

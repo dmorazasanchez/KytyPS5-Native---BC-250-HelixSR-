@@ -68,39 +68,44 @@ FfxFloat32 SCRGBCorrectedHdrToLuminance(FfxFloat32x3 scRGB, FfxFloat32 minLumina
 
 void PrepareLuma(FfxInt32x2 iGlobalId, FfxInt32 iLocalIndex)
 {
-#define PixelsPerThreadX 2
-#define PixelsPerThreadY 2
-#pragma unroll
-    for (FfxInt32 y = 0; y < PixelsPerThreadY; y++)
+    // Kyty: batch all 4 bilinear color loads before a single transfer-function branch and 4 stores
+    // so RDNA2 overlaps the 4 texture fetches in flight instead of serializing 4 vmcnt(0) stalls.
+    const FfxInt32x2 base = iGlobalId * FfxInt32x2(2, 2);
+    const FfxFloat32x3 c00 = LoadInputColor(base + FfxInt32x2(0, 0)).rgb;
+    const FfxFloat32x3 c10 = LoadInputColor(base + FfxInt32x2(1, 0)).rgb;
+    const FfxFloat32x3 c01 = LoadInputColor(base + FfxInt32x2(0, 1)).rgb;
+    const FfxFloat32x3 c11 = LoadInputColor(base + FfxInt32x2(1, 1)).rgb;
+
+    FfxFloat32 y00 = 0.0f, y10 = 0.0f, y01 = 0.0f, y11 = 0.0f;
+    const FfxUInt32 backbufferTransferFunction = BackbufferTransferFunction();
+    if (backbufferTransferFunction == 0)
     {
-#pragma unroll
-        for (FfxInt32 x = 0; x < PixelsPerThreadX; x++)
-        {
-            FfxInt32x2 pos = iGlobalId * FfxInt32x2(PixelsPerThreadX, PixelsPerThreadY) + FfxInt32x2(x, y);
-            FfxInt32x2 iPxHrPos = pos;
-            FfxFloat32 fY = 0.0;
-
-            FfxFloat32x3 inputColor = LoadInputColor(iPxHrPos).rgb;
-
-            FfxUInt32 backbufferTransferFunction = BackbufferTransferFunction();
-            if (backbufferTransferFunction == 0)
-            {
-                fY = LinearLdrToLuminance(inputColor);
-            }
-            else if (backbufferTransferFunction == 1)
-            {
-                fY = PQCorrectedHdrToLuminance(inputColor, MinMaxLuminance()[1]);
-                fY = LuminanceToPerceivedLuminance(fY);
-            }
-            else if (backbufferTransferFunction == 2)
-            {
-                fY = SCRGBCorrectedHdrToLuminance(inputColor, MinMaxLuminance()[0], MinMaxLuminance()[1]);
-                fY = LuminanceToPerceivedLuminance(fY);
-            }
-
-            StoreOpticalFlowInput(pos, FfxUInt32(fY * 255));
-        }
+        y00 = LinearLdrToLuminance(c00);
+        y10 = LinearLdrToLuminance(c10);
+        y01 = LinearLdrToLuminance(c01);
+        y11 = LinearLdrToLuminance(c11);
     }
+    else if (backbufferTransferFunction == 1)
+    {
+        const FfxFloat32 maxLum = MinMaxLuminance()[1];
+        y00 = LuminanceToPerceivedLuminance(PQCorrectedHdrToLuminance(c00, maxLum));
+        y10 = LuminanceToPerceivedLuminance(PQCorrectedHdrToLuminance(c10, maxLum));
+        y01 = LuminanceToPerceivedLuminance(PQCorrectedHdrToLuminance(c01, maxLum));
+        y11 = LuminanceToPerceivedLuminance(PQCorrectedHdrToLuminance(c11, maxLum));
+    }
+    else if (backbufferTransferFunction == 2)
+    {
+        const FfxFloat32x2 mm = MinMaxLuminance();
+        y00 = LuminanceToPerceivedLuminance(SCRGBCorrectedHdrToLuminance(c00, mm[0], mm[1]));
+        y10 = LuminanceToPerceivedLuminance(SCRGBCorrectedHdrToLuminance(c10, mm[0], mm[1]));
+        y01 = LuminanceToPerceivedLuminance(SCRGBCorrectedHdrToLuminance(c01, mm[0], mm[1]));
+        y11 = LuminanceToPerceivedLuminance(SCRGBCorrectedHdrToLuminance(c11, mm[0], mm[1]));
+    }
+
+    StoreOpticalFlowInput(base + FfxInt32x2(0, 0), FfxUInt32(y00 * 255));
+    StoreOpticalFlowInput(base + FfxInt32x2(1, 0), FfxUInt32(y10 * 255));
+    StoreOpticalFlowInput(base + FfxInt32x2(0, 1), FfxUInt32(y01 * 255));
+    StoreOpticalFlowInput(base + FfxInt32x2(1, 1), FfxUInt32(y11 * 255));
 }
 
 #endif // FFX_OPTICALFLOW_PREPARE_LUMA_H

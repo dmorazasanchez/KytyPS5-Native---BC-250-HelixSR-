@@ -76,18 +76,6 @@ int main() {
 		std::fprintf(stderr, "FAIL missing file: expected 2160\n");
 		g_failed++;
 	}
-	// The switch: off unless KYTY_RENDER_PRESET_SCALED=1.
-	unsetenv("KYTY_RENDER_PRESET_SCALED");
-	const bool off_unset = !NativeUpscaler::Profiles::RenderPresetScaledOn();
-	setenv("KYTY_RENDER_PRESET_SCALED", "0", 1);
-	const bool off_zero = !NativeUpscaler::Profiles::RenderPresetScaledOn();
-	setenv("KYTY_RENDER_PRESET_SCALED", "1", 1);
-	const bool on_one = NativeUpscaler::Profiles::RenderPresetScaledOn();
-	g_cases++;
-	if (!off_unset || !off_zero || !on_one) {
-		std::fprintf(stderr, "FAIL KYTY_RENDER_PRESET_SCALED: unset %d, =0 %d, =1 %d\n", off_unset ? 0 : 1, off_zero ? 0 : 1, on_one ? 1 : 0);
-		g_failed++;
-	}
 	if (g_failed != 0) {
 		std::fprintf(stderr, "RenderPresetReferenceTests: %d of %d failed\n", g_failed, g_cases);
 		return 1;

@@ -63,6 +63,7 @@ public:
 	// layout is linear) and must be consumed by the next command of that buffer. False, with nothing recorded, for
 	// an image this does not handle (compressed, multisampled, layered, mipmapped, a format needing a colour
 	// transform): the caller then takes the texture-cache path.
+	[[nodiscard]] TileManager::Result DetileNativeVideoOut(const ImageInfo& info, bool in_place, bool* used_in_place);
 	struct VideoOutUpload {
 		vk::Buffer                       buffer = nullptr;
 		uint64_t                         offset = 0;

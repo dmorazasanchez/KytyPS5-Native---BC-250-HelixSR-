@@ -16,10 +16,8 @@
 namespace Libs::VideoOut::DisplayVblank {
 
 double Lead() {
-	static const double lead = [] {
-		const char* v = std::getenv("KYTY_VBLANK_LEAD_MS");
-		return (v == nullptr || v[0] == '\0' ? 0.0 : std::atof(v)) * 1e-3;
-	}();
+	// Strictly opt-in: defaults to 0.0 (disabled) unless KYTY_VBLANK_LEAD_MS > 0 is explicitly requested.
+	static const double lead = ParseLeadMs(std::getenv("KYTY_VBLANK_LEAD_MS"));
 	return lead;
 }
 

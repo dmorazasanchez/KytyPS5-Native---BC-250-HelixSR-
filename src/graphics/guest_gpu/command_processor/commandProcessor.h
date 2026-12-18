@@ -117,7 +117,7 @@ public:
 	[[nodiscard]] uint64_t VideoOutEopFlipOrder() const;
 	// Whether `address` is a VideoOut display buffer label (its WAIT_REG_MEM_64 is WaitFlipDone's).
 	[[nodiscard]] bool IsVideoOutBufferLabel(uint64_t address) const;
-	void ProcessPssr(const Pssr::Request& request);
+	void ProcessPssr(const Pssr::Request& request, const Pssr::Extension* ext);
 	void TriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address = 0);
 
 	void WaitForRewind(bool valid);

@@ -28,7 +28,10 @@ public:
 	KYTY_CLASS_NO_COPY(Presenter);
 
 	[[nodiscard]] Frame&         PrepareFrame(CommandBuffer& command, const ImageInfo& info,
-	                                          uint64_t video_out_format, bool headset);
+	                                          uint64_t video_out_format, bool headset, bool native_eop = false);
+	[[nodiscard]] Frame*         TryPrepareFrameAhead(CommandBuffer& command, const ImageInfo& info,
+	                                                   uint64_t video_out_format);
+
 	[[nodiscard]] Frame&         PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
 	                                               CommandBuffer* producer = nullptr);
 	[[nodiscard]] bool           PresentLastFrame();
@@ -46,7 +49,7 @@ public:
 	void                         Present(std::span<const Layer> layers);
 	// VideoOut PresentThread, each tick before flips: frame generation 2x leaves a flip's real frame for the
 	// tick after the one that showed its generated frame. True when it was presented now.
-	[[nodiscard]] bool           PresentPendingFrame();
+	[[nodiscard]] bool           PresentPendingFrame(bool allow_repeat = true);
 	// VideoOut PresentThread, each tick after its flips: dynamic frame generation presents what this vblank shows (a
 	// queued real frame or one generated between two). True when it presented.
 	[[nodiscard]] bool           FrameGenTick();
@@ -72,6 +75,8 @@ public:
 	[[nodiscard]] bool HdrSwapchainEverUsed() const noexcept;
 
 private:
+	Frame* PrepareFrameImpl(CommandBuffer& command, const ImageInfo& info,
+	                        uint64_t video_out_format, bool headset, bool ahead, bool native_eop);
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 };

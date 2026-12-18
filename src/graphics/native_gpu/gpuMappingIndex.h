@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GPUMAPPINGINDEX_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GPUMAPPINGINDEX_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <iterator>
@@ -20,7 +21,8 @@ public:
 		uint64_t begin;
 		uint64_t end;
 		bool     writable;
-        uint64_t wait_point = 0;
+		uint64_t wait_point = 0;
+		uint64_t backing = 0; // direct view offset at begin, independent of GPU readiness
 	};
 	struct Answer {
 		uint64_t begin    = 0;
@@ -53,6 +55,28 @@ public:
 		}
 	}
 
+	// A queued WinMap bind has no point until submission. Only tag pieces
+	// which survived any intervening unbind or replacement.
+	static constexpr uint64_t kQueued = UINT64_MAX;
+	void Submitted(uint64_t begin, uint64_t end, uint64_t point) {
+		std::lock_guard lock(m_mutex);
+		for (auto it = m_direct.lower_bound(begin); it != m_direct.end() && it->first < end; ++it) {
+			if (it->second.wait_point == kQueued) {
+				it->second.wait_point = point;
+			}
+		}
+	}
+
+	// Snapshot only. Never wait here on behalf of the PM4 translator.
+	[[nodiscard]] bool TryLookupDirect(uint64_t address, Range* range) const {
+		std::unique_lock lock(m_mutex, std::try_to_lock);
+		if (!lock) return false;
+		const auto* found = Find(m_direct, address);
+		if (found == nullptr) return false;
+		*range = *found;
+		return true;
+	}
+
 	[[nodiscard]] Answer Lookup(uint64_t address) const {
 		std::lock_guard lock(m_mutex);
 		if (const auto* r = Find(m_direct, address)) {
@@ -70,7 +94,31 @@ public:
 		return m_generation.load(std::memory_order_acquire);
 	}
 
-    void Confirm(uint64_t point) {
+	[[nodiscard]] bool ContainsReadyRange(uint64_t begin, uint64_t size) const {
+		if (!size || size > UINT64_MAX - begin) {
+			return false;
+		}
+		const uint64_t end = begin + size;
+		std::lock_guard lock(m_mutex);
+		while (begin < end) {
+			if (const auto* direct = Find(m_direct, begin)) {
+				if (!direct->writable || !Ready(direct->wait_point)) {
+					return false;
+				}
+				begin = direct->end;
+			} else {
+				const auto* external = Find(m_external, begin);
+				if (!external || !Ready(external->wait_point)) {
+					return false;
+				}
+				const auto next = m_direct.upper_bound(begin);
+				begin = next == m_direct.end() ? external->end : std::min(external->end, next->first);
+			}
+		}
+		return true;
+	}
+
+    void Confirm(uint64_t point) const {
         auto old=m_completed.load(std::memory_order_acquire);
         while(old<point && !m_completed.compare_exchange_weak(old,point,std::memory_order_acq_rel)) {}
     }
@@ -102,10 +150,15 @@ private:
 			it      = ranges.erase(it);
 			changed = true;
 			if (old.begin < begin) {
-				ranges.emplace(old.begin, Range {old.begin, begin, old.writable,old.wait_point});
+				auto left = old;
+				left.end = begin;
+				ranges.emplace(left.begin, left);
 			}
 			if (old.end > end) {
-				ranges.emplace(end, Range {end, old.end, old.writable,old.wait_point});
+				auto right = old;
+				right.begin = end;
+				right.backing += end - old.begin;
+				ranges.emplace(end, right);
 			}
 		}
 		return changed;
@@ -115,7 +168,7 @@ private:
 	Ranges                m_direct;
 	Ranges                m_external;
 	std::atomic<uint64_t> m_generation {0};
-    std::atomic<uint64_t> m_completed{0};
+    mutable std::atomic<uint64_t> m_completed{0};
 };
 
 } // namespace Libs::Graphics::NativeGpu

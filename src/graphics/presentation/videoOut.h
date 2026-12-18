@@ -34,14 +34,9 @@ public:
 
 	int  SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handle, int index, int flip_mode,
 	                       int64_t flip_arg, uint64_t& request_id);
-	// False: the request's frame was prepared ahead (PrepareFlipAhead); nothing went into `buffer`, and
-	// CompleteFlip may follow at once instead of waiting for the buffer.
-	bool PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
-	void CompleteFlip(uint64_t request_id);
-	// GPU thread, for EopFlipAhead: copies the frame of the reserved EOP flip with interrupt context `ctx` into
-	// `buffer` (true when it did). DrawFlipAhead follows the buffer's submission and draws the swapchain image.
+	void PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	bool PrepareFlipAhead(uint32_t ctx, Graphics::CommandBuffer& buffer);
-	void DrawFlipAhead();
+	void CompleteFlip(uint64_t request_id);
 	// `on_gpu_thread`: the GPU thread waits (PrepareVideoOutFlip), where a port full of CPU flips
 	// that only it can prepare is a deadlock; another thread just waits.
 	void WaitForSubmitSlot(int handle, bool on_gpu_thread = true);
@@ -67,12 +62,6 @@ public:
 	// reserved EOP flip, whose preparation is then queued on the GPU thread (false too when the GPU
 	// is shutting down and drops it).
 	bool EopFlip(uint32_t ctx);
-	// Native rendering, from the pipeline's worker once it has queued the command buffer that ends in the release
-	// of the reserved EOP flip `ctx`, and before it queues anything else: the presenter's passes for that flip
-	// are queued now, so the GPU runs them right behind the frame. Returns when they are queued (false when the
-	// GPU thread did not get to it in time, or is shutting down). The flip is shown as before, from its
-	// interrupt (EopFlip) at its vblank.
-	bool EopFlipAhead(uint32_t ctx);
 	// Whether `addr` lies in some port's buffer labels, and which.
 	bool IsBufferLabel(uint64_t addr, int* handle, int* index);
 
@@ -100,11 +89,6 @@ KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribu
                                                uint32_t dcc_control,
                                                uint64_t dcc_cb_register_clear_color);
 KYTY_SYSV_ABI int  VideoOutSetFlipRate(int handle, int rate);
-// KYTY_FLIP_RATE, switchable while the game runs (the in-game menu): 0-2 overrides the title's flip rate, -1 keeps it.
-int                VideoOutFlipRateOverride();
-void               VideoOutSetFlipRateOverride(int rate);
-// The flip rate the title itself asked for (VideoOutSetFlipRate; 0 until it asks), -1 before the video output opens.
-int                VideoOutTitleFlipRate();
 KYTY_SYSV_ABI int  VideoOutAddFlipEvent(LibKernel::EventQueue::KernelEqueue eq, int handle,
                                         void* udata);
 KYTY_SYSV_ABI int  VideoOutAddVblankEvent(LibKernel::EventQueue::KernelEqueue eq, int handle,
@@ -162,8 +146,8 @@ KYTY_SYSV_ABI int VideoOutLatencyControlWaitBeforeInput(int handle, const VideoO
                                                         const uint32_t* timeout_us);
 KYTY_SYSV_ABI int VideoOutLatencyMeasureSetStartPoint(int handle, uint32_t point);
 KYTY_SYSV_ABI int VideoOutColorSettingsSetGamma(VideoOutColorSettings* settings, float gamma);
-KYTY_SYSV_ABI int VideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_t option);
 KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* settings);
+KYTY_SYSV_ABI int VideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_t option);
 
 } // namespace Libs::VideoOut
 

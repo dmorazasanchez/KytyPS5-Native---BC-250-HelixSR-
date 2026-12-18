@@ -490,6 +490,9 @@ static FfxErrorCode frameinterpolationCreate(FfxFrameInterpolationContext_Privat
     for (int32_t currentSurfaceIndex = 0; currentSurfaceIndex < FFX_ARRAY_ELEMENTS(internalSurfaceDesc); ++currentSurfaceIndex) {
 
         const FfxInternalResourceDescription* currentSurfaceDescription = &internalSurfaceDesc[currentSurfaceIndex];
+        if ((contextDescription->flags & KYTY_FI_EXTERNAL_HISTORY) &&
+            currentSurfaceDescription->id == FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE)
+            continue;
         const FfxResourceDescription          resourceDescription       = {currentSurfaceDescription->type,
                                                                            currentSurfaceDescription->format,
                                                                            currentSurfaceDescription->width,
@@ -606,7 +609,11 @@ static void scheduleDispatch(FfxFrameInterpolationContext_Private* context, cons
     jobDescriptor.dimensions[0] = dispatchX;
     jobDescriptor.dimensions[1] = dispatchY;
     jobDescriptor.dimensions[2] = 1;
+#if defined(KYTY_FFX_COMPUTE_ONLY)
+    jobDescriptor.pipeline = pipeline;
+#else
     jobDescriptor.pipeline = *pipeline;
+#endif
 
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex) {
 #ifdef FFX_DEBUG
@@ -923,6 +930,15 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
     FfxFrameInterpolationContext_Private*         contextPrivate = (FfxFrameInterpolationContext_Private*)(context);
     const FfxFrameInterpolationRenderDescription* renderDesc     = &contextPrivate->renderDescription;
 
+    const bool externalHistory = (contextPrivate->contextDescription.flags & KYTY_FI_EXTERNAL_HISTORY) != 0;
+    if (externalHistory) {
+        const auto* previous = params->kytyPreviousSource;
+        FFX_RETURN_ON_ERROR(previous && previous->resource && previous->description.width == params->displaySize.width &&
+                            previous->description.height == params->displaySize.height &&
+                            previous->description.format == contextPrivate->contextDescription.previousInterpolationSourceFormat,
+                            FFX_ERROR_INVALID_ARGUMENT);
+    }
+
     if (contextPrivate->refreshPipelineStates) {
 
         createPipelineStates(contextPrivate);
@@ -1013,6 +1029,13 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
         sizeof(contextPrivate->constants),
         &contextPrivate->constantBuffers[FFX_FRAMEINTERPOLATION_CONSTANTBUFFER_IDENTIFIER]);
 
+    if (externalHistory) {
+        auto& backend = contextPrivate->contextDescription.backendInterface;
+        const auto result = backend.fpRegisterResource(&backend, params->kytyPreviousSource, contextPrivate->effectContextId,
+            &contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE]);
+        FFX_RETURN_ON_ERROR(result == FFX_OK, result);
+    }
+
     if (contextPrivate->constants.HUDLessAttachedFactor == 1) {
 
         FFX_ASSERT_MESSAGE(contextPrivate->contextDescription.previousInterpolationSourceFormat == params->currentBackBuffer_HUDLess.description.format,
@@ -1090,30 +1113,15 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
     uint32_t renderDispatchSizeX = uint32_t(params->renderSize.width + 7) / 8;
     uint32_t renderDispatchSizeY = uint32_t(params->renderSize.height + 7) / 8;
 
-    uint32_t opticalFlowDispatchSizeX = uint32_t(params->displaySize.width / float(params->opticalFlowBlockSize) + 7) / 8;
-    uint32_t opticalFlowDispatchSizeY = uint32_t(params->displaySize.height / float(params->opticalFlowBlockSize) + 7) / 8;
+    // Kyty computes flow on a smaller colour image. Use the actual vector grid, including partial edge blocks.
+    const uint32_t opticalFlowDispatchSizeX = (params->opticalFlowBufferSize.width + 7u) / 8u;
+    const uint32_t opticalFlowDispatchSizeY = (params->opticalFlowBufferSize.height + 7u) / 8u;
 
     const bool bExecutePreparationPasses = (false == contextPrivate->constants.Reset);
 
     // Schedule work for the interpolation command list
     {
-        FfxResourceInternal aliasableResources[] = {
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_X],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_Y],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_INPAINTING_PYRAMID],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OPTICAL_FLOW_MOTION_VECTOR_FIELD_X],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OPTICAL_FLOW_MOTION_VECTOR_FIELD_Y],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_INPAINTING_MASK],
-            contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_DISOCCLUSION_MASK]
-        };
-        for (int i = 0; i < _countof(aliasableResources); ++i)
-        {
-            FfxGpuJobDescription discardJob        = {FFX_GPU_JOB_DISCARD};
-            discardJob.discardJobDescriptor.target = aliasableResources[i];
-            contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &discardJob);
-        }
-
+        // Kyty: skip FFX_GPU_JOB_DISCARD (no-op in ffx_vk.cpp).
         scheduleDispatch(contextPrivate, &contextPrivate->pipelineFiSetup, renderDispatchSizeX, renderDispatchSizeY);
 
             // game vector field inpainting pyramid
@@ -1144,22 +1152,8 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
         // only execute FG data preparation passes when reset wasnt triggered
         if (bExecutePreparationPasses)
         {
-            // clear estimated depth resources
-            {
-                FfxGpuJobDescription clearJob = {FFX_GPU_JOB_CLEAR_FLOAT};
-
-                const bool bInverted =
-                    (contextPrivate->contextDescription.flags & FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED) == FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED;
-                const float clearDepthValue[]{bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f, bInverted ? 0.f : 1.f};
-                memcpy(clearJob.clearJobDescriptor.color, clearDepthValue, 4 * sizeof(float));
-
-                wcscpy_s(clearJob.jobLabel, L"Clear Reconstructed Depth Interpolated Frame");
-                clearJob.clearJobDescriptor.target =
-                    contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME];
-                contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &clearJob);
-            }
-
-            scheduleDispatch(contextPrivate, &contextPrivate->pipelineFiReconstructPreviousDepth, renderDispatchSizeX, renderDispatchSizeY);
+            // Kyty: ReconstructedDepthInterpolatedFrame clear is fused into SETUP, and
+            // ReconstructPreviousDepth LDS scatter is fused into GAME_MOTION_VECTOR_FIELD.
             scheduleDispatch(contextPrivate, &contextPrivate->pipelineFiGameMotionVectorField, renderDispatchSizeX, renderDispatchSizeY);
 
             scheduleDispatchGameVectorFieldInpaintingPyramid();
@@ -1204,7 +1198,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
         }
 
         // store current buffer (kyty: unless the caller generates more frames between the same two)
-        if ((params->kytyFlags & KYTY_FI_DISPATCH_NO_STORE) == 0)
+        if (!externalHistory && (params->kytyFlags & KYTY_FI_DISPATCH_NO_STORE) == 0)
         {
             FfxGpuJobDescription copyJobs[] = { {FFX_GPU_JOB_COPY} };
             FfxResourceInternal  copySources[_countof(copyJobs)] = { contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE] };
@@ -1218,39 +1212,9 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
             }
         }
 
-        // declare internal resources needed
-        struct FfxInternalResourceStates
-        {
-            FfxUInt32 id;
-            FfxResourceUsage usage;
-        };
-        const FfxInternalResourceStates internalSurfaceDesc[] = {
-
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME, FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_X,             FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_Y,             FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_INPAINTING_PYRAMID,                     FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNTERS,                               FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OPTICAL_FLOW_MOTION_VECTOR_FIELD_X,     FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OPTICAL_FLOW_MOTION_VECTOR_FIELD_Y,     FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE,          FFX_RESOURCE_USAGE_UAV},
-            {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_DISOCCLUSION_MASK,                      FFX_RESOURCE_USAGE_UAV},
-        };
-
-        for (int32_t currentSurfaceIndex = 0; currentSurfaceIndex < FFX_ARRAY_ELEMENTS(internalSurfaceDesc); ++currentSurfaceIndex) {
-
-            const FfxInternalResourceStates* currentSurfaceDescription = &internalSurfaceDesc[currentSurfaceIndex];
-            FfxResourceStates initialState = FFX_RESOURCE_STATE_UNORDERED_ACCESS;
-            if (currentSurfaceDescription->usage == FFX_RESOURCE_USAGE_READ_ONLY) initialState = FFX_RESOURCE_STATE_COMPUTE_READ;
-            if (currentSurfaceDescription->usage == FFX_RESOURCE_USAGE_RENDERTARGET) initialState = FFX_RESOURCE_STATE_RENDER_TARGET;
-
-            FfxGpuJobDescription barrier = {FFX_GPU_JOB_BARRIER};
-            barrier.barrierDescriptor.resource = contextPrivate->srvResources[currentSurfaceDescription->id];
-            barrier.barrierDescriptor.subResourceID = 0;
-            barrier.barrierDescriptor.newState = (currentSurfaceDescription->id == FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNTERS) ? FFX_RESOURCE_STATE_COPY_DEST : initialState;
-            barrier.barrierDescriptor.barrierType = FFX_BARRIER_TYPE_TRANSITION;
-            contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &barrier);
-        }
+        // Kyty: internal FI surfaces remain state-tracked inside BackendContext_VK across frames;
+        // skipping end-of-frame transitions avoids 8 redundant vkCmdPipelineBarrier stalls (and
+        // avoids flipping COUNTERS to COPY_DEST only to flip it back to UAV on the next SETUP).
 
         // schedule optical flow and frame interpolation
         contextPrivate->contextDescription.backendInterface.fpExecuteGpuJobs(&contextPrivate->contextDescription.backendInterface, params->commandList, contextPrivate->effectContextId);
@@ -1258,6 +1222,9 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
 
     // release dynamic resources
     contextPrivate->contextDescription.backendInterface.fpUnregisterResources(&contextPrivate->contextDescription.backendInterface, params->commandList, contextPrivate->effectContextId);
+
+    if (externalHistory)
+        contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE] = {};
 
     return FFX_OK;
 }
@@ -1278,6 +1245,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationKytyStorePrevious(FfxFrameInterpolatio
 {
     FFX_RETURN_ON_ERROR(context && backBuffer && commandList, FFX_ERROR_INVALID_POINTER);
     FfxFrameInterpolationContext_Private* contextPrivate = (FfxFrameInterpolationContext_Private*)(context);
+    FFX_RETURN_ON_ERROR(!(contextPrivate->contextDescription.flags & KYTY_FI_EXTERNAL_HISTORY), FFX_ERROR_INVALID_ARGUMENT);
     auto& backend = contextPrivate->contextDescription.backendInterface;
     backend.fpRegisterResource(&backend, backBuffer, contextPrivate->effectContextId,
                                &contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE]);

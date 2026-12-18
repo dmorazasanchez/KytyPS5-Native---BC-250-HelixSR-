@@ -2,7 +2,7 @@
 from pathlib import Path
 import io, json, shutil, subprocess, tarfile
 base = Path(__file__).resolve().parent.parent
-home = Path('/home/david')
+home = Path.home()
 src = base / 'work/source'
 native = home / 'kyty-native-vmid-20261110'
 archive = subprocess.check_output(['git','-C',str(native),'archive','HEAD'])
@@ -37,7 +37,7 @@ if helper_build.exists():
     text = helper_build.read_text()
     text = text.replace('H=../deps/ffx-2.4.0','H=deps/ffx-2.4.0').replace('-I../deps/vulkan-headers','-Ideps/vulkan-headers')
     import re
-    text = re.sub(r'N=/home/david/[^\n]+','N=deps/nvngx_dlss_sdk',text)
+    text = re.sub(r'N=/home/[^/]+/[^\n]+','N=deps/nvngx_dlss_sdk',text)
     helper_build.write_text(text)
 (src/'README.md').write_text('''# KytyPS5 beta source snapshot
 

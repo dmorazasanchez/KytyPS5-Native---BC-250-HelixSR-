@@ -1036,6 +1036,9 @@ public:
 	void CollectDemotableAutomaticBlocks(uint64_t block_size, bool (*is_resident)(uint64_t),
 	                                     uint64_t now_ms, uint64_t cooldown_ms, size_t keep_spare,
 	                                     size_t max_demote, std::vector<uint64_t>* out_blocks);
+	void CollectDemotableDirectBlocks(uint64_t block_size, bool (*is_resident)(uint64_t),
+	                                  const std::pair<uint64_t, uint64_t>* owned_ranges,
+	                                  size_t owned_count, std::vector<uint64_t>* out_blocks) const;
 	bool Available(uint64_t search_start, uint64_t search_end, size_t alignment,
 	               uint64_t* phys_addr_out, uint64_t* size_out);
 	bool Release(uint64_t start, size_t len);
@@ -2375,6 +2378,105 @@ bool PhysicalMemory::TestAutomaticIndexConsistent() {
 }
 #endif
 
+void PhysicalMemory::CollectDemotableDirectBlocks(uint64_t block_size, bool (*is_resident)(uint64_t),
+                                                  const std::pair<uint64_t, uint64_t>* owned_ranges,
+                                                  size_t owned_count,
+                                                  std::vector<uint64_t>* out_blocks) const {
+	out_blocks->clear();
+	if (block_size == 0 || is_resident == nullptr || owned_ranges == nullptr || owned_count == 0) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> intervals;
+	intervals.reserve(owned_count);
+	for (size_t i = 0; i < owned_count; ++i) {
+		const uint64_t start = owned_ranges[i].first;
+		const uint64_t size  = owned_ranges[i].second;
+		if (size == 0 || UINT64_MAX - start < size) {
+			continue;
+		}
+		intervals.emplace_back(start, start + size);
+	}
+	if (intervals.empty()) {
+		return;
+	}
+	std::sort(intervals.begin(), intervals.end());
+	std::vector<std::pair<uint64_t, uint64_t>> merged;
+	for (const auto& iv: intervals) {
+		if (merged.empty() || iv.first > merged.back().second) {
+			merged.push_back(iv);
+		} else {
+			merged.back().second = std::max(merged.back().second, iv.second);
+		}
+	}
+
+	const uint64_t total_size = Size();
+	const uint64_t max_blocks = (total_size + block_size - 1) / block_size;
+	auto           is_covered = [&](uint64_t s, uint64_t e) {
+		for (const auto& [os, oe]: merged) {
+			if (os <= s && oe >= e) {
+				return true;
+			}
+		}
+		return false;
+	};
+	auto block_eligible = [&](uint64_t b) {
+		if (b >= max_blocks || !is_resident(b)) {
+			return false;
+		}
+		const uint64_t b_start = b * block_size;
+		const uint64_t b_end   = std::min(total_size, b_start + block_size);
+		if (b_start >= b_end) {
+			return false;
+		}
+		bool any_owned = false;
+		auto it        = m_physical.upper_bound(b_start);
+		if (it != m_physical.begin()) {
+			--it;
+		}
+		for (; it != m_physical.end() && it->second.start_addr < b_end; ++it) {
+			const uint64_t s = std::max(b_start, it->second.start_addr);
+			const uint64_t e = std::min(b_end, it->second.start_addr + it->second.size);
+			if (s >= e) {
+				continue;
+			}
+			if (it->second.kind != AllocationKind::Direct || !is_covered(s, e)) {
+				return false;
+			}
+			any_owned = true;
+		}
+		if (!any_owned) {
+			return false;
+		}
+		auto seg = m_mapped_refs.upper_bound(b_start);
+		if (seg != m_mapped_refs.begin()) {
+			--seg;
+		}
+		for (; seg != m_mapped_refs.end() && seg->first < b_end; ++seg) {
+			const auto     next    = std::next(seg);
+			const uint64_t seg_end = next != m_mapped_refs.end() ? next->first : UINT64_MAX;
+			if (seg_end > b_start && seg->second != 0) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	uint64_t last_checked = UINT64_MAX;
+	for (const auto& [os, oe]: merged) {
+		const uint64_t first_b = os / block_size;
+		const uint64_t last_b  = (oe - 1) / block_size;
+		for (uint64_t b = first_b; b <= last_b; ++b) {
+			if (last_checked != UINT64_MAX && b <= last_checked) {
+				continue;
+			}
+			last_checked = b;
+			if (block_eligible(b)) {
+				out_blocks->push_back(b);
+			}
+		}
+	}
+}
+
 void PhysicalMemory::CollectDemotableAutomaticBlocks(uint64_t block_size,
                                                      bool (*is_resident)(uint64_t),
                                                      uint64_t now_ms, uint64_t cooldown_ms,
@@ -3296,6 +3398,52 @@ static void MaybeDemoteUnusedAutomaticBlocks(bool urgent = false) {
 	}
 #else
 	(void)urgent;
+#endif
+}
+
+// (dmorazasanchez PSSR route) Returns the scratch blocks a PSSR context released (gtaPssrInstall.h, basePssr.h).
+void DemoteUnusedAutomaticBlocks(bool urgent) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	MaybeDemoteUnusedAutomaticBlocks(urgent);
+}
+
+size_t DemoteUnmappedDirectBlocks(const std::pair<uint64_t, uint64_t>* ranges, size_t count) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_PSSR_DEMOTE_SCRATCH");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (!enabled || ranges == nullptr || count == 0) {
+		return 0;
+	}
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	auto*                                 gem = GetGemBacking();
+	if (gem == nullptr || g_physical_memory == nullptr) {
+		return 0;
+	}
+	const uint64_t        block_size = Libs::Graphics::NativeGpu::GemBacking::BlockSize();
+	std::vector<uint64_t> demote_blocks;
+	{
+		std::shared_lock state(g_memory_state_mutex);
+		g_physical_memory->CollectDemotableDirectBlocks(
+		    block_size,
+		    [](uint64_t idx) {
+			    auto* g = GetGemBacking();
+			    return g != nullptr && g->IsBlockResident(idx);
+		    },
+		    ranges, count, &demote_blocks);
+	}
+	size_t demoted_bytes = 0;
+	for (const uint64_t block_idx: demote_blocks) {
+		if (gem->DemoteBlockIfUnused(block_idx)) {
+			demoted_bytes += static_cast<size_t>(block_size);
+		}
+	}
+	return demoted_bytes;
+#else
+	(void)ranges;
+	(void)count;
+	return 0;
 #endif
 }
 
@@ -4260,6 +4408,14 @@ void TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms, 
 	g_physical_memory->CollectDemotableAutomaticBlocks(AutomaticBlockSize(), IsAutomaticBlockResident,
 	                                                   now_ms, cooldown_ms, keep_spare, max_demote,
 	                                                   out_blocks);
+}
+
+void TestCollectDemotableDirectBlocks(const std::pair<uint64_t, uint64_t>* ranges, size_t count,
+                                      std::vector<uint64_t>* out_blocks) {
+	std::lock_guard lock(g_memory_operation_mutex);
+	std::shared_lock state(g_memory_state_mutex);
+	g_physical_memory->CollectDemotableDirectBlocks(AutomaticBlockSize(), IsAutomaticBlockResident,
+	                                                ranges, count, out_blocks);
 }
 
 // KYTY_AMM_FAST_RESERVE: three private pools driven through the same random sequence of reserves, restores (whole

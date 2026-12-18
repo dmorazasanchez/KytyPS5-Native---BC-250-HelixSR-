@@ -5,6 +5,12 @@
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
+#include "kernel/memory.h"
+#include "loader/gtaPssr.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +50,9 @@ constexpr int      UNSUPPORTED_OUTPUT_SIZE   = static_cast<int>(0x8a810013u);
 constexpr int      INVALID_SHARED_RESOURCES  = static_cast<int>(0x8a810014u);
 constexpr int      TOO_MANY_SHARED_RESOURCES = static_cast<int>(0x8a810015u);
 constexpr uint64_t MEMORY_BLOCK_SIZE         = 0x200000;
-constexpr uint32_t PACKET_DWORDS             = 1 + Pssr::RequestDwords;
+// The R_PSSR packet: header and Request (version 1), and the Extension when the space holds it (version 2, pssr.h).
+constexpr uint32_t PACKET_DWORDS             = 1 + Pssr::PacketBodyV1;
+constexpr uint32_t PACKET_DWORDS_V2          = 1 + Pssr::PacketBodyV2;
 
 struct MemoryRequirements {
 	uint64_t block_size;
@@ -158,6 +166,68 @@ void CopyDescriptor(uint32_t (&out)[8], const uint32_t* descriptor) {
 	}
 }
 
+Graphics::ShaderTextureResource Descriptor(const uint32_t (&words)[8]) {
+	Graphics::ShaderTextureResource t;
+	std::memcpy(t.fields, words, sizeof(t.fields));
+	return t;
+}
+
+bool IsNull(const uint32_t (&words)[8]) {
+	return Descriptor(words).IsNull();
+}
+
+// A present optional input that may be used: a 2D image (any tiling, depth included) whose selected level holds
+// the render rectangle (`rect` false: any size, e.g. a 1x1 exposure).
+bool Usable(const uint32_t (&words)[8], const Pssr::Request& request, bool rect) {
+	namespace Gpu = Graphics::Prospero;
+	const auto t  = Descriptor(words);
+	if (t.IsNull() || (t.Type() != Gpu::ImageType::kColor2D && t.Type() != Gpu::ImageType::kColor2DArray) ||
+	    t.BaseLevel() > t.LastLevel()) {
+		return false;
+	}
+	const uint64_t width  = std::max(1u, (t.Width5() + 1u) >> t.BaseLevel());
+	const uint64_t height = std::max(1u, (t.Height5() + 1u) >> t.BaseLevel());
+	return !rect || (uint64_t {request.x} + request.width <= width && uint64_t {request.y} + request.height <= height);
+}
+
+// What both libraries record about the inputs the Request carries, and about each optional one, into `ext`
+// (whose descriptors are filled). Returns the flags with kSpatialOnly added for a non-finite jitter or motion scale.
+uint32_t CheckInputs(const Pssr::Request& request, Pssr::Extension& ext, uint32_t flags) {
+	const uint64_t output = Descriptor(request.output).Base40();
+	const auto     note   = [&](const uint32_t (&words)[8], bool rect, uint32_t invalid, uint32_t present) {
+		if (IsNull(words)) {
+			return;
+		}
+		ext.present |= present;
+		if (!Usable(words, request, rect)) {
+			ext.issues |= invalid;
+		}
+		if (Descriptor(words).Base40() == output) {
+			ext.issues |= Pssr::kInputAliasesOutput | invalid;
+		}
+	};
+	note(request.depth, true, Pssr::kDepthInvalid, 0);
+	note(request.motion, true, Pssr::kMotionInvalid, 0);
+	note(request.exposure, false, Pssr::kExposureInvalid, 0);
+	note(ext.previous_depth, true, Pssr::kPreviousDepthInvalid, Pssr::kHasPreviousDepth);
+	note(ext.particle_mask, true, Pssr::kParticleMaskInvalid, Pssr::kHasParticleMask);
+	if (!Pssr::Finite2(request.jitter)) {
+		ext.issues |= Pssr::kNonFiniteJitter;
+		flags |= Pssr::kSpatialOnly;
+	}
+	if (!Pssr::Finite2(request.motion_scale)) {
+		ext.issues |= Pssr::kNonFiniteMotionScale;
+		flags |= Pssr::kSpatialOnly;
+	}
+	if (!Pssr::Finite2(ext.motion_offset)) {
+		ext.issues |= Pssr::kNonFiniteMotionOffset;
+	}
+	if (ext.motion_offset[0] != 0.0f || ext.motion_offset[1] != 0.0f) {
+		ext.present |= Pssr::kHasMotionOffset;
+	}
+	return flags;
+}
+
 // Both dispatch parameter structs name their common fields alike.
 template <typename Parameters>
 Pssr::Request MakeRequest(const void* context, const Parameters& params, uint32_t flags,
@@ -185,10 +255,27 @@ Pssr::Request MakeRequest(const void* context, const Parameters& params, uint32_
 	return request;
 }
 
-void WritePacket(const CommandSpace& space, const Pssr::Request& request) {
+// Version 2 when the space holds the Extension, else version 1 (a caller that reserved the older packet size).
+void WritePacket(const CommandSpace& space, const Pssr::Request& request, const Pssr::Extension& ext) {
 	space.cmd[0] = KYTY_PM4(space.dwords, Pm4::IT_NOP, Pm4::R_PSSR);
 	std::memcpy(space.cmd + 1, &request, sizeof(request));
-	std::memset(space.cmd + PACKET_DWORDS, 0, (space.dwords - PACKET_DWORDS) * sizeof(uint32_t));
+	uint32_t used = PACKET_DWORDS;
+	if (space.dwords >= PACKET_DWORDS_V2) {
+		std::memcpy(space.cmd + PACKET_DWORDS, &ext, sizeof(ext));
+		used = PACKET_DWORDS_V2;
+	}
+	std::memset(space.cmd + used, 0, (space.dwords - used) * sizeof(uint32_t));
+}
+
+Pssr::Extension NewExtension(Pssr::Source source, uint32_t title_flags, uint32_t width, uint32_t height) {
+	Pssr::Extension ext {};
+	ext.magic          = Pssr::ExtensionMagic;
+	ext.dwords         = Pssr::ExtensionDwords;
+	ext.source         = static_cast<uint32_t>(source);
+	ext.title_flags    = title_flags;
+	ext.context_width  = width;
+	ext.context_height = height;
+	return ext;
 }
 
 int KYTY_SYSV_ABI Initialize() {
@@ -342,12 +429,12 @@ int KYTY_SYSV_ABI GetPacketSize(const void* context, uint32_t* out_size) {
 	if (out_size == nullptr) {
 		return ARGUMENT_NULL;
 	}
-	*out_size = PACKET_DWORDS;
+	*out_size = PACKET_DWORDS_V2;
 	return OK;
 }
 
-int KYTY_SYSV_ABI Dispatch(const void* context, const CommandSpace* space,
-                           const DispatchParameters* params) {
+int DispatchFrom(Pssr::Source source, const void* context, const CommandSpace* space,
+                 const DispatchParameters* params) {
 	std::lock_guard lock(g_mutex);
 	if (const int error = CheckContext(context); error != OK) {
 		return error;
@@ -403,15 +490,42 @@ int KYTY_SYSV_ABI Dispatch(const void* context, const CommandSpace* space,
 	    (params->motion_gamma != 0.0f && params->motion_gamma != 1.0f)) {
 		flags |= Pssr::kSpatialOnly;
 	}
-	WritePacket(*space, MakeRequest(context, *params, flags,
-	                                params->pre_exposure == 0.0f ? 1.0f : params->pre_exposure));
+	auto ext = NewExtension(source, params->flags, record.width, record.height);
+	CopyDescriptor(ext.previous_depth, params->previous_depth);
+	ext.motion_offset[0] = params->motion_offset[0];
+	ext.motion_offset[1] = params->motion_offset[1];
+	ext.motion_gamma     = params->motion_gamma;
+	if (params->vr_lookup != nullptr) {
+		ext.present |= Pssr::kHasVrLookup;
+	}
+	if (params->motion_gamma != 0.0f && params->motion_gamma != 1.0f) {
+		ext.present |= Pssr::kHasMotionGamma;
+	}
+	if (!std::isfinite(params->motion_gamma)) {
+		ext.issues |= Pssr::kNonFiniteMotionGamma;
+	}
+	float pre_exposure = params->pre_exposure == 0.0f ? 1.0f : params->pre_exposure;
+	if (!std::isfinite(pre_exposure)) {
+		// (it scales the history: a temporal upscaler cannot take it; the spatial path ignores it)
+		ext.issues |= Pssr::kNonFinitePreExposure;
+		flags |= Pssr::kSpatialOnly;
+		pre_exposure = 1.0f;
+	}
+	auto request  = MakeRequest(context, *params, flags, pre_exposure);
+	request.flags = CheckInputs(request, ext, request.flags);
+	WritePacket(*space, request, ext);
 	return OK;
+}
+
+int KYTY_SYSV_ABI Dispatch(const void* context, const CommandSpace* space,
+                           const DispatchParameters* params) {
+	return DispatchFrom(Pssr::Source::Psml, context, space, params);
 }
 
 int KYTY_SYSV_ABI LegacyDispatch(const void* context, const CommandSpace* space,
                                  const LegacyDispatchParameters* legacy) {
 	if (legacy == nullptr) {
-		return Dispatch(context, space, nullptr);
+		return DispatchFrom(Pssr::Source::PsmlLegacy, context, space, nullptr);
 	}
 	DispatchParameters params {};
 	auto*              bytes = reinterpret_cast<uint8_t*>(&params);
@@ -419,7 +533,7 @@ int KYTY_SYSV_ABI LegacyDispatch(const void* context, const CommandSpace* space,
 	std::memcpy(bytes + offsetof(DispatchParameters, jitter), legacy->motion,
 	            sizeof(legacy->motion));
 	params.flags = legacy->flags & (REVERSE_DEPTH | PASS_THROUGH);
-	return Dispatch(context, space, &params);
+	return DispatchFrom(Pssr::Source::PsmlLegacy, context, space, &params);
 }
 
 int KYTY_SYSV_ABI GetMipmapBias(const void* context, float* bias, uint32_t width, uint32_t height) {
@@ -507,20 +621,33 @@ struct DispatchParameters {
 	uint8_t         encoding; // 0 is linear
 	uint8_t         particle_bits;
 	uint32_t        flags;
+	float           sharpness; // (tools/upscaler-scan PSML_ABIS: +0x6c; inside the struct's 0x70 bytes either way)
 };
 static_assert(offsetof(DispatchParameters, x) == 0x34);
 static_assert(offsetof(DispatchParameters, flags) == 0x68);
+static_assert(offsetof(DispatchParameters, sharpness) == 0x6c && sizeof(DispatchParameters) == 0x70);
 
 struct Context {
 	bool     used;
 	uint32_t width;
 	uint32_t height;
 	bool     dispatched;
+	uint32_t color_space;
+	uint32_t generation;
 };
 
+namespace Base = Loader::GtaPssr;
+uint32_t dispatch_serial = 0;
+uint64_t shared_start = 0;
 bool    g_initialized = false;
 bool    g_shared      = false;
 Context g_contexts[4] {};
+uint32_t g_generation = 0;
+
+bool Active(const Context* context) {
+	for (const auto& c: g_contexts) if (context == &c) return c.used;
+	return false;
+}
 
 int CheckSharedParameters(const void* out, const SharedParameters* params) {
 	if (out == nullptr || params == nullptr) {
@@ -529,6 +656,7 @@ int CheckSharedParameters(const void* out, const SharedParameters* params) {
 	if (params->memory.profile != 0) {
 		return INVALID_PROFILE;
 	}
+	if (Base::Enabled() && (params->max_width != 3840 || params->max_height != 2160)) return INVALID_PARAMETER;
 	return params->max_width < 960 || params->max_width > 7680 || params->max_height < 540 ||
 	               params->max_height > 4320
 	           ? INVALID_PARAMETER
@@ -542,7 +670,8 @@ int CheckContextParameters(const void* out, const ContextParameters* params) {
 	if (params->profile != 0) {
 		return INVALID_PROFILE;
 	}
-	if (params->shared == nullptr) {
+	if (Base::Enabled() && (params->width != 3840 || params->height != 2160)) return INVALID_PARAMETER;
+	if (params->shared == nullptr || (Base::Enabled() && (!g_shared || params->shared != &g_shared))) {
 		return INVALID_SHARED_RESOURCES;
 	}
 	return params->reserved != 0 || params->width == 0 || params->height == 0 ||
@@ -559,7 +688,7 @@ uint64_t ContextBlockCount(const ContextParameters& params) {
 
 int CheckDispatch(const Context* context, const CommandSpace* space,
                   const DispatchParameters* params) {
-	if (context == nullptr) {
+	if (!Active(context)) {
 		return INVALID_CONTEXT;
 	}
 	if (params == nullptr) {
@@ -596,8 +725,8 @@ int CheckDispatch(const Context* context, const CommandSpace* space,
 		return TEXTURE_NULL;
 	}
 	std::memcpy(color.fields, params->color, sizeof(color.fields));
-	if (!is_valid(color) || params->x + params->width > color.Width5() + 1u ||
-	    params->y + params->height > color.Height5() + 1u) {
+	if (!is_valid(color) || params->x > color.Width5() || params->width > color.Width5() + 1u - params->x ||
+	    params->y > color.Height5() || params->height > color.Height5() + 1u - params->y) {
 		return INVALID_TEXTURE;
 	}
 	return space->dwords < PACKET_DWORDS ? COMMAND_BUFFER_CORRUPTED : OK;
@@ -608,7 +737,7 @@ int KYTY_SYSV_ABI Initialize() {
 	if (g_initialized) {
 		return ALREADY_INITIALIZED;
 	}
-	if (!Loader::SystemContentIsTrinityMode()) {
+	if (!Loader::SystemContentIsTrinityMode() && !Base::Check(Base::Stage::Initialize)) {
 		return NOT_AVAILABLE;
 	}
 	g_initialized = true;
@@ -641,15 +770,28 @@ int KYTY_SYSV_ABI CreateSharedResources(void** out, const SharedParameters* para
 	if (params->reserved != 0 || params->memory.block_count != SHARED_BLOCK_COUNT) {
 		return INVALID_PARAMETER;
 	}
+	if (Base::Enabled()) {
+		const auto& mem = params->memory;
+		if (!Base::Contiguous(mem.blocks, mem.block_count, SHARED_BLOCK_COUNT, Libs::LibKernel::Memory::KernelGetDirectMemorySize()) ||
+		    !Base::Check(Base::Stage::Shared, mem.blocks[0].offset, mem.block_count * MEMORY_BLOCK_SIZE)) {
+			std::fprintf(stderr, "[pssr-base] refused shared allocation\n");
+			return INVALID_SHARED_RESOURCES;
+		}
+		shared_start = mem.blocks[0].offset;
+	}
 	g_shared = true;
 	*out     = &g_shared;
 	return OK;
 }
 
-int KYTY_SYSV_ABI ReleaseSharedResources(void* /*resources*/) {
+int KYTY_SYSV_ABI ReleaseSharedResources(void* resources) {
 	std::lock_guard lock(g_mutex);
 	if (!g_initialized) {
 		return NOT_INITIALIZED;
+	}
+	if (Base::Enabled()) {
+		if (!g_shared || resources != &g_shared || std::ranges::any_of(g_contexts, &Context::used)) return INVALID_SHARED_RESOURCES;
+		Base::Check(Base::Stage::ReleaseShared);
 	}
 	g_shared = false;
 	return OK;
@@ -682,7 +824,17 @@ int KYTY_SYSV_ABI CreateContext(Context** out, const ContextParameters* params) 
 	if (params->block_count != ContextBlockCount(*params)) {
 		return INVALID_PARAMETER;
 	}
-	*slot = {true, params->width, params->height};
+	if (Base::Enabled()) {
+		// The counts are this HLE's own answers (GetSharedRequirements / GetContextRequirements); GTA VI's are 123 and 32.
+		if (!Base::Contiguous(params->blocks, params->block_count, ContextBlockCount(*params), Libs::LibKernel::Memory::KernelGetDirectMemorySize()) ||
+		    std::ranges::any_of(g_contexts, &Context::used)) return INVALID_PARAMETER;
+		const auto start = params->blocks[0].offset;
+		const auto bytes = params->block_count * MEMORY_BLOCK_SIZE;
+		if ((start < shared_start + SHARED_BLOCK_COUNT * MEMORY_BLOCK_SIZE && shared_start < start + bytes) ||
+		    !Base::Check(Base::Stage::Context, start, bytes)) return INVALID_PARAMETER;
+	}
+	if (++g_generation == 0) ++g_generation;
+	*slot = {true, params->width, params->height, false, params->color_space, g_generation};
 	*out  = slot;
 	return OK;
 }
@@ -692,15 +844,19 @@ int KYTY_SYSV_ABI ReleaseContext(Context* context) {
 	if (!g_initialized) {
 		return NOT_INITIALIZED;
 	}
+	if (!Active(context)) return INVALID_CONTEXT;
+	if (Base::Enabled()) Base::Check(Base::Stage::ReleaseContext);
 	context->used = false;
 	return OK;
 }
 
-int KYTY_SYSV_ABI GetDispatchDwords(const Context* /*context*/, uint32_t* out) {
+int KYTY_SYSV_ABI GetDispatchDwords(const Context* context, uint32_t* out) {
 	std::lock_guard lock(g_mutex);
 	if (!g_initialized) {
 		return NOT_INITIALIZED;
 	}
+	if (!out) return ARGUMENT_NULL;
+	if (Base::Enabled() && !Active(context)) return INVALID_CONTEXT;
 	*out = DISPATCH_DWORDS;
 	return OK;
 }
@@ -711,7 +867,9 @@ int KYTY_SYSV_ABI GetDispatchPackets(Context* context, const CommandSpace* space
 	if (!g_initialized) {
 		return NOT_INITIALIZED;
 	}
+	if (!space || !space->cmd) return ARGUMENT_NULL;
 	if (const int error = CheckDispatch(context, space, params); error != OK) {
+		if (Base::Enabled()) std::fprintf(stderr, "[pssr-base] dispatch rejected 0x%x\n", unsigned(error));
 		if (space->dwords != 0) {
 			space->cmd[0] = KYTY_PM4(space->dwords, Pm4::IT_NOP, Pm4::R_ZERO);
 		}
@@ -727,7 +885,70 @@ int KYTY_SYSV_ABI GetDispatchPackets(Context* context, const CommandSpace* space
 	if (!std::exchange(context->dispatched, true)) {
 		flags |= Pssr::kReset;
 	}
-	WritePacket(*space, MakeRequest(context, *params, flags, params->pre_exposure));
+	auto ext = NewExtension(Pssr::Source::Mfsr2, params->flags, context->width, context->height);
+	CopyDescriptor(ext.particle_mask, params->particle_mask);
+	ext.motion_offset[0] = params->motion_offset[0];
+	ext.motion_offset[1] = params->motion_offset[1];
+	ext.depth_range[0]   = params->depth_range[0];
+	ext.depth_range[1]   = params->depth_range[1];
+	ext.sharpness        = params->sharpness;
+	ext.particle_bits    = params->particle_bits;
+	ext.encoding         = params->encoding;
+	ext.color_space      = context->color_space;
+	ext.context_generation = context->generation;
+	ext.present |= Pssr::kHasColorSpace;
+	if (ext.depth_range[0] != 0.0f || ext.depth_range[1] != 0.0f) {
+		ext.present |= Pssr::kHasDepthRange;
+	}
+	if (!Pssr::Finite2(ext.depth_range)) {
+		ext.issues |= Pssr::kNonFiniteDepthRange;
+	}
+	if (ext.sharpness != 0.0f) {
+		ext.present |= Pssr::kHasSharpness;
+	}
+	if (!std::isfinite(ext.sharpness)) {
+		ext.issues |= Pssr::kNonFiniteSharpness;
+	}
+	if (ext.particle_bits != 0) {
+		ext.present |= Pssr::kHasParticleBits;
+	}
+	if (ext.encoding != 0) {
+		ext.present |= Pssr::kHasEncoding;
+	}
+	auto request  = MakeRequest(context, *params, flags, params->pre_exposure);
+	request.flags = CheckInputs(request, ext, request.flags);
+	if (Base::Enabled()) {
+		if (space->dwords != DISPATCH_DWORDS || !g_shared) return COMMAND_BUFFER_CORRUPTED;
+		if (!dispatch_serial && !Base::Check(Base::Stage::Dispatch)) return INVALID_CONTEXT;
+		if (++dispatch_serial == 0) ++dispatch_serial;
+		ext.dispatch_id = dispatch_serial;
+		ext.title_reset = params->reset;
+		static const bool trace_pssr = [] {
+			const auto* opt = std::getenv("KYTY_PSSR_TRACE");
+			return opt && std::strcmp(opt, "1") == 0;
+		}();
+		if (trace_pssr || ext.dispatch_id == 1) {
+			const auto shape = [](const uint32_t (&words)[8]) {
+				const auto t = Descriptor(words);
+				char b[128];
+				if (t.IsNull()) return std::string("null");
+				std::snprintf(b, sizeof(b), "[%u,%u,%u,%u,%u,%u]", t.Width5() + 1u, t.Height5() + 1u,
+				              unsigned(t.Format()), unsigned(t.TileMode()), unsigned(t.MetaCompress()), t.DstSelXYZW());
+				return std::string(b);
+			};
+			std::fprintf(stderr, R"({"event":"mfsr2_dispatch","source":%u,"generation":%u,"rect":[%u,%u,%u,%u],)"
+			             R"("jitter":[%.9g,%.9g],"mv":[%.9g,%.9g],"offset":[%.9g,%.9g],"pre":%.9g,"range":[%.9g,%.9g],)"
+			             R"("reset":%u,"flags":%u,"space":%u,"issues":%u,"encoding":%u,"sharpness":%.9g,"bits":%u,)"
+			             R"("out":%s,"color":%s,"depth":%s,"motion":%s,"exposure":%s,"particle":%s})" "\n",
+			             ext.dispatch_id, ext.context_generation, request.x, request.y, request.width, request.height,
+			             request.jitter[0], request.jitter[1], request.motion_scale[0], request.motion_scale[1],
+			             ext.motion_offset[0], ext.motion_offset[1], request.pre_exposure, ext.depth_range[0], ext.depth_range[1],
+			             ext.title_reset, ext.title_flags, ext.color_space, ext.issues, ext.encoding, ext.sharpness, ext.particle_bits,
+			             shape(request.output).c_str(), shape(request.input).c_str(), shape(request.depth).c_str(),
+			             shape(request.motion).c_str(), shape(request.exposure).c_str(), shape(ext.particle_mask).c_str());
+		}
+	}
+	WritePacket(*space, request, ext);
 	return OK;
 }
 

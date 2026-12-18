@@ -941,23 +941,16 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 
 	// Read-only mounts never write, so only writable ones need the private copy.
 	const bool writable    = create || create2 || (mount->mount_mode & 2u) != 0;
-	bool       transaction = writable && g_transaction_resources.contains(mount->resource) &&
+	const bool transaction = writable && g_transaction_resources.contains(mount->resource) &&
 	                         !is_memory_dir_name(dir_name);
 	auto       target      = mount_dir;
 	if (transaction) {
 		target = transaction_stage(mount_dir, mount->resource);
 		std::error_code error;
 		std::filesystem::remove_all(target, error);
-		error.clear();
-		const bool staged = exists ? copy_directory(mount_dir, target) == OK
-		                           : (std::filesystem::create_directories(target, error), !error);
-		if (!staged) {
-			// (bc250) No private copy: the save is written in place, outside the transaction, never refused.
+		if (exists && copy_directory(mount_dir, target) != OK) {
 			remove_transaction_stage(target);
-			std::fprintf(stderr, "SaveData: no private copy of %s; it is written in place, outside the transaction\n",
-			             mount_dir.string().c_str());
-			transaction = false;
-			target      = mount_dir;
+			return SAVE_DATA_ERROR_INTERNAL;
 		}
 	}
 	const auto discard = [&] {
@@ -1338,21 +1331,20 @@ int KYTY_SYSV_ABI SaveDataCancel(int32_t resource) {
 		}
 		const auto      stage = g_mount_slots.Directory(slot);
 		std::error_code error;
-		if (!std::filesystem::exists(mount->directory, error)) {
-			// A save only this transaction made: it stays made (sce_sys), its files go.
-			for (const auto& entry: std::filesystem::directory_iterator(stage, error)) {
-				if (entry.path().filename() != "sce_sys") {
-					std::error_code ignored;
-					std::filesystem::remove_all(entry.path(), ignored);
-				}
+		const bool exists = std::filesystem::exists(mount->directory, error);
+		mount->restore_failed = true;
+		if (!error && !exists) {
+			// A new transaction has no published save; retain only its original metadata.
+			for (std::filesystem::directory_iterator it(stage, error), end; !error && it != end; it.increment(error)) {
+				if (it->path().filename() != "sce_sys") std::filesystem::remove_all(it->path(), error);
 			}
-		} else {
+			mount->restore_failed = bool(error);
+		} else if (!error) {
 			std::filesystem::remove_all(stage, error);
-			if (copy_directory(mount->directory, stage) != OK) {
-				std::filesystem::create_directories(stage, error); // (the mount stays usable, but it is not prepared again)
-				mount->restore_failed = true;
-			} else {
+			if (!error && copy_directory(mount->directory, stage) == OK) {
 				mount->restore_failed = false;
+			} else {
+				std::filesystem::create_directories(stage, error);
 			}
 		}
 		mount->prepared = false;

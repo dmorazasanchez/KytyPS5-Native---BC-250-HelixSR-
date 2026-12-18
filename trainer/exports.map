@@ -1,0 +1,4 @@
+{
+ global: kk_action_abi; kk_action_request; kk_action_result; kk_action_state; kk_probe_install; kk_probe_status;
+ local: *;
+};

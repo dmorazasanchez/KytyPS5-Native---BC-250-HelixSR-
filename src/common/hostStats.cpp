@@ -26,12 +26,16 @@
 #else
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -577,31 +581,256 @@ void SamplePlatform(PlatformState& state, HostStats& stats, Counters& now) {
 		}
 	}
 
-	// Temperatures, clock and power from the hwmon nodes of the CPU (k10temp) and the GPU (amdgpu).
+	// Truthful BC-250 / Linux cpufreq, DRM VRAM/GTT, hwmon (k10temp, bc250_vrm, nct6686, sanitized amdgpu), and zswap.
 	{
-		std::error_code error;
-		for (std::filesystem::directory_iterator it("/sys/class/hwmon", error), end; !error && it != end;
-		     it.increment(error)) {
-			std::string   name;
-			std::ifstream name_file(it->path() / "name");
-			name_file >> name;
-			const auto number = [&](const char* file, double divisor) -> std::optional<double> {
-				std::ifstream node(it->path() / file);
-				double        value = 0.0;
-				if (node >> value) {
-					return value / divisor;
+		const auto read_trim = [](const std::filesystem::path& p) -> std::string {
+			std::ifstream f(p);
+			if (!f) return {};
+			std::string s;
+			std::getline(f, s);
+			while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t'))
+				s.pop_back();
+			return s;
+		};
+		const auto read_u64 = [](const std::filesystem::path& p) -> std::optional<uint64_t> {
+			std::ifstream f(p);
+			uint64_t      v = 0;
+			if (f >> v) return v;
+			return std::nullopt;
+		};
+		const auto read_double = [](const std::filesystem::path& p, double div) -> std::optional<double> {
+			std::ifstream f(p);
+			double        v = 0.0;
+			if (f >> v) return v / div;
+			return std::nullopt;
+		};
+
+		// Discover static sysfs topology once so 1 Hz overlay sampling never re-walks /sys trees
+		// or pounds Cyan Skillfish SMU sysfs nodes (pp_od_clk_voltage / pp_dpm_sclk / freq1_input).
+		struct SysfsCache {
+			std::vector<std::filesystem::path> cpu_dirs;
+			std::filesystem::path              drm_dev;
+			bool                               is_bc250           = false;
+			bool                               gov_fix_freq_false = false;
+			std::optional<uint32_t>            gpu_od_min_mhz;
+			std::optional<uint32_t>            gpu_od_max_mhz;
+			std::filesystem::path              hw_k10temp;
+			std::filesystem::path              hw_bc250_vrm;
+			std::filesystem::path              hw_amdgpu;
+			std::filesystem::path              hw_fan_input;
+			std::string                        hw_fan_name;
+		};
+		static const SysfsCache cache = [&]() {
+			SysfsCache      c;
+			std::error_code ec;
+			for (std::filesystem::directory_iterator it("/sys/devices/system/cpu", ec), end; !ec && it != end;
+			     it.increment(ec)) {
+				const auto name = it->path().filename().string();
+				if (name.size() > 3 && name.rfind("cpu", 0) == 0 && name[3] >= '0' && name[3] <= '9') {
+					c.cpu_dirs.push_back(it->path());
 				}
-				return std::nullopt;
-			};
-			if (name == "k10temp") {
-				stats.cpu_temp_c = number("temp1_input", 1000.0);
-			} else if (name == "amdgpu") {
-				stats.gpu_temp_c   = number("temp1_input", 1000.0);
-				stats.gpu_power_w  = number("power1_average", 1e6);
-				stats.gpu_clock_mhz = number("freq1_input", 1e6);
+			}
+			for (std::filesystem::directory_iterator it("/sys/class/drm", ec), end; !ec && it != end; it.increment(ec)) {
+				const auto cname = it->path().filename().string();
+				if (cname.rfind("card", 0) != 0 || cname.find('-') != std::string::npos) continue;
+				const auto dev = it->path() / "device";
+				if (read_trim(dev / "vendor") != "0x1002") continue;
+				const auto did = read_trim(dev / "device");
+				c.drm_dev      = dev;
+				c.is_bc250     = (did == "0x13fe" || did == "0x13f9" || did == "0x13da");
+				std::ifstream od(dev / "pp_od_clk_voltage");
+				std::string   line;
+				while (std::getline(od, line)) {
+					unsigned mn = 0, mx = 0;
+					if (std::sscanf(line.c_str(), "SCLK: %uMhz %uMhz", &mn, &mx) == 2 && mn > 0 && mx >= mn) {
+						c.gpu_od_min_mhz = mn;
+						c.gpu_od_max_mhz = mx;
+					}
+				}
+				if (c.is_bc250) break;
+			}
+			if (c.is_bc250) {
+				for (const char* cfg:
+				     {"/etc/cyan-skillfish-governor-smu/config.toml", "/etc/cyan-skillfish-governor/config.toml"}) {
+					std::ifstream f(cfg);
+					if (!f) continue;
+					std::string l;
+					while (std::getline(f, l)) {
+						if (l.find("fix-freq") != std::string::npos && l.find("false") != std::string::npos) {
+							c.gov_fix_freq_false = true;
+							break;
+						}
+					}
+					break;
+				}
+			}
+			for (std::filesystem::directory_iterator it("/sys/class/hwmon", ec), end; !ec && it != end;
+			     it.increment(ec)) {
+				const auto name = read_trim(it->path() / "name");
+				if (name == "k10temp" && c.hw_k10temp.empty()) {
+					c.hw_k10temp = it->path();
+				} else if (name == "bc250_vrm" && c.hw_bc250_vrm.empty()) {
+					c.hw_bc250_vrm = it->path();
+				} else if (name == "amdgpu" && c.hw_amdgpu.empty()) {
+					c.hw_amdgpu = it->path();
+				} else if (c.hw_fan_input.empty()) {
+					for (int i = 1; i <= 8; i++) {
+						const auto fp = it->path() / ("fan" + std::to_string(i) + "_input");
+						if (const auto rpm = read_u64(fp); rpm && *rpm > 0) {
+							c.hw_fan_input = fp;
+							c.hw_fan_name  = read_trim(it->path() / ("fan" + std::to_string(i) + "_label"));
+							if (c.hw_fan_name.empty()) c.hw_fan_name = name + " fan" + std::to_string(i);
+							break;
+						}
+					}
+				}
+			}
+			return c;
+		}();
+
+		// 1. CPU actual clocks vs requested limits & throttle counters
+		double   sum_mhz = 0.0;
+		double   min_mhz = 1e9;
+		double   max_mhz = 0.0;
+		uint32_t clk_n   = 0;
+		uint64_t thr_sum = 0;
+		bool     has_thr = false;
+		for (const auto& cpu_dir: cache.cpu_dirs) {
+			const auto cf = cpu_dir / "cpufreq";
+			if (stats.cpu_governor.empty()) {
+				stats.cpu_governor = read_trim(cf / "scaling_governor");
+			}
+			auto cur = read_double(cf / "scaling_cur_freq", 1000.0);
+			if (!cur) cur = read_double(cf / "cpuinfo_cur_freq", 1000.0);
+			if (cur && *cur > 0.0) {
+				sum_mhz += *cur;
+				min_mhz = std::min(min_mhz, *cur);
+				max_mhz = std::max(max_mhz, *cur);
+				clk_n++;
+			}
+			if (!stats.cpu_limit_min_mhz) {
+				if (const auto mn = read_double(cf / "scaling_min_freq", 1000.0); mn && *mn > 0.0) {
+					stats.cpu_limit_min_mhz = *mn;
+				}
+			}
+			if (!stats.cpu_limit_max_mhz) {
+				if (const auto mx = read_double(cf / "scaling_max_freq", 1000.0); mx && *mx > 0.0) {
+					stats.cpu_limit_max_mhz = *mx;
+				}
+			}
+			if (!stats.cpu_bios_limit_mhz) {
+				if (const auto bl = read_double(cf / "bios_limit", 1000.0); bl && *bl > 0.0) {
+					stats.cpu_bios_limit_mhz = *bl;
+				}
+			}
+			if (const auto ctc = read_u64(cpu_dir / "thermal_throttle" / "core_throttle_count")) {
+				thr_sum += *ctc;
+				has_thr = true;
 			}
 		}
+		if (clk_n > 0) {
+			stats.cpu_clock_avg_mhz = sum_mhz / static_cast<double>(clk_n);
+			stats.cpu_clock_min_mhz = min_mhz;
+			stats.cpu_clock_max_mhz = max_mhz;
+		}
+		if (has_thr) stats.cpu_throttle_events = thr_sum;
+
+		// 2. DRM card VRAM/GTT & cached OD_RANGE (skip raw SMU pp_dpm_sclk on BC-250 fix-freq=false)
+		const bool skip_bc250_smu = cache.is_bc250 && cache.gov_fix_freq_false;
+		uint32_t   dpm_star_mhz   = 0;
+		if (!cache.drm_dev.empty()) {
+			stats.vram_used      = read_u64(cache.drm_dev / "mem_info_vram_used");
+			stats.vram_total     = read_u64(cache.drm_dev / "mem_info_vram_total");
+			stats.gtt_used       = read_u64(cache.drm_dev / "mem_info_gtt_used");
+			stats.gtt_total      = read_u64(cache.drm_dev / "mem_info_gtt_total");
+			stats.gpu_od_min_mhz = cache.gpu_od_min_mhz;
+			stats.gpu_od_max_mhz = cache.gpu_od_max_mhz;
+			if (!skip_bc250_smu) {
+				std::ifstream dpm(cache.drm_dev / "pp_dpm_sclk");
+				std::string   line;
+				while (std::getline(dpm, line)) {
+					if (line.find('*') != std::string::npos) {
+						unsigned idx = 0, mhz = 0;
+						if (std::sscanf(line.c_str(), "%u: %uMhz", &idx, &mhz) == 2) dpm_star_mhz = mhz;
+					}
+				}
+			}
+		}
+		const double gpu_plausible_max = static_cast<double>(stats.gpu_od_max_mhz.value_or(2500)) + 150.0;
+
+		// 3. Cached hwmon sensors (k10temp, bc250_vrm, fan, sanitized amdgpu)
+		if (!cache.hw_k10temp.empty()) {
+			if (const auto t = read_double(cache.hw_k10temp / "temp1_input", 1000.0); t && *t > 1.0 && *t < 140.0) {
+				stats.cpu_temp_c = *t;
+			}
+		}
+		if (!cache.hw_bc250_vrm.empty()) {
+			if (const auto v = read_double(cache.hw_bc250_vrm / "in1_input", 1.0); v && *v > 100.0 && *v < 3000.0)
+				stats.cpu_voltage_mv = *v;
+			if (const auto v = read_double(cache.hw_bc250_vrm / "in2_input", 1.0); v && *v > 100.0 && *v < 3000.0)
+				stats.gpu_voltage_mv = *v;
+			if (const auto p = read_double(cache.hw_bc250_vrm / "power1_input", 1e6); p && *p >= 0.0 && *p <= 300.0)
+				stats.cpu_power_w = *p;
+			if (const auto p = read_double(cache.hw_bc250_vrm / "power2_input", 1e6); p && *p >= 0.0 && *p <= 300.0)
+				stats.gpu_power_w = *p;
+			if (const auto t = read_double(cache.hw_bc250_vrm / "temp1_input", 1000.0); t && *t > 1.0 && *t < 150.0)
+				stats.cpu_vrm_temp_c = *t;
+			if (const auto t = read_double(cache.hw_bc250_vrm / "temp2_input", 1000.0); t && *t > 1.0 && *t < 150.0)
+				stats.gpu_vrm_temp_c = *t;
+		}
+		if (skip_bc250_smu) {
+			// Avoid touching raw Cyan Skillfish SMU hwmon nodes (freq1_input/temp1/power1) which take
+			// the kernel amdgpu SMU lock and log "Unsupported clock type" while returning bogus values.
+			stats.gpu_clock_unreliable = true;
+		} else if (!cache.hw_amdgpu.empty()) {
+			if (const auto t = read_double(cache.hw_amdgpu / "temp1_input", 1000.0); t && *t > 1.0 && *t < 140.0) {
+				stats.gpu_temp_c = *t;
+			}
+			if (!stats.gpu_power_w) {
+				auto p = read_double(cache.hw_amdgpu / "power1_average", 1e6);
+				if (!p) p = read_double(cache.hw_amdgpu / "power1_input", 1e6);
+				if (p && *p > 0.0 && *p <= 260.0) stats.gpu_power_w = *p;
+			}
+			if (const auto clk = read_double(cache.hw_amdgpu / "freq1_input", 1e6)) {
+				if (*clk >= 100.0 && *clk <= gpu_plausible_max && !(cache.is_bc250 && dpm_star_mhz > 3000)) {
+					stats.gpu_clock_mhz = *clk;
+				} else {
+					stats.gpu_clock_unreliable = true;
+				}
+			}
+		}
+		if (!cache.hw_fan_input.empty()) {
+			if (const auto rpm = read_u64(cache.hw_fan_input); rpm && *rpm > 0) {
+				stats.fan_rpm  = static_cast<uint32_t>(*rpm);
+				stats.fan_name = cache.hw_fan_name;
+			}
+		}
+		if (!stats.gpu_temp_c && stats.gpu_vrm_temp_c) {
+			stats.gpu_temp_c = stats.gpu_vrm_temp_c;
+		}
 		stats.gpu_percent = state.gpu.Take();
+
+		// 4. zswap parameters & thermal throttling evidence
+		stats.zswap_enabled  = read_trim("/sys/module/zswap/parameters/enabled");
+		stats.zswap_shrinker = read_trim("/sys/module/zswap/parameters/shrinker_enabled");
+		if (stats.cpu_temp_c) {
+			stats.thermal_pressure = *stats.cpu_temp_c >= 90.0   ? ThermalPressure::Critical
+			                         : *stats.cpu_temp_c >= 82.0 ? ThermalPressure::Heavy
+			                         : *stats.cpu_temp_c >= 72.0 ? ThermalPressure::Moderate
+			                                                     : ThermalPressure::Nominal;
+		}
+		if ((stats.cpu_temp_c && *stats.cpu_temp_c >= 90.0) ||
+		    (stats.gpu_vrm_temp_c && *stats.gpu_vrm_temp_c >= 100.0) ||
+		    (stats.cpu_throttle_events && *stats.cpu_throttle_events > 0) ||
+		    (stats.cpu_bios_limit_mhz && stats.cpu_limit_max_mhz &&
+		     *stats.cpu_bios_limit_mhz + 10.0 < *stats.cpu_limit_max_mhz)) {
+			stats.throttling_active = true;
+			stats.throttling_note   = "Thermal or limit throttling observed";
+		} else if (stats.cpu_temp_c || stats.cpu_throttle_events) {
+			stats.throttling_note = "None observed";
+		} else {
+			stats.throttling_note = "Unavailable";
+		}
 	}
 
 	const auto status         = ReadProcValues("/proc/self/status");
@@ -733,5 +962,175 @@ HostStats HostStatsSampler::Sample() {
 	m_impl->has_last = true;
 	return stats;
 }
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+namespace {
+
+bool RunBusctl(const std::vector<const char*>& argv_in, std::string& stdout_out) {
+	stdout_out.clear();
+	int pipefd[2] {};
+	if (::pipe(pipefd) != 0) return false;
+	const pid_t pid = ::fork();
+	if (pid < 0) {
+		::close(pipefd[0]);
+		::close(pipefd[1]);
+		return false;
+	}
+	if (pid == 0) {
+		::dup2(pipefd[1], STDOUT_FILENO);
+		const int devnull = ::open("/dev/null", O_WRONLY);
+		if (devnull >= 0) {
+			::dup2(devnull, STDERR_FILENO);
+			::close(devnull);
+		}
+		::close(pipefd[0]);
+		::close(pipefd[1]);
+		std::vector<char*> args;
+		args.reserve(argv_in.size() + 1);
+		for (const char* s: argv_in) args.push_back(const_cast<char*>(s));
+		args.push_back(nullptr);
+		::execvp(args[0], args.data());
+		::_exit(127);
+	}
+	::close(pipefd[1]);
+	char buf[256];
+	for (;;) {
+		const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+		if (n <= 0) break;
+		if (stdout_out.size() < 4096) stdout_out.append(buf, static_cast<size_t>(n));
+	}
+	::close(pipefd[0]);
+	int status = 0;
+	::waitpid(pid, &status, 0);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+std::optional<uint32_t> BusctlGetU32(const char* path, const char* iface, const char* prop) {
+	std::string out;
+	if (!RunBusctl({"busctl", "--system", "get-property", "com.cyanskillfish.Governor", path, iface, prop}, out))
+		return std::nullopt;
+	unsigned long v = 0;
+	if (std::sscanf(out.c_str(), "u %lu", &v) == 1) return static_cast<uint32_t>(v);
+	return std::nullopt;
+}
+
+std::optional<bool> BusctlGetBool(const char* path, const char* iface, const char* prop) {
+	std::string out;
+	if (!RunBusctl({"busctl", "--system", "get-property", "com.cyanskillfish.Governor", path, iface, prop}, out))
+		return std::nullopt;
+	if (out.find("true") != std::string::npos) return true;
+	if (out.find("false") != std::string::npos) return false;
+	return std::nullopt;
+}
+
+bool GovernorControlUnlocked() {
+	const char* v = std::getenv("KYTYPS5_GOVERNOR_CONTROL");
+	return v != nullptr && v[0] == '1';
+}
+
+} // namespace
+
+Bc250GovernorState QueryBc250GovernorState() {
+	Bc250GovernorState st;
+	std::string        out;
+	if (RunBusctl({"busctl", "--system", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+	               "org.freedesktop.DBus", "NameHasOwner", "s", "com.cyanskillfish.Governor"},
+	              out) &&
+	    out.find("true") != std::string::npos) {
+		st.available         = true;
+		st.source            = "D-Bus (com.cyanskillfish.Governor)";
+		st.perf_mode         = BusctlGetBool("/com/cyanskillfish/Governor", "com.cyanskillfish.Governor.PerformanceMode", "Enabled");
+		st.temp_throttling_c = BusctlGetU32("/com/cyanskillfish/Governor", "com.cyanskillfish.Governor.PerformanceMode", "TemperatureThrottling");
+		st.temp_recovery_c   = BusctlGetU32("/com/cyanskillfish/Governor", "com.cyanskillfish.Governor.PerformanceMode", "TemperatureRecovery");
+		st.allowed_min_mhz   = BusctlGetU32("/com/cyanskillfish/Governor/Range/Allowed", "com.cyanskillfish.Governor.Range", "Min");
+		st.allowed_max_mhz   = BusctlGetU32("/com/cyanskillfish/Governor/Range/Allowed", "com.cyanskillfish.Governor.Range", "Max");
+		st.initial_min_mhz   = BusctlGetU32("/com/cyanskillfish/Governor/Range/Initial", "com.cyanskillfish.Governor.Range", "Min");
+		st.initial_max_mhz   = BusctlGetU32("/com/cyanskillfish/Governor/Range/Initial", "com.cyanskillfish.Governor.Range", "Max");
+		st.current_min_mhz   = BusctlGetU32("/com/cyanskillfish/Governor/Range/Current", "com.cyanskillfish.Governor.Range", "Min");
+		st.current_max_mhz   = BusctlGetU32("/com/cyanskillfish/Governor/Range/Current", "com.cyanskillfish.Governor.Range", "Max");
+		st.can_control       = GovernorControlUnlocked() && st.allowed_min_mhz && st.allowed_max_mhz;
+		st.note              = st.can_control ? "Bounded controls unlocked" : "Read-only (unlock in Launcher Hardware Centre)";
+		return st;
+	}
+	// Graceful read-only fallback to static config.toml
+	for (const char* path: {"/etc/cyan-skillfish-governor-smu/config.toml", "/etc/cyan-skillfish-governor/config.toml"}) {
+		std::ifstream f(path);
+		if (!f) continue;
+		st.source = "Config only (daemon unreachable)";
+		st.note   = "Read-only config.toml fallback";
+		std::string line, sec;
+		while (std::getline(f, line)) {
+			if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+			const auto a = line.find_first_not_of(" \t\r\n");
+			if (a == std::string::npos) continue;
+			const auto b = line.find_last_not_of(" \t\r\n");
+			line         = line.substr(a, b - a + 1);
+			if (line.size() >= 2 && line.front() == '[' && line.back() == ']') { sec = line; continue; }
+			const auto eq = line.find('=');
+			if (eq == std::string::npos) continue;
+			auto k = line.substr(0, eq);
+			auto v = line.substr(eq + 1);
+			while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+			const auto va = v.find_first_not_of(" \t");
+			if (va == std::string::npos) continue;
+			v = v.substr(va);
+			const uint32_t num = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+			if (sec == "[frequency-range]" && k == "min" && num > 0) { st.allowed_min_mhz = st.initial_min_mhz = num; }
+			else if (sec == "[frequency-range]" && k == "max" && num > 0) { st.allowed_max_mhz = st.initial_max_mhz = num; }
+			else if (sec == "[temperature]" && k == "throttling" && num > 0) { st.temp_throttling_c = num; }
+			else if (sec == "[temperature]" && k == "throttling_recovery" && num > 0) { st.temp_recovery_c = num; }
+		}
+		return st;
+	}
+	st.note = "cyan-skillfish-governor not detected";
+	return st;
+}
+
+bool SetBc250GovernorPerfMode(bool enabled, std::string* message) {
+	if (!GovernorControlUnlocked()) {
+		if (message) *message = "Governor controls locked (read-only mode).";
+		return false;
+	}
+	std::string out;
+	const bool ok = RunBusctl({"busctl", "--system", "set-property", "com.cyanskillfish.Governor",
+	                           "/com/cyanskillfish/Governor", "com.cyanskillfish.Governor.PerformanceMode",
+	                           "Enabled", "b", enabled ? "true" : "false"},
+	                          out);
+	if (message) *message = ok ? (enabled ? "Performance Mode enabled." : "Performance Mode disabled.") : "D-Bus call failed.";
+	return ok;
+}
+
+bool RestoreBc250GovernorInitial(std::string* message) {
+	if (!GovernorControlUnlocked()) {
+		if (message) *message = "Governor controls locked (read-only mode).";
+		return false;
+	}
+	const auto st = QueryBc250GovernorState();
+	if (!st.available || !st.initial_min_mhz || !st.initial_max_mhz) {
+		if (message) *message = "Initial governor range unavailable.";
+		return false;
+	}
+	const std::string min_s = std::to_string(*st.initial_min_mhz);
+	const std::string max_s = std::to_string(*st.initial_max_mhz);
+	std::string       out;
+	const bool        ok1 = RunBusctl({"busctl", "--system", "call", "com.cyanskillfish.Governor",
+	                                   "/com/cyanskillfish/Governor", "com.cyanskillfish.Governor.PerformanceMode",
+	                                   "SetRange", "uu", min_s.c_str(), max_s.c_str()},
+	                                  out);
+	const bool        ok2 = SetBc250GovernorPerfMode(false);
+	if (message) *message = (ok1 && ok2) ? "Restored governor Initial startup defaults." : "Restore Initial failed.";
+	return ok1 && ok2;
+}
+#else
+Bc250GovernorState QueryBc250GovernorState() { return {}; }
+bool SetBc250GovernorPerfMode(bool, std::string* message) {
+	if (message) *message = "Unsupported platform.";
+	return false;
+}
+bool RestoreBc250GovernorInitial(std::string* message) {
+	if (message) *message = "Unsupported platform.";
+	return false;
+}
+#endif
 
 } // namespace Common

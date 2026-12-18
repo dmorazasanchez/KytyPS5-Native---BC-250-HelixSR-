@@ -213,9 +213,14 @@ uint NumWorkGroups()
     #endif
 
 #if defined(FFX_OPTICALFLOW_BIND_SRV_INPUT_COLOR)
+// Kyty: sampler 1 (binding 1001) is the static FFX_FILTER_TYPE_MINMAGMIP_LINEAR + CLAMP sampler
+// already bound by ffx_opticalflow.cpp. Sampling r_input_color directly at DisplaySize() (the OF
+// luma grid) eliminates the separate flow_color VRAM texture, downsample blit, and mid-frame barrier.
+layout (set = 0, binding = 1001) uniform sampler s_LinearClamp;
 FfxFloat32x4 LoadInputColor(FfxUInt32x2 iPxHistory)
 {
-    return texelFetch(r_input_color, FfxInt32x2(iPxHistory), 0);
+    const FfxFloat32x2 uv = (FfxFloat32x2(iPxHistory) + 0.5f) / FfxFloat32x2(DisplaySize());
+    return textureLod(sampler2D(r_input_color, s_LinearClamp), uv, 0.0f);
 }
 #endif
 
@@ -237,11 +242,7 @@ void StoreOpticalFlowInput(FfxInt32x2 iPxPos, FfxUInt32 fLuma)
 #if defined(FFX_OPTICALFLOW_BIND_SRV_OPTICAL_FLOW_INPUT)
 FfxUInt32 LoadOpticalFlowInput(FfxInt32x2 iPxPos)
 {
-#if FFX_OPTICALFLOW_USE_MSAD4_INSTRUCTION == 1
-    return max(1, texelFetch(r_optical_flow_input, iPxPos, 0).x);
-#else
-    return texelFetch(r_optical_flow_input, iPxPos, 0).x;
-#endif
+    return max(1u, texelFetch(r_optical_flow_input, iPxPos, 0).x);
 }
 #endif
 
@@ -255,11 +256,7 @@ FfxUInt32 LoadRwOpticalFlowInput(FfxInt32x2 iPxPos)
 #if defined(FFX_OPTICALFLOW_BIND_SRV_OPTICAL_FLOW_PREVIOUS_INPUT)
 FfxUInt32 LoadOpticalFlowPreviousInput(FfxInt32x2 iPxPos)
 {
-#if FFX_OPTICALFLOW_USE_MSAD4_INSTRUCTION == 1
-    return max(1, texelFetch(r_optical_flow_previous_input, iPxPos, 0).x);
-#else
-    return texelFetch(r_optical_flow_previous_input, iPxPos, 0).x;
-#endif
+    return max(1u, texelFetch(r_optical_flow_previous_input, iPxPos, 0).x);
 }
 #endif
 

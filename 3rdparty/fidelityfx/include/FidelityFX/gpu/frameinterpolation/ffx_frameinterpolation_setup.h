@@ -26,9 +26,10 @@
 void setupFrameinterpolationResources(FfxInt32x2 iPxPos)
 {
     // Update reset counters
-    StoreCounter(COUNTER_SPD, 0);
     if (all(FFX_EQUAL(iPxPos, FfxInt32x2(0, 0))))
     {
+        // Kyty: one writer for this global counter, just like the frame index.
+        StoreCounter(COUNTER_SPD, 0);
         if(Reset() || HasSceneChanged()) {
             StoreCounter(COUNTER_FRAME_INDEX_SINCE_LAST_RESET, 0);
         } else {
@@ -41,10 +42,23 @@ void setupFrameinterpolationResources(FfxInt32x2 iPxPos)
     StoreGameMotionVectorFieldX(iPxPos, 0);
     StoreGameMotionVectorFieldY(iPxPos, 0);
 
-    StoreOpticalflowMotionVectorFieldX(iPxPos, 0);
-    StoreOpticalflowMotionVectorFieldY(iPxPos, 0);
+    // Kyty: both the scatter and the bilinear reader use this same
+    // block-grid bound. The rest of the allocation is never sampled.
+    if (IsOnScreen(iPxPos, GetOpticalFlowSize2()))
+    {
+        StoreOpticalflowMotionVectorFieldX(iPxPos, 0);
+        StoreOpticalflowMotionVectorFieldY(iPxPos, 0);
+    }
 
     StoreDisocclusionMask(iPxPos, FfxFloat32x2(0.0, 0.0));
+#if defined(FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME)
+    // Kyty: fuse ReconstructedDepthInterpolatedFrame clear into SETUP (saves 1 CLEAR_FLOAT + 2 barriers).
+#if FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH
+    StoreReconstructedDepthInterpolatedFrame(iPxPos, 0.0f);
+#else
+    StoreReconstructedDepthInterpolatedFrame(iPxPos, 1.0f);
+#endif
+#endif
 }
 
 #endif // FFX_FRAMEINTERPOLATION_SETUP_H

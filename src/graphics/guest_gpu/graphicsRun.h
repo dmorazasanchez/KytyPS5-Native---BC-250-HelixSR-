@@ -17,6 +17,7 @@
 #include <semaphore>
 #include <span>
 #include <thread>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -38,8 +39,8 @@ public:
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	// `flip_watermark`: NextFlipRequestId() when the guest submitted the buffer (default: now), for
 	// its waits for a flip (CommandProcessor::WaitFlipDone).
-	void Submit(std::span<const uint32_t> commands, uint64_t flip_watermark = UINT64_MAX);
-	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands);
+	void Submit(std::span<const uint32_t> commands, uint64_t flip_watermark = UINT64_MAX, bool copy_commands = false);
+	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands, bool copy_commands = false);
 	void SubmitFlipPreparation(uint64_t request_id);
 	// A DCB's flip the GPU has just passed (native labels, from the tracker): prepared on the GPU
 	// thread ahead of queued submissions, as the PS5 kernel queues it from the end-of-pipe interrupt.
@@ -83,10 +84,14 @@ private:
 
 	enum class SubmissionType { Commands, FlipPreparation, SuspendPoint, EopFlip, HostTask };
 
+	friend struct GuestGpuSubmissionLifetimeTest;
+
 	struct Submission {
 		SubmissionType            type     = SubmissionType::Commands;
 		uint32_t                  queue_id = 0;
 		std::span<const uint32_t> commands;
+		// Host-generated native continuations own their command storage across queue/requeue/resume.
+		std::unique_ptr<std::vector<uint32_t>> owned_commands;
 		Pm4Execution              execution;
 		bool                      started          = false;
 		bool                      blocked          = false;
@@ -100,6 +105,15 @@ private:
 		std::shared_ptr<std::binary_semaphore> flip_ahead_done;   // released when they are submitted
 		std::function<void*(CommandBuffer&)> host_record;  // HostTask
 		std::function<void(void*)>           host_after;   // HostTask
+		void SetCommands(std::span<const uint32_t> src, bool copy) {
+			if (copy && !src.empty()) {
+				owned_commands = std::make_unique<std::vector<uint32_t>>(src.begin(), src.end());
+				commands       = std::span<const uint32_t>(*owned_commands);
+			} else {
+				owned_commands.reset();
+				commands = src;
+			}
+		}
 	};
 
 	void              Enqueue(Submission submission);

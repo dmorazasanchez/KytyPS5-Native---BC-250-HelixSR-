@@ -203,6 +203,17 @@ typedef struct BackendContext_VK {
     VkPipelineStageFlags    srcStageMask = 0;
     VkPipelineStageFlags    dstStageMask = 0;
 
+    static constexpr uint32_t kKytyStaticViewCap = 16;
+    struct KytyStaticView {
+        VkImage          image;
+        FfxSurfaceFormat format;
+        uint32_t         usage;
+        int32_t          srvViewIndex;
+        int32_t          uavViewIndex;
+    };
+    KytyStaticView          kytyStaticViews[kKytyStaticViewCap] = {};
+    uint32_t                kytyStaticViewCount = 0;
+
     typedef struct alignas(32) EffectContext {
 
         // Effect identifier -- used for various resource callbacks to application
@@ -1179,6 +1190,11 @@ void addBarrier(BackendContext_VK* backendContext, FfxResourceInternal* resource
 
     BackendContext_VK::Resource& ffxResource = backendContext->pResources[resource->internalIndex];
 
+    // Kyty: no layout transition or memory dependency between two
+    // compute reads. Preserve initial transitions and all UAV barriers.
+    if (!ffxResource.undefined && newState == FFX_RESOURCE_STATE_COMPUTE_READ && ffxResource.currentState == newState)
+        return;
+
     if (ffxResource.resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER)
     {
         VkBuffer vkResource = ffxResource.bufferResource;
@@ -1538,7 +1554,6 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         const uint32_t     kytyMaxSets           = 1536;
         VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
         VkDescriptorPoolSize poolSizes[] = {
-            { VK_DESCRIPTOR_TYPE_SAMPLER, kytyMaxSets * kytyDescriptorsPerSet },
             { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kytyMaxSets * kytyDescriptorsPerSet },
             { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kytyMaxSets * kytyDescriptorsPerSet },
             { VK_DESCRIPTOR_TYPE_SAMPLER, kytyMaxSets * kytyDescriptorsPerSet },
@@ -1549,7 +1564,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         descriptorPoolCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         descriptorPoolCreateInfo.pNext = nullptr;
         descriptorPoolCreateInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        descriptorPoolCreateInfo.poolSizeCount = 5;
+        descriptorPoolCreateInfo.poolSizeCount = _countof(poolSizes);
         descriptorPoolCreateInfo.pPoolSizes = poolSizes;
         descriptorPoolCreateInfo.maxSets = backendContext->maxEffectContexts * FFX_MAX_PASS_COUNT * MAX_PIPELINE_USAGE_PER_FRAME * FFX_MAX_QUEUED_FRAMES;
 
@@ -2130,6 +2145,21 @@ FfxErrorCode DestroyBackendContextVK(FfxInterface* backendInterface, FfxUInt32 e
     for (uint32_t frameIndex = 0; frameIndex < FFX_MAX_QUEUED_FRAMES; ++frameIndex)
         destroyDynamicViews(backendContext, effectContextId, frameIndex);
 
+    if (effectContext.effectId == FFX_EFFECT_SHAREDRESOURCES || backendContext->refCount <= 1) {
+        for (uint32_t v = 0; v < backendContext->kytyStaticViewCount; ++v) {
+            const auto& entry = backendContext->kytyStaticViews[v];
+            if (entry.srvViewIndex >= 0 && backendContext->pResourceViews[entry.srvViewIndex].imageView != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[entry.srvViewIndex].imageView, VK_NULL_HANDLE);
+                backendContext->pResourceViews[entry.srvViewIndex].imageView = VK_NULL_HANDLE;
+            }
+            if (entry.uavViewIndex >= 0 && backendContext->pResourceViews[entry.uavViewIndex].imageView != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[entry.uavViewIndex].imageView, VK_NULL_HANDLE);
+                backendContext->pResourceViews[entry.uavViewIndex].imageView = VK_NULL_HANDLE;
+            }
+        }
+        backendContext->kytyStaticViewCount = 0;
+    }
+
     // clean up descriptor set layouts
     if (effectContext.bindlessTextureSrvDescriptorSetLayout)
     {
@@ -2707,8 +2737,95 @@ FfxErrorCode RegisterResourceVK(
     if (retval >= 64) backendResource->resourceName[63] = '\0';
 #endif
 
-    // the first call of RegisterResource can be identified because
+    // Kyty owns the five shared interpolation/flow images until all GPU work
+    // drains. Borrow their immutable views, keeping per-dispatch state and
+    // barriers in the dynamic entry above. No borrowed index enters the
+    // dynamic view ring, so only the shared context destroys these views.
+    const auto& desc = backendResource->resourceDescription;
+    if ((effectContext.effectId == FFX_EFFECT_FRAMEINTERPOLATION || effectContext.effectId == FFX_EFFECT_OPTICALFLOW) &&
+        desc.type == FFX_RESOURCE_TYPE_TEXTURE2D && desc.mipCount == 1 && desc.depth == 1 &&
+        FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_UAV))
+    {
+        for (uint32_t i = 0; i < backendContext->maxEffectContexts; ++i)
+        {
+            const auto& owner = backendContext->pEffectContexts[i];
+            if (!owner.active || owner.effectId != FFX_EFFECT_SHAREDRESOURCES)
+                continue;
+            for (uint32_t j = i * FFX_MAX_RESOURCE_COUNT + 1; j < owner.nextStaticResource; ++j)
+            {
+                const auto& source = backendContext->pResources[j];
+                const auto& original = source.resourceDescription;
+                if (original.type != desc.type || source.imageResource != backendResource->imageResource ||
+                    original.usage != desc.usage || original.format != desc.format || original.mipCount != 1 || original.depth != 1 ||
+                    source.srvViewIndex < 0 || source.uavViewIndex < 0 || source.uavViewCount != 1)
+                    continue;
+                backendResource->srvViewIndex = source.srvViewIndex;
+                backendResource->uavViewIndex = source.uavViewIndex;
+                backendResource->uavViewCount = 1;
+                return FFX_OK;
+            }
+        }
+    }
 
+    // Kyty: cache immutable VkImageViews for caller-owned 1-mip 2D images (depth, motion,
+    // HUD-less) that live strictly longer than the shared/effect contexts.
+    if ((desc.flags & KYTY_FFX_RESOURCE_FLAG_STATIC_VIEW) != 0 &&
+        desc.type == FFX_RESOURCE_TYPE_TEXTURE2D && desc.mipCount == 1 && desc.depth == 1)
+    {
+        for (uint32_t v = 0; v < backendContext->kytyStaticViewCount; ++v)
+        {
+            const auto& entry = backendContext->kytyStaticViews[v];
+            if (entry.image == backendResource->imageResource && entry.format == desc.format && entry.usage == desc.usage)
+            {
+                backendResource->srvViewIndex = entry.srvViewIndex;
+                backendResource->uavViewIndex = entry.uavViewIndex;
+                backendResource->uavViewCount = entry.uavViewIndex >= 0 ? 1 : 0;
+                return FFX_OK;
+            }
+        }
+        // Allocate persistent view slots from the shared context's static view range.
+        for (uint32_t i = 0; i < backendContext->maxEffectContexts; ++i)
+        {
+            auto& owner = backendContext->pEffectContexts[i];
+            if (!owner.active || owner.effectId != FFX_EFFECT_SHAREDRESOURCES)
+                continue;
+            const bool needUav = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_UAV);
+            const uint32_t needViews = needUav ? 2u : 1u;
+            const uint32_t limit = getDynamicResourceViewsStartIndex(i, 0);
+            if (backendContext->kytyStaticViewCount < BackendContext_VK::kKytyStaticViewCap &&
+                owner.nextStaticResourceView + needViews < limit)
+            {
+                VkImageViewCreateInfo iv = {};
+                iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                iv.viewType = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_ARRAYVIEW) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+                iv.image = backendResource->imageResource;
+                iv.format = getVkFormatFromSurfaceFormatAndUsage(desc.format, desc.usage);
+                iv.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+                iv.subresourceRange = {getImageAspect(desc.usage), 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                VkImageViewUsageCreateInfo usageInfo = {};
+                addMutableViewForSRV(iv, usageInfo, desc);
+                const int32_t srvIdx = static_cast<int32_t>(owner.nextStaticResourceView++);
+                if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &iv, nullptr, &backendContext->pResourceViews[srvIdx].imageView) != VK_SUCCESS)
+                    return FFX_ERROR_BACKEND_API_ERROR;
+                int32_t uavIdx = -1;
+                if (needUav)
+                {
+                    iv.format = FFX_CONTAINS_FLAG(desc.usage, FFX_RESOURCE_USAGE_DEPTHTARGET) ? VK_FORMAT_D32_SFLOAT : ffxGetVKUAVFormatFromSurfaceFormat(desc.format);
+                    iv.pNext = nullptr;
+                    uavIdx = static_cast<int32_t>(owner.nextStaticResourceView++);
+                    if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &iv, nullptr, &backendContext->pResourceViews[uavIdx].imageView) != VK_SUCCESS)
+                        return FFX_ERROR_BACKEND_API_ERROR;
+                }
+                backendContext->kytyStaticViews[backendContext->kytyStaticViewCount++] = {
+                    backendResource->imageResource, desc.format, desc.usage, srvIdx, uavIdx};
+                backendResource->srvViewIndex = srvIdx;
+                backendResource->uavViewIndex = uavIdx;
+                backendResource->uavViewCount = needUav ? 1 : 0;
+                return FFX_OK;
+            }
+            break;
+        }
+    }
 
     //////////////////////////////////////////////////////////////////////////
     // Create SRVs and UAVs
@@ -3761,7 +3878,12 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
                                          VkCommandBuffer       vkCommandBuffer,
                                          FfxUInt32             effectContextId)
 {
-    BackendContext_VK::PipelineLayout* pipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(job->computeJobDescriptor.pipeline.rootSignature);
+#if defined(KYTY_FFX_COMPUTE_ONLY)
+    const FfxPipelineState& pipeline = *job->computeJobDescriptor.pipeline;
+#else
+    const FfxPipelineState& pipeline = job->computeJobDescriptor.pipeline;
+#endif
+    BackendContext_VK::PipelineLayout* pipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(pipeline.rootSignature);
 
     // bind texture & buffer UAVs (note the binding order here MUST match the root signature mapping order from CreatePipeline!)
     uint32_t               descriptorWriteIndex = 0;
@@ -3780,7 +3902,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
         bufferDescriptorInfos[i] = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
 
     // bind texture UAVs
-    for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < job->computeJobDescriptor.pipeline.uavTextureCount; ++currentPipelineUavIndex)
+    for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < pipeline.uavTextureCount; ++currentPipelineUavIndex)
     {
         FfxTextureUAV& textureUAV = job->computeJobDescriptor.uavTextures[currentPipelineUavIndex];
 
@@ -3790,10 +3912,10 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         addBarrier(backendContext, &textureUAV.resource, FFX_RESOURCE_STATE_UNORDERED_ACCESS);
 
-        const FfxResourceBinding binding = job->computeJobDescriptor.pipeline.uavTextureBindings[currentPipelineUavIndex];
+        const FfxResourceBinding binding = pipeline.uavTextureBindings[currentPipelineUavIndex];
 
         // where to bind it
-        const uint32_t currentUavResourceIndex = job->computeJobDescriptor.pipeline.uavTextureBindings[currentPipelineUavIndex].slotIndex;
+        const uint32_t currentUavResourceIndex = pipeline.uavTextureBindings[currentPipelineUavIndex].slotIndex;
 
         // source: UAV of resource to bind
         const uint32_t resourceIndex = textureUAV.resource.internalIndex;
@@ -3820,7 +3942,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // bind buffer UAVs
-    for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < job->computeJobDescriptor.pipeline.uavBufferCount; ++currentPipelineUavIndex) 
+    for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < pipeline.uavBufferCount; ++currentPipelineUavIndex)
     {
         FfxBufferUAV& bufferUAV = job->computeJobDescriptor.uavBuffers[currentPipelineUavIndex];
 
@@ -3830,13 +3952,13 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         addBarrier(backendContext, &bufferUAV.resource, FFX_RESOURCE_STATE_UNORDERED_ACCESS);
 
-        const FfxResourceBinding binding = job->computeJobDescriptor.pipeline.uavBufferBindings[currentPipelineUavIndex];
+        const FfxResourceBinding binding = pipeline.uavBufferBindings[currentPipelineUavIndex];
 
         // source: UAV of buffer to bind
         const uint32_t resourceIndex = bufferUAV.resource.internalIndex;
 
         // where to bind it
-        const uint32_t currentUavResourceIndex = job->computeJobDescriptor.pipeline.uavBufferBindings[currentPipelineUavIndex].slotIndex;
+        const uint32_t currentUavResourceIndex = pipeline.uavBufferBindings[currentPipelineUavIndex].slotIndex;
 
         writeDescriptorSets[descriptorWriteIndex] = {};
         writeDescriptorSets[descriptorWriteIndex].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3857,7 +3979,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // bind texture SRVs
-    for (uint32_t currentPipelineSrvIndex = 0; currentPipelineSrvIndex < job->computeJobDescriptor.pipeline.srvTextureCount; ++currentPipelineSrvIndex)
+    for (uint32_t currentPipelineSrvIndex = 0; currentPipelineSrvIndex < pipeline.srvTextureCount; ++currentPipelineSrvIndex)
     {
         FfxTextureSRV& textureSRV = job->computeJobDescriptor.srvTextures[currentPipelineSrvIndex];
 
@@ -3867,10 +3989,10 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         addBarrier(backendContext, &textureSRV.resource, FFX_RESOURCE_STATE_COMPUTE_READ);
 
-        const FfxResourceBinding binding = job->computeJobDescriptor.pipeline.srvTextureBindings[currentPipelineSrvIndex];
+        const FfxResourceBinding binding = pipeline.srvTextureBindings[currentPipelineSrvIndex];
 
         // where to bind it
-        const uint32_t currentSrvResourceIndex = job->computeJobDescriptor.pipeline.srvTextureBindings[currentPipelineSrvIndex].slotIndex;
+        const uint32_t currentSrvResourceIndex = pipeline.srvTextureBindings[currentPipelineSrvIndex].slotIndex;
 
         writeDescriptorSets[descriptorWriteIndex]                 = {};
         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3893,7 +4015,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // bind buffer SRVs
-    for (uint32_t currentPipelineSrvIndex = 0; currentPipelineSrvIndex < job->computeJobDescriptor.pipeline.srvBufferCount; ++currentPipelineSrvIndex)
+    for (uint32_t currentPipelineSrvIndex = 0; currentPipelineSrvIndex < pipeline.srvBufferCount; ++currentPipelineSrvIndex)
     {
         FfxBufferSRV& bufferSRV = job->computeJobDescriptor.srvBuffers[currentPipelineSrvIndex];
 
@@ -3903,13 +4025,13 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         addBarrier(backendContext, &bufferSRV.resource, FFX_RESOURCE_STATE_COMPUTE_READ);
 
-        const FfxResourceBinding binding = job->computeJobDescriptor.pipeline.srvBufferBindings[currentPipelineSrvIndex];
+        const FfxResourceBinding binding = pipeline.srvBufferBindings[currentPipelineSrvIndex];
 
         // source: SRV of buffer to bind
         const uint32_t resourceIndex = bufferSRV.resource.internalIndex;
 
         // where to bind it
-        const uint32_t currentSrvResourceIndex = job->computeJobDescriptor.pipeline.srvBufferBindings[currentPipelineSrvIndex].slotIndex;
+        const uint32_t currentSrvResourceIndex = pipeline.srvBufferBindings[currentPipelineSrvIndex].slotIndex;
 
         writeDescriptorSets[descriptorWriteIndex]                 = {};
         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3930,7 +4052,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // update uniform buffers
-    for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < job->computeJobDescriptor.pipeline.constCount; ++currentRootConstantIndex)
+    for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline.constCount; ++currentRootConstantIndex)
     {
         uint32_t dataSize = job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t);
         
@@ -3948,7 +4070,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
         writeDescriptorSets[descriptorWriteIndex].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         writeDescriptorSets[descriptorWriteIndex].pBufferInfo     = &bufferDescriptorInfos[bufferDescriptorIndex];
         writeDescriptorSets[descriptorWriteIndex].dstBinding =
-            job->computeJobDescriptor.pipeline.constantBufferBindings[currentRootConstantIndex].slotIndex;
+            pipeline.constantBufferBindings[currentRootConstantIndex].slotIndex;
         writeDescriptorSets[descriptorWriteIndex].dstArrayElement = 0;
 
         bufferDescriptorInfos[bufferDescriptorIndex].buffer = static_cast<VkBuffer>(allocation.resource.resource);
@@ -3960,7 +4082,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     }
 
     // If we are dispatching indirectly, transition the argument resource to indirect argument
-    if (job->computeJobDescriptor.pipeline.cmdSignature)
+    if (pipeline.cmdSignature)
     {
         addBarrier(backendContext, &job->computeJobDescriptor.cmdArgument, FFX_RESOURCE_STATE_INDIRECT_ARGUMENT);
     }
@@ -3972,7 +4094,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     backendContext->vkFunctionTable.vkUpdateDescriptorSets(backendContext->device, descriptorWriteIndex, writeDescriptorSets, 0, nullptr);
 
     // bind pipeline
-    backendContext->vkFunctionTable.vkCmdBindPipeline(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, reinterpret_cast<VkPipeline>(job->computeJobDescriptor.pipeline.pipeline));
+    backendContext->vkFunctionTable.vkCmdBindPipeline(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, reinterpret_cast<VkPipeline>(pipeline.pipeline));
 
     // bind descriptor sets
     {
@@ -3980,21 +4102,21 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
 
         BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[effectContextId];
 
-        if (job->computeJobDescriptor.pipeline.staticTextureSrvCount > 0)
+        if (pipeline.staticTextureSrvCount > 0)
             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticTextureSrvSet, 1, &effectContext.bindlessTextureSrvDescriptorSet, 0, nullptr);
 
-        if (job->computeJobDescriptor.pipeline.staticBufferSrvCount > 0)
+        if (pipeline.staticBufferSrvCount > 0)
             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticBufferSrvSet, 1, &effectContext.bindlessBufferSrvDescriptorSet, 0, nullptr);
 
-        if (job->computeJobDescriptor.pipeline.staticTextureUavCount > 0)
+        if (pipeline.staticTextureUavCount > 0)
             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticTextureUavSet, 1, &effectContext.bindlessTextureUavDescriptorSet, 0, nullptr);
 
-        if (job->computeJobDescriptor.pipeline.staticBufferUavCount > 0)
+        if (pipeline.staticBufferUavCount > 0)
             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticBufferUavSet, 1, &effectContext.bindlessBufferUavDescriptorSet, 0, nullptr);
     }
     
     // Dispatch (or dispatch indirect)
-    if (job->computeJobDescriptor.pipeline.cmdSignature)
+    if (pipeline.cmdSignature)
     {
         const uint32_t resourceIndex = job->computeJobDescriptor.cmdArgument.internalIndex;
         VkBuffer buffer = backendContext->pResources[resourceIndex].bufferResource;
@@ -4232,7 +4354,15 @@ FfxErrorCode ExecuteGpuJobsVK(FfxInterface* backendInterface, FfxCommandList com
         }
         case FFX_GPU_JOB_BARRIER:
         {
-            errorCode = executeGpuJobBarrier(backendContext, gpuJob, vkCommandBuffer);
+            // Kyty: batch consecutive barrier jobs into one vkCmdPipelineBarrier instead of stalling per resource.
+            addBarrier(backendContext, &gpuJob->barrierDescriptor.resource, gpuJob->barrierDescriptor.newState);
+            const bool nextIsBarrier = (i + 1 < backendContext->gpuJobCount) &&
+                                       (backendContext->pGpuJobs[i + 1].jobType == FFX_GPU_JOB_BARRIER);
+            const bool nearFull = (backendContext->scheduledImageBarrierCount >= FFX_MAX_BARRIERS - 1) ||
+                                  (backendContext->scheduledBufferBarrierCount >= FFX_MAX_BARRIERS - 1);
+            if (!nextIsBarrier || nearFull)
+                flushBarriers(backendContext, vkCommandBuffer);
+            errorCode = FFX_OK;
             break;
         }
         default:;

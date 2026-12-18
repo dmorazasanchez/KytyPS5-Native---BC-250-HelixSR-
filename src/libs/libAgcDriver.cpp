@@ -108,10 +108,12 @@ LIB_DEFINE(InitAgcDriver_1) {
 	AGC_FUNC("GPbUp9jXQa8", Gen5::AgcAcbWaitUntilSafeForRendering);
 	AGC_FUNC("rVOmPz2RBlg", Gen5::AgcAcbSetWorkloadsActive);
 	AGC_FUNC("opR1JeJZCBU", Gen5::AgcAcbSetWorkloadComplete);
+	AGC_FUNC("FcgdDM3MB+k", Gen5::AgcAcbSetWorkloadStreamInactive);
 	AGC_FUNC("TRO721eVt4g", Gen5::AgcDcbResetQueue);
 	AGC_FUNC("MWiElSNE8j8", Gen5::AgcDcbWaitUntilSafeForRendering);
 	AGC_FUNC("LFSPFmGc9Hg", Gen5::AgcDcbSetWorkloadsActive);
 	AGC_FUNC("hEK26Wdny6s", Gen5::AgcDcbSetWorkloadComplete);
+	AGC_FUNC("FneFypEDRgY", Gen5::AgcDcbSetWorkloadStreamInactive);
 	AGC_FUNC("QhCbS4X9Rl8", Gen5::AgcDcbSetMarker);
 	AGC_FUNC("pFLArOT53+w", Gen5::AgcDcbSetShRegisterDirect);
 	AGC_FUNC("LHFXRrlTPD8", Gen5::AgcDcbSetCxRegisterDirect);

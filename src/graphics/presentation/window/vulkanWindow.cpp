@@ -425,7 +425,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		const char* dcc_import  = Libs::Graphics::NativeGpu::PresentDccImportSetting();
 		if (const char* v = Libs::Graphics::NativeGpu::PresentTiledImportSetting();
 		    (v != nullptr && v[0] == '1' && v[1] == '\0') || (dcc_compare != nullptr && dcc_compare[0] >= '1' && dcc_compare[0] <= '9') ||
-		    (dcc_import != nullptr && dcc_import[0] >= '1' && dcc_import[0] <= '3' && dcc_import[1] == '\0')) {
+		    (dcc_import != nullptr && dcc_import[0] >= '1' && dcc_import[0] <= '2' && dcc_import[1] == '\0')) {
 			graphics.drm_modifier_import_enabled = add(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 		}
 	}

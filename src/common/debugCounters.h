@@ -52,6 +52,11 @@ enum class Counter {
 	PresentNs, // Includes image acquire and overlay preparation.
 	PresentAcquireNs,
 	OverlayNs,
+	// Streaming & VA waits (measured only when overlay/telemetry is active).
+	VaWaits,
+	VaWaitNs,
+	ArchiveIoReads,
+	ArchiveIoNs,
 	Count
 };
 

@@ -106,6 +106,7 @@ typedef enum FfxFrameInterpolationInitializationFlagBits {
     FFX_FRAMEINTERPOLATION_ENABLE_HDR_COLOR_INPUT                   = (1<<3), ///< A bit indicating that HDR values are present in the imaging pipeline.
     FFX_FRAMEINTERPOLATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS = (1<<4), ///< A bit indicating if the motion vectors are rendered at display resolution.
     FFX_FRAMEINTERPOLATION_ENABLE_JITTER_MOTION_VECTORS             = (1<<5),
+    KYTY_FI_EXTERNAL_HISTORY                                       = (1<<16), ///< Caller owns both interpolation sources.
     FFX_FRAMEINTERPOLATION_ENABLE_ASYNC_SUPPORT                     = (1<<6),
     FFX_FRAMEINTERPOLATION_ENABLE_DEBUG_CHECKING                    = (1<<7), ///< A bit indicating that the runtime should check some API values and report issues.
 } FfxFrameInterpolationInitializationFlagBits;
@@ -289,6 +290,9 @@ typedef struct FfxFrameInterpolationDispatchDescription {
     // border (a source off screen). Local: where the previous and current frame, followed along the vectors, disagree by more
     // than lo (fully above hi, relative luma), while the same screen position agrees better.
     float                               kytyLocal[3];
+    // With KYTY_FI_EXTERNAL_HISTORY, provide a readable previous source of the
+    // display size and format for this dispatch. On reset pass the current source.
+    const FfxResource*                  kytyPreviousSource;
 } FfxFrameInterpolationDispatchDescription;
 
 FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext* context, const FfxFrameInterpolationDispatchDescription* params);

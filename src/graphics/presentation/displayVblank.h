@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
-// The display's own vblanks. On a PS5 the vblank a title counts and flips at is the display's; here the
-// output's fixed-rate vblank is a timer, and a frame it shows still has to reach the host's display,
-// which takes it at its own vblank. A timer with its own phase hands frames over at any distance from
-// that vblank: those that come too close to it are shown one refresh late, and the time a frame stays on
-// screen then differs from the flip rate. So the timer keeps a fixed lead to the display's vblanks.
+// The display's own vblanks (from superkeka aee64fc, opt-in via KYTY_VBLANK_LEAD_MS).
+// On a PS5 the vblank a title counts and flips at is the display's; here the output's fixed-rate vblank is
+// a timer, and a frame it shows still has to reach the host's display, which takes it at its own vblank.
+// A timer with its own phase hands frames over at any distance from that vblank: those that come too close
+// to it are shown one refresh late, and the time a frame stays on screen then differs from the flip rate.
+// When KYTY_VBLANK_LEAD_MS > 0 is explicitly set, the timer keeps a fixed lead to the display's vblanks.
 namespace Libs::VideoOut::DisplayVblank {
 
 // All in seconds on the monotonic clock.
@@ -17,11 +19,25 @@ struct Reading {
 	double period = 0; // the display's refresh period, as measured between its vblanks
 };
 
+// Parses KYTY_VBLANK_LEAD_MS in milliseconds into seconds.
+// Defaults to 0.0 (disabled / opt-in only) when unset, empty, invalid, non-finite, or <= 0.
+inline double ParseLeadMs(const char* v) {
+	if (v == nullptr || v[0] == '\0') {
+		return 0.0;
+	}
+	char*        end = nullptr;
+	const double ms  = std::strtod(v, &end);
+	if (end == v || !std::isfinite(ms) || ms <= 0.0) {
+		return 0.0;
+	}
+	return ms * 1e-3;
+}
+
 // The display's last vblank and its period; false when the host has no display to read them from, or
 // the period is not measured yet.
 [[nodiscard]] bool Read(Reading* out);
 
-// How long before the display's vblank a tick comes. KYTY_VBLANK_LEAD_MS; 0 leaves the timer free.
+// How long before the display's vblank a tick comes. KYTY_VBLANK_LEAD_MS; default 0 leaves the timer free.
 [[nodiscard]] double Lead();
 
 // The spacing of the ticks that keep the lead: the display's period, or a whole part of it where the

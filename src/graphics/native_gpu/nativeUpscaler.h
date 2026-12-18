@@ -22,8 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include "graphics/native_gpu/upscaler/hudlessCopy.h"
-
 namespace NativeUpscaler {
 
 struct Boundary {
@@ -32,8 +30,13 @@ struct Boundary {
 	uint32_t              gate_ref = 0; // released when *gate == gate_ref
 	std::vector<uint32_t> before;       // PM4 before the gate (pack dispatches)
 	std::vector<uint32_t> after;        // PM4 after the gate (COND_EXEC-guarded unpack); may be empty
+	std::vector<uint32_t> inspect; // optional typed readback after the output barrier
+	uint32_t              dispatch_id = 0; // selective PSML source for pass capture
+	uint64_t              output_va = 0;
+	uint64_t              use = 0; // exact imported resource use, held through the last consumer
+	uint64_t              success_flag = 0; // composite only, written before opening the gate
+	uint64_t              retire_id = 0; // track the last read of a shared PSSR output
 	bool                  skip_dispatch = false; // HLX replaces the title's FSR3: drop the accumulate dispatch itself
-	bool                  reads_later   = false; // (composite route) the title's draw after the boundary reads HLX's output
 };
 
 // Compute SH registers (dword offsets from 0x2c00) the inserted dispatches write. The translator
@@ -42,10 +45,11 @@ inline constexpr uint32_t kTouchedSh[] = {0x204u, 0x205u, 0x206u, 0x207u, 0x208u
                                           0x212u, 0x213u, 0x228u, 0x240u, 0x241u, 0x242u, 0x243u, 0x244u, 0x245u};
 
 // ---- User settings (in-game menu "Upscaling"), live and persisted per title in _Upscaling/<title>.json ----
-// Hlx = HLX FSR 4, HlxDlss = HLX DLSS Model E (the Wine helper); Fsr3 = FidelityFX FSR 3.1 in this process (nativeFsr3.h);
-// HlxFull = HLX FSR 4 Full (HelixSR's full FSR 4.1.2 network: the same helper and wire as Hlx, its own DLL from the
-// release's HelixSR Scaler folder, dlls/hlx-full/). Appended, so the values of the others stay.
-enum class UpscalerKind : int { Game = 0, Hlx = 1, HlxDlss = 2, Fsr3 = 3, HlxFull = 4, Count };
+// Hlx = HLX FSR 4, HlxDlss = HLX DLSS Model E; HlxFull = HLX FSR 4 Full (HelixSR's full FSR 4.1.2 network: the same
+// helper and wire backend as Hlx, its own DLL in dlls/hlx-full/; opt-in, never a default). Appended, so the values of
+// the others stay. (Upstream 3829b3d4 numbers it 4 after its in-process Fsr3 = 3, which this tree does not have; only
+// the keys "game", "hlx_fsr4", "hlx_dlss_e", "hlx_fsr4_full" are written to files, never the numbers.)
+enum class UpscalerKind : int { Game = 0, Hlx = 1, HlxDlss = 2, HlxFull = 3, Count };
 enum class Preset : int { Dynamic = 0, Dlaa, UltraQuality, Quality, Balanced, Performance, UltraPerformance, Custom, Count };
 // Render levels: 128x72 steps from 3840x2160. 0..15 are the title's own table (down to 1920x1080); 16..24 continue
 // the same steps below it (1792x1008 .. 768x432) through level 15's entry.
@@ -54,44 +58,42 @@ struct Settings {
 	UpscalerKind upscaler = UpscalerKind::Game;
 	Preset       preset   = Preset::Dynamic;
 	int          level    = -1; // -1: the title's own dynamic resolution
-	int          output_h = 0;  // HLX's output resolution: 1800 (3200x1800) or 1440 (2560x1440); 0 the title's (4K)
-	// FSR 3.1 (Kyty)'s RCAS sharpening in tenths: 0 off, 1..10 = 0.1..1.0; -1 what the title passes its own upscaler (a
-	// TAA title: none). Per game (the menu file), live.
-	int          sharpness = -1;
+	int          output_h = 0;  // HLX's output resolution: 1800 (3200x1800), 1440 (2560x1440), or 1080 (1920x1080); 0 the title's (4K)
 };
 // True when the running executable is the one its title profile describes (checked in guest memory).
 bool                          TitleSupported();
-// The title's own dynamic-resolution table is mapped (Kyty's presets then fix its render size: ApplyLevel).
-bool                          RenderTableMapped();
-// The Home menu's Render resolution rows on a mapped table (loader/renderResolution.h; KYTY_RENDER_RESOLUTION at start).
-// The level override applies at the 4K output only, once the title's FSR3 hook has run; the game clamps it to the
-// best level its current graphics mode allows. Scale needs that best level: a probe asks for level 0 for a few frames
-// and reads back the size the game takes (at start, at a Scale choice, and from RenderResolutionReprobe).
-struct RenderResolutionInfo {
-	int  kind = 0, value = 0;          // the choice in effect (RenderResolution::Kind, its value)
-	int  mode_best_h = 0;              // the current mode's best height as last seen (a probe, or its clamp); 0 unknown
-	int  game_lo_h = 0, game_hi_h = 0; // heights the game chose itself lately (no override); 0 unknown
-	int  now_h = 0;                    // the render height now; 0 unknown
-	bool probing = false;
-};
-RenderResolutionInfo          RenderResolutionState();
-// `now`: apply it now and make it the choice in effect (the game's own FSR3 at the 4K output: the level override alone
-// changes, no helper restarts); otherwise only logged (the menu file has it for the next start).
-void                          RenderResolutionSet(int kind, int value, bool now);
-void                          RenderResolutionReprobe(); // Scale in effect: find the mode's best level again
 Settings                      CurrentSettings();
 void                          ApplySettings(const Settings& s);
+// Opt-in backend transition at a verified render size, with native FG disabled.
+bool LiveSwitchAvailable();
+int LiveSwitchPending();
+bool RequestLiveUpscaler(UpscalerKind target);
+std::string LiveSwitchStatus();
+// Live render resolution (session-only, opt-in per title adapter). The title resizes its own render targets
+// (GTA VI: its render-thread reset); a running Helix helper is drained and retired first and restarted at the new
+// size. The requested size and the size confirmed on the GPU (the title's TAA input descriptors) are separate.
+bool LiveRenderAvailable();
+std::vector<Preset> LiveRenderPresets(); // the title's supported live presets, smallest render size first
+bool RequestLiveRender(uint32_t height); // false: not a supported preset height, or a transition is pending
+uint32_t LiveRenderRequested();          // the height being applied (0: none)
+std::pair<uint32_t, uint32_t> LiveRenderConfirmed(); // last size confirmed on the GPU ({0,0}: none yet)
+std::string LiveRenderStatus();
 const char*                   PresetName(Preset p);
 const char*                   UpscalerName(UpscalerKind u);
-// Whether the upscaler's files are on this PC: false for HlxFull without dlls/hlx-full (a HelixSR release without it),
-// true for the others (their own checks: HLX DLSS's one-time setup, the status line).
+// Whether the upscaler's files are on this PC: false for HlxFull without dlls/hlx-full (a HelixSR release or import
+// without it), true for the others (their own checks: HLX DLSS's one-time setup, the status line).
 bool                          UpscalerAvailable(UpscalerKind u);
-int                         PresetLevel(Preset p); // -1 dynamic; relative to the current upscaler's output
+// Whether the PS menu's live switch (GTA VI) may target it: not HlxFull (its live transition is unverified; chosen
+// for the next start instead).
+bool                          LiveUpscalerTarget(UpscalerKind u);
+int                           PresetLevel(Preset p); // -1 dynamic; relative to the current upscaler's output
 std::pair<uint32_t, uint32_t> LevelSize(int level);   // internal resolution of a level
-std::pair<uint32_t, uint32_t> OutputSize();           // the title's output (its FSR3's)
+std::pair<uint32_t, uint32_t> OutputSize();           // observed title output (final composite when available)
 // The upscaler's own output: HLX's output resolution setting with a fixed preset at 4K output (then scaled into
 // the title's output), else OutputSize().
 std::pair<uint32_t, uint32_t> TargetSize();
+// Last successful final-composite Helix dispatch; independent of the title TAA texture.
+bool CompletedCompositeSize(uint32_t& rw, uint32_t& rh, uint32_t& ow, uint32_t& oh);
 std::string                   Status(); // one line for the menu
 
 bool Enabled();
@@ -100,6 +102,8 @@ bool Enabled();
 void CaptureHost(uint64_t pc, uint64_t frame, uint64_t packet);
 // A TAA title's profile (adapter taa_paths_v1) is loaded: the translator calls TaaCapture at every DISPATCH_DIRECT.
 bool TaaWanted();
+// Lock-free fast filter before copying COMPUTE_USER_DATA_0..15 in the translator's DISPATCH_DIRECT hot path.
+bool TaaDispatchInterested(uint64_t shader, bool compute_ring = false);
 // From the translator at a DISPATCH_DIRECT (gfx ring), before TakeBoundary: `packet` its guest address, `shader` the
 // compute program, `ud` COMPUTE_USER_DATA_0..15 (bit i of `ud_have`: register i was written). When the shader is the
 // profile's TAA pass, its inputs are read through the profile's paths and queued for TakeBoundary.
@@ -125,6 +129,7 @@ bool TakeBoundary(uint64_t packet, uint64_t shader, bool compute_ring, Boundary*
 // draw of `count` vertices can be that composite.
 uint32_t CompositeUserData();
 bool     CompositeDrawCount(uint32_t count);
+bool     CompositeShaderMatch(uint64_t ps);
 // Startup TAA presets: upscale the post-processed scene at its final UI composite.
 // Returns a boundary to execute before that draw and a private replacement for PS user data CompositeUserData():+1.
 bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud_have,
@@ -132,21 +137,40 @@ bool TakeComposite(uint64_t packet, uint64_t ps, const uint32_t* ud, uint32_t ud
 // From the translator at every DISPATCH_DIRECT: true for the title's prepare_inputs, prepare_reactivity and
 // luma_instability dispatches of an invocation HLX replaces (KYTY_NATIVE_UPSCALER_SKIP_FSR3=1, hlx mode).
 bool SkipFsr3Dispatch(uint64_t packet);
+// From the translator at libPsml's R_PSSR NOP (`body`: its `count` body dwords, the Request and, version 2, the
+// Extension; graphics/guest_gpu/pssr.h). KYTY_NATIVE_PSSR (upscaler/pssrBridge.h): unset, nothing; probe, a bounded log
+// line per packet kind; linear, also a boundary (no gate, nothing after it) that writes a spatial upscale of the colour
+// into the output through the title's T#s, when the packet passes the linear checks. `barrier`: the translator can
+// emit its full barrier (fence). hlx-hdr: gated temporal write followed by a retirement point. True when *out holds work to emit.
+void PreparePssr();
+// Gfx direct dispatches surrounding the verified mfsr2 packet. A nonzero
+// return requests an EOP after a matching, unpredicated title consumer.
+uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x);
+void PssrConsumerComplete(uint64_t id, bool reached);
+bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool compute_ring, bool cond_exec, bool barrier,
+                Boundary* out);
 // From the label tracker once the boundary EOP has passed (`reached`) or was abandoned (drain/stop).
 void GpuComplete(uint64_t id, bool reached);
-// KYTY_HLX_EARLY_START (with KYTY_HLX_PRERECORD; dmorazasanchez's): whether the shadow notes which CS holds each boundary
-// (EarlyStartWanted), whether a boundary is gated (its rest held for HLX), and the fence of the CS that holds boundary
-// `id` as a sync_file, or -1 (BoundarySubmitted takes the fd in either case).
+void OutputComplete(uint64_t id, bool reached);
+void ImportComplete(uint64_t token, bool reached);
+
+// Graphics COND_EXEC over a self-contained sequence. The draw itself always
+// runs. When Done fails it still sees the original title descriptors.
+inline void AppendOnSuccess(std::vector<uint32_t>& ib, uint64_t flag, const std::vector<uint32_t>& commands) {
+	if (!flag || commands.empty() || commands.size() > 0x3fffu) return;
+	ib.insert(ib.end(), {0xc0032200u, static_cast<uint32_t>(flag), static_cast<uint32_t>(flag >> 32u),
+	                     0u, static_cast<uint32_t>(commands.size())});
+	ib.insert(ib.end(), commands.begin(), commands.end());
+}
+// KYTY_HLX_EARLY_START=1: the boundary's job was submitted; `fence_fd` (a sync_file of that job, or -1; taken) lets the
+// HLX helper's job start on the GPU when the title's work up to the boundary has ended, without a CPU round trip.
 bool EarlyStartWanted();
-bool BoundaryGated(uint64_t id);
 void BoundarySubmitted(uint64_t id, int fence_fd);
+// True when boundary `id` is gated (the rest of its frame waits for the HLX helper).
+bool BoundaryGated(uint64_t id);
 // KYTY_NATIVE_UPSCALER_STALL=1 (diagnostic): where the translator writes the GPU clock at a gated boundary's end
 // (`which` 0) and where the frame resumes after the gate (1), to measure the whole stall; 0 when off.
 uint64_t StallStampAddr(uint64_t id, unsigned which);
-// KYTY_HLX_DEFER_FREE=1: where the translator has the GPU write (RELEASE_MEM at end of pipe) the id of the last
-// boundary whose reads of HLX's shared textures are finished, one dword per ring (`compute`); 0 when off. A call
-// records `id` as that ring's latest reader: the helper's imports are freed only after the GPU has written it.
-uint64_t RefDoneAddr(uint64_t id, bool compute);
 
 // ---- Frame generation guides (FSR 3 frame interpolation in Kyty's presenter, window/frameGen.cpp) ----
 // At each verified FSR3 boundary, with any upscaler, the title's own depth and motion vectors are copied
@@ -156,20 +180,45 @@ uint64_t RefDoneAddr(uint64_t id, bool compute);
 // the flip that shows that frame.
 // Fsr3: one generated frame per real one, the title at half the refresh rate. Fsr3Dynamic: frames generated only for
 // the vblanks the title misses (60 real frames: none; 45: 15; 30: one per real frame; 20: two).
-enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Count };
+enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, Count };
 // The title may run two frames ahead of the flip that shows one (with HLX's gate, further), and dynamic mode holds a
 // set from its flip until the generator has read it: 4 recycled a set still waiting for its flip every other frame.
 constexpr int kFgSets = 6;
 FrameGenMode FrameGen();
-// Frame generation can have a HUD-less frame: the title's profile names its UI composite (taa.hudless). Without one
-// the guide buffer has no HUD-less slots and FgTake never sets FgFrame::hudless_ok, so the presenter needs no HUD-less
-// images.
 bool         FgHasHudless();
+bool         FgRequiresHudless();
 // FidelityFX frame interpolation context flags for the title's depth: bit 0 inverted, bit 1 infinite far plane
 // (FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED / _INFINITE). Yotei: inverted, finite; a TAA profile: from its HLX
 // depth flags (Demon's Souls: inverted, infinite).
 uint32_t     FgDepthFlags();
 void         SetFrameGen(FrameGenMode m);
+// Live frame generation from the PS menu (KYTY_FRAMEGEN_LIVE=1: the launcher's verified GTA VI live session only).
+// Available while Helix reconstructs and no live render / backend change is in flight; switching on allocates on demand
+// at the current render size, switching off stops FG work at once and retires its native buffers after the GPU drained.
+bool         FrameGenOutputSupported(); // also applies to the restart-only menu
+bool         LiveFrameGenSession();   // this launch offers live FG at all (fixed for the process)
+bool         LiveFrameGenAvailable(); // and a change can be made now
+bool         RequestLiveFrameGen(FrameGenMode m); // idempotent; false: refused (not available now)
+// Output-relative FG quality (upscaler/fgQuality.h): the interpolation height, 0 = off. 3840 x 2160 offers 2160 (full
+// output, default) or 1440, 2560 x 1440 offers 1440 or 1080, 1920 x 1080 only 1080, independent of the render size and
+// the upscaler. TAA live route only (the mode-5 route uses PssrLive::Request). A change while FG runs drains it, starts
+// the new height behind the real-memory guard and commits only on real/generated pairs at that height, else restores
+// the previous one. False: refused (it does not fit, or something else is in flight); LiveFrameGenStatus says why.
+bool         RequestLiveFrameGenLines(uint32_t lines);
+uint32_t     FgLiveQualityLines(); // the live session's chosen interpolation height (0: no live FG)
+uint32_t     FgLiveOutputHeight(); // the output height the options are offered for (0: no live FG)
+std::string  LiveFrameGenStatus();
+// FG's native guide buffer is being allocated, held for live FG, or retiring: live render / backend changes wait.
+void         FgPresenterInUse(bool busy); // live FG import lifetime
+bool         FgPresenterCanStart(); // native guide pool ready and remaining allocation fits
+void         FgPresenterFailed(); // stop fixed FG and notify any pending transaction
+bool         FgBusy();
+// Maximum source height for FSR. GTA specifies the chosen height even for full HLX output,
+// since the physical composite may be larger. Zero leaves the source unchanged.
+uint32_t     FgPresenterWorkingHeight();
+// The presenter, once its interpolator exists: FSR's displaySize and the bytes its contexts and images really hold
+// (FidelityFX's own accounting plus the driver's image requirements). Live FG verifies the chosen height against it.
+void         FgNotePresenterMemory(uint32_t display_w, uint32_t display_h, uint64_t bytes);
 const char*  FrameGenName(FrameGenMode m);
 // Why frame generation is off (not enough free memory to start, or it stopped itself), else empty.
 std::string  FrameGenStatus();
@@ -184,6 +233,7 @@ struct FgPlane {
 };
 struct FgFrame {
 	uint64_t seq = 0; // boundary invocation
+	uint64_t buffer_generation = 0; // assigned when FgTake holds the set
 	int      set = -1;
 	// R32_FLOAT, R16G16_FLOAT at 1/factor of the render size (<= 720 lines: frame interpolation and its memory do
 	// not need more), nearest depth of each block; the vectors' scale and the jitter are for this size.
@@ -193,9 +243,8 @@ struct FgFrame {
 	uint32_t output_w = 0, output_h = 0;
 	float    jitter[2] {}, mv_scale[2] {}, near_plane = 0, far_plane = 0, fov_y = 0, frame_ms = 0;
 	bool     reset = false;
-	// The frame without its UI at output size, as the real frame holds it (R8G8B8A8 for an 8_8_8_8 display,
-	// A2B10G10R10 for a 2_10_10_2 one), when the title's profile names its UI composite (FgHudlessDraw saved it before
-	// that draw, or FgHudlessDisplayCopy after the title's own composite); else hudless_ok false.
+	// The frame without its UI at output size (A2B10G10R10, as the display buffer holds it), when the title's profile
+	// names its UI composite (FgHudlessDraw saved it before that draw); else hudless_ok false.
 	FgPlane  hudless {};
 	bool     hudless_ok = false;
 };
@@ -203,47 +252,25 @@ struct FgFrame {
 // a HUD-less composite in the profile, its buffer allocated).
 bool FgHudlessWanted();
 bool FgHudlessShaderMatch(uint64_t shader);
-// keep_taa_shader_hashes: the translator notes a full-screen draw's pixel shader or a dispatch's compute shader (TAA
-// titles only); a listed one keeps the title's TAA running for a short hold (CompositeKeepsTaa). `dispatch`: the shader
-// is a compute dispatch's, else a draw's (KYTY_UPSCALER_KEEP_TAA_LOG=1 names it).
-void NoteKeepTaaShader(uint64_t shader, bool dispatch);
 // The translator, at a draw into a display buffer on the graphics ring, with the pixel shader's address and user data:
 // when it is the profile's UI composite, the dispatch saving this frame's HUD-less scene into `ib` (it writes the
 // compute SH registers kTouchedSh; the caller puts the title's back, after a barrier that writes GL2 back). True when
 // emitted.
-bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vector<uint32_t>& ib);
+bool FgHudlessDraw(uint64_t ps, const uint32_t* ud, uint32_t ud_have, std::vector<uint32_t>& ib, uint64_t& writer);
 // Exact raster HUD-less frame: the original composite draws once with transparent UI, its display pixels are
 // copied on GPU, then the original draw runs with its UI restored. Translator supplies producer/consumer barriers.
 bool FgHudlessReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);
 bool FgHudlessReplayCopy(uint64_t display, uint32_t w, uint32_t h, uint32_t tile, std::vector<uint32_t>& ib);
-// The title's own composite into an 8_8_8_8 display it blends its UI onto afterwards (taa.hudless
-// "rgba8_composite"), while HLX's composite route is not the one drawing that buffer: frame generation wants the
-// display target copied after that draw, before the UI (a display-wide copy per frame).
-bool FgHudlessDisplayWanted();
-// The translator, after such a composite has run: the dispatch copying its colour target into this frame's HUD-less
-// slot, as the real frame holds the scene (the profile's 8_8_8_8 repack). Refused (with hudless_skipped logged once)
-// when the target is not what the copy can read. True when emitted.
-bool FgHudlessDisplayCopy(const HudlessDisplay::DisplayTarget& target, std::vector<uint32_t>& ib);
-// HDR with a UI blended into the scene before the composite (taa.hudless.hdr_ui_blend_shader_hashes; the open-world
-// title blends its UI into the scene-referred intermediate with b5196ef7, then 7012ebb0 encodes PQ into the display,
-// so a copy after the composite holds the UI). Frame generation on and the HDR pass in use, no switch of its own:
-// - FgHdrUiSnapshot, before a draw: when `ps` is a listed UI blend and the frame's first, the dispatch copying its
-//   colour target (the scene alone) into one Kyty buffer (writes kTouchedSh; the caller adds the barriers and puts
-//   the title's registers back). The buffer is made once, on its own thread, at the first HDR frame that wants it.
-// - FgHdrReplayDraw, before the HDR composite: user data 0-1 pointed at a copy of the composite's descriptor table
-//   whose T# of that target reads the snapshot. The translator draws the composite once with it, copies the display
-//   as the HUD-less frame (FgHudlessDisplayCopy), restores user data 0-1, and the title's own draw then covers the
-//   display again. The T# is learned at a composite and used from the next frame on.
-bool FgHdrUiSnapshot(uint64_t ps, uint64_t target, uint32_t w, uint32_t h, uint32_t format, bool dcc, std::vector<uint32_t>& ib);
-bool FgHdrReplayDraw(uint64_t ps, const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib);
-// Right after FgHdrUiSnapshot emitted this frame's copy: user data 0-1 pointed at a copy of the UI blend's descriptor
-// table whose UI texture (T# +0x20) is an empty one, and in `cb_base` the snapshot's address for CB_COLOR0. The
-// translator draws the blend once into the snapshot with them (and puts CB_COLOR0 and user data 0-1 back): the blend
-// adds its full-screen dither without any UI (PPSA38500's b5196ef7 dithers every pixel, so a snapshot without it differs
-// from the real frame by one float step in half the pixels, which frame generation takes for UI).
-bool FgHdrUiBlendReplay(const uint32_t* ud, uint32_t have, std::vector<uint32_t>& ib, uint64_t* cb_base);
-// Presenter thread: the guide buffer once allocated (a new DMA-BUF fd the caller owns), else -1.
-int  FgBufferFd(uint64_t* size, uint64_t* generation);
+// PSSR frame generation (KYTY_PSSR_FRAMEGEN): the title's scene blit into the display, and a copy of that display
+// (before the UI is blended on) into this frame's HUD-less slot. The caller validates the colour target's layout.
+bool PssrSceneBlit(uint64_t ps);
+void PssrEdgeAA(uint64_t table, uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib);
+bool PssrStageBlitCapture(uint64_t table, uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib, uint64_t& reader);
+void PssrStageBlitComplete(uint64_t id, bool reached);
+bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uint32_t>& ib, uint64_t& reader);
+void PssrHudlessComplete(uint64_t id, bool reached);
+// Duplicate the DMA-BUF for a set held by FgTake. The caller owns the returned fd.
+int FgBufferFd(const FgFrame& frame, uint64_t* size);
 // Presenter, at a flip: the set of boundary `want` (the boundary that flip follows, FgFlipBoundary), held until
 // FgRelease; older ones are dropped. `want` 0 (unknown): the newest complete set newer than `after`.
 bool FgTake(uint64_t after, FgFrame* out, uint64_t want = 0);
@@ -253,12 +280,9 @@ void     FgNoteFlip(int index);
 // VideoOut, as it copies display buffer `index` for a flip: that flip's boundary (0: none known).
 uint64_t FgFlipBoundary(int index);
 // VideoOut, as the title registers a display buffer.
-// A title with render presets gets its render size at start: the preset's when it starts with HLX, its own native
-// one with the game's upscaler. 1: started at a preset's size, the game's upscaler is chosen now; 2: started at the
-// native size, HLX is chosen now; 0: the size matches the choice. (Menu: a restart applies it.)
-int  RenderSizeRestart();
 // videoOut: whether the title was told its display is HDR (picks the profile's HDR final composite pass).
 void NoteTitleHdr(bool hdr);
+int RenderSizeRestart();
 void FgAddDisplayBuffer(uint64_t addr, uint64_t size);
 // The translator, before each draw: whether to report colour targets (frame generation is on, buffers are known).
 bool FgWatchDisplay();

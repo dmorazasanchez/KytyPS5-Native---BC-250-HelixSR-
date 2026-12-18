@@ -16,7 +16,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for unit in ('kyty-lodhw', 'ps5-minimal-session', 'ps5-minimal-enter', 'ps5-minimal-return'):
         result = subprocess.run(['journalctl', '-b', '-u', unit, '-n', '150', '--no-pager'], capture_output=True, text=True, timeout=10)
         (tmp / (unit + '.log')).write_text(redact((result.stdout + result.stderr)[-150000:]))
-    roots = [Path(os.environ['KYTYPS5_DATA_ROOT']) / 'logs', Path(os.environ['KYTYPS5_CONFIG_ROOT'])]
+    roots = [Path(os.environ['KYTYPS5_STATE_ROOT']) / 'logs', Path(os.environ['KYTYPS5_DATA_ROOT']) / 'logs',
+             Path(os.environ['KYTYPS5_CONFIG_ROOT'])]
     logs = []
     for root in roots:
         if root.exists(): logs.extend(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.log','.jsonl'))

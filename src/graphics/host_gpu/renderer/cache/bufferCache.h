@@ -112,11 +112,12 @@ public:
 	// back: an import keeps its buffer alive), and the native mirror, behind the GPU. Returns the bytes dropped.
 	uint64_t           ForgetDmabufs(const std::vector<uint64_t>& inodes);
 
-private:
+	[[nodiscard]] std::vector<vk::DescriptorBufferInfo> ObtainNativeImageSourcePieces(uint64_t vaddr, uint64_t size);
 	// BC-250 native primary mode: a natively rendered image source copied on the GPU from the native
 	// path's exported buffers (dma-bufs, imported once each) into a mirror, instead of being read and
 	// uploaded by the CPU. nullptr when that is not possible.
 	Buffer* ObtainNativeImageSource(uint64_t vaddr, uint64_t size);
+private:
 	// The exported buffer behind `fd` as a VkBuffer, imported on first use and kept by inode (m_imported_dmabufs);
 	// nullptr when the import fails.
 	vk::Buffer ImportDmabuf(int fd, uint64_t bo_size);

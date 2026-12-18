@@ -17,8 +17,9 @@ listed here is a default: the player picks it (`KYTY_UPSCALE_PRESET` / `KYTY_UPS
 
 | File | Game (version tested) | Defaults |
 |---|---|---|
-| PPSA26344.json | Ghost of Yōtei 02.002.000 | HLX FSR 4, Quality preset, 4K output, FSR 3 frame generation |
-| PPSA21567.json | ASTRO BOT 01.018.000 (EU) | HLX FSR 4, Performance preset, FSR 3 frame generation |
+| PPSA38500.json, PPSA01547.json, PPSA29660.json | GTA VI | HLX DLSS E, Performance preset, 4K output, FSR 3 frame generation, FIFO presentation. The packaged selector checks the matched executable profile before enabling the live PSSR path. |
+| PPSA26344.json | Ghost of Yōtei 02.002.000 | Quality preset, 4K output, deferred VA disabled |
+| PPSA21567.json | ASTRO BOT 01.018.000 (EU) | HLX FSR 4, Quality preset, frame generation off |
 | PPSA21564.json | ASTRO BOT 01.019.000 (the other region) | Empty: nothing on by default. It exists so the run script sets up HLX for the shipped profile (the HLX set-up sits inside the title-defaults branch of kytyps5-run.sh) |
 | PPSA36082.json | Hades II 01.006.000 | `KYTY_NATIVE_GPU_DISPLAY_COPY=1`: draw video-out buffers without DCC and copy them plain to plain. With the default display-copy mode (2) the DCC-compressed video-out buffers are drawn and copied with DCC, but the copy decodes many 8x8 blocks as multicolor speckle noise over the whole picture (menus and gameplay); mode 1 is clean (2026-12-16, BC-250, native GPU; issue #58) |
 | PPSA12544.json | Hollow Knight: Silksong 01.000.010 | `KYTY_NATIVE_GPU_DISPLAY_COPY=1`, for the same DCC display-copy speckle noise as PPSA36082: mode 2 covers the title menu with multicolor noise; mode 1 renders the title menu, ACT 1 scene and gameplay cleanly at 60 fps (2026-12-16, BC-250, native GPU) |

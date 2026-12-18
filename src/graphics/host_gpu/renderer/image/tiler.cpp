@@ -8,6 +8,7 @@
 #include "gpu_tiler_shaders/gpu_tiler_prt_3d_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_prt_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_render_target_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_render_target_fragments_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_standard256_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_standard4_3d_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_standard4_spv.h"
@@ -74,6 +75,9 @@ TileManager::~TileManager() {
 	                     m_color_clear}) {
 		m_graphics.device.destroyPipeline(pipeline, nullptr);
 	}
+	m_graphics.device.destroyPipeline(m_fragment_pipeline, nullptr);
+	m_graphics.device.destroyPipelineLayout(m_fragment_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(m_fragment_descriptors, nullptr);
 	m_graphics.device.destroyPipelineLayout(m_pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_descriptor_layout, nullptr);
 }
@@ -326,6 +330,139 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
 	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
 	return {scratch.buffer, 0, linear_capacity};
+}
+
+TileManager::Result TileManager::DetileFragments(std::span<const vk::DescriptorBufferInfo> pieces,
+                                                const ImageInfo& info) {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_PRESENT_MULTI_DETILE");
+		return !v || std::strcmp(v, "0") != 0;
+	}();
+	const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
+	const auto& block = info.tiling.block;
+	if (!enabled || pieces.size() < 2 || pieces.size() > 8 ||
+	    m_graphics.max_push_descriptors < 9 || limits.maxPerStageDescriptorStorageBuffers < 9 ||
+	    limits.maxDescriptorSetStorageBuffers < 9 || limits.maxPushConstantsSize < 88 ||
+	    !CanUploadNativeVideoOut(info, info.pixel_format) || info.GetColorTransform() != ColorTransform::None ||
+	    block.family != TileBlockFamily::RenderTarget64KB || block.bytes_per_element != 4 ||
+	    block.block_width != 128 || block.block_height != 128 || block.block_depth != 1 ||
+	    block.block_size != 65536 || info.tiling.texel_width != 1 || info.tiling.texel_height != 1 ||
+	    info.first_tail_level == 0 || info.data.size > UINT32_MAX || (info.data.size & 3u)) return {};
+	struct Params {
+		std::array<uint32_t, 8> ends {}, bases {};
+		uint32_t width, height, pitch, columns, src, dst;
+	} params {};
+	static_assert(sizeof(Params) == 88);
+	const auto& mip = info.mip_layout[0];
+	const auto linear = info.LinearLayout();
+	const auto& staged = linear.mips[0];
+	const uint64_t width = info.extent.width, height = info.extent.height;
+	const uint64_t capacity = info.LinearSize();
+	const uint64_t columns = (uint64_t{mip.pitch}+127)/128;
+	const uint64_t rows = (height+127)/128;
+	if (!width || !height || mip.pitch < width || mip.height < height ||
+	    staged.pitch < width || mip.tail_x || mip.tail_y ||
+	    (mip.offset | staged.offset | capacity) & 3u ||
+	    mip.offset > info.data.size || mip.size > info.data.size - mip.offset ||
+	    !columns || rows > UINT32_MAX / columns ||
+	    rows * columns > mip.size / 65536 ||
+	    capacity > UINT32_MAX || capacity > limits.maxStorageBufferRange ||
+	    staged.offset > capacity || staged.size > capacity - staged.offset ||
+	    (height-1)*uint64_t{staged.pitch} + width > staged.size/4 ||
+	    (width+7)/8 > limits.maxComputeWorkGroupCount[0] ||
+	    (height+7)/8 > limits.maxComputeWorkGroupCount[1]) return {};
+	params.width = uint32_t(width); params.height = uint32_t(height);
+	params.pitch = staged.pitch; params.columns = uint32_t(columns);
+	params.src = uint32_t(mip.offset/4); params.dst = uint32_t(staged.offset/4);
+	std::array<vk::DescriptorBufferInfo, 8> inputs {};
+	uint64_t covered = 0;
+	const uint64_t alignment = std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
+	for (size_t i=0; i<pieces.size(); ++i) {
+		const auto& p = pieces[i];
+		const auto aligned = Common::AlignDown(p.offset, alignment);
+		const auto base = p.offset-aligned;
+		if (!p.buffer || !p.range || ((p.offset | p.range) & 3u) ||
+		    covered > info.data.size || p.range > info.data.size-covered ||
+		    base > limits.maxStorageBufferRange || p.range > limits.maxStorageBufferRange-base ||
+		    base+p.range > UINT32_MAX) return {};
+		covered += p.range;
+		params.ends[i] = uint32_t(covered/4);
+		params.bases[i] = uint32_t(base/4);
+		inputs[i] = {p.buffer, aligned, base+p.range};
+	}
+	if (covered != info.data.size) return {};
+	for (size_t i=pieces.size(); i<inputs.size(); ++i) {
+		inputs[i] = inputs[0]; // all descriptors valid; unused ranges never accessed
+		params.ends[i] = uint32_t(covered/4);
+	}
+	if (!m_fragment_attempted) {
+		m_fragment_attempted = true;
+		const std::array<vk::DescriptorSetLayoutBinding,2> bindings {{
+		    {0, vk::DescriptorType::eStorageBuffer, 8, vk::ShaderStageFlagBits::eCompute},
+		    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute}}};
+		vk::DescriptorSetLayoutCreateInfo di {};
+		di.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		di.bindingCount = uint32_t(bindings.size()); di.pBindings = bindings.data();
+		if (m_graphics.device.createDescriptorSetLayout(&di, nullptr, &m_fragment_descriptors) != vk::Result::eSuccess) return {};
+		const vk::PushConstantRange range {vk::ShaderStageFlagBits::eCompute, 0, sizeof(Params)};
+		vk::PipelineLayoutCreateInfo li {};
+		li.setLayoutCount = 1; li.pSetLayouts = &m_fragment_descriptors;
+		li.pushConstantRangeCount = 1; li.pPushConstantRanges = &range;
+		if (m_graphics.device.createPipelineLayout(&li, nullptr, &m_fragment_layout) != vk::Result::eSuccess) return {};
+		vk::ShaderModuleCreateInfo si {};
+		si.codeSize = sizeof(GPU_TILER_RENDER_TARGET_FRAGMENTS_SPV); si.pCode = GPU_TILER_RENDER_TARGET_FRAGMENTS_SPV;
+		vk::ShaderModule module {};
+		if (m_graphics.device.createShaderModule(&si, nullptr, &module) != vk::Result::eSuccess) return {};
+		vk::ComputePipelineCreateInfo ci {};
+		ci.stage.stage = vk::ShaderStageFlagBits::eCompute; ci.stage.module = module; ci.stage.pName = "main";
+		ci.layout = m_fragment_layout;
+		const auto rc = m_graphics.device.createComputePipelines(nullptr,1,&ci,nullptr,&m_fragment_pipeline);
+		m_graphics.device.destroyShaderModule(module,nullptr);
+		if (rc != vk::Result::eSuccess) {
+			m_graphics.device.destroyPipeline(m_fragment_pipeline,nullptr);
+			m_fragment_pipeline = nullptr;
+		}
+	}
+	if (!m_fragment_pipeline) return {};
+	auto scratch = GetScratchBuffer(capacity);
+	m_scheduler.EndRendering();
+	const auto command = m_scheduler.Current().Handle();
+	std::array<vk::BufferMemoryBarrier,9> barriers {};
+	for (size_t i=0; i<pieces.size(); ++i) {
+		auto& b = barriers[i];
+		b.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
+		b.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.buffer = pieces[i].buffer; b.offset = pieces[i].offset; b.size = pieces[i].range;
+	}
+	auto& output = barriers[pieces.size()];
+	output = barriers[0];
+	output.srcAccessMask |= vk::AccessFlagBits::eMemoryRead;
+	output.dstAccessMask = vk::AccessFlagBits::eShaderWrite;
+	output.buffer = scratch.buffer; output.offset = 0; output.size = capacity;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+	    vk::PipelineStageFlagBits::eComputeShader, {}, 0,nullptr,uint32_t(pieces.size()+1),barriers.data(),0,nullptr);
+	const vk::DescriptorBufferInfo target {scratch.buffer,0,capacity};
+	std::array<vk::WriteDescriptorSet,2> writes {};
+	writes[0].dstBinding=0; writes[0].descriptorCount=8;
+	writes[0].descriptorType=vk::DescriptorType::eStorageBuffer; writes[0].pBufferInfo=inputs.data();
+	writes[1].dstBinding=1; writes[1].descriptorCount=1;
+	writes[1].descriptorType=vk::DescriptorType::eStorageBuffer; writes[1].pBufferInfo=&target;
+	command.bindPipeline(vk::PipelineBindPoint::eCompute,m_fragment_pipeline);
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,m_fragment_layout,0,uint32_t(writes.size()),writes.data());
+	command.pushConstants(m_fragment_layout,vk::ShaderStageFlagBits::eCompute,0,sizeof(params),&params);
+	command.dispatch(uint32_t((width+7)/8),uint32_t((height+7)/8),1);
+	output.srcAccessMask=vk::AccessFlagBits::eShaderWrite;
+	output.dstAccessMask=vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,vk::PipelineStageFlagBits::eAllCommands,
+	    {},0,nullptr,1,&output,0,nullptr);
+	static bool reported = false;
+	if (!reported) {
+		reported = true;
+		std::fprintf(stderr,"[multi-detile] %ux%u, %zu fragments, %llu bytes read without mirror copy\n",
+		    params.width,params.height,pieces.size(),static_cast<unsigned long long>(covered));
+	}
+	return {scratch.buffer,0,capacity};
 }
 
 void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity,

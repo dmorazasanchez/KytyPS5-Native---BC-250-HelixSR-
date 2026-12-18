@@ -35,13 +35,17 @@ internal sealed class KytyCheatControls
         }
         else if (string.IsNullOrWhiteSpace(configuredPath) || !File.Exists(configuredPath))
         {
-            stack.Children.Add(Message("No cheats JSON is configured for this game. " +
-                "Set its JSON file path under Patches / Advanced, save, then reopen this window."));
+            stack.Children.Add(Message("No patch file is configured for this game. " +
+                "Set its JSON or XML file path under Patches / Advanced, save, then reopen this window."));
         }
         else if (!KytyBridge.PatchMatchesGame(configuredPath, gamePath, titleId))
         {
-            stack.Children.Add(Message("The configured cheat JSON does not match this game's " +
+            stack.Children.Add(Message("The configured patch file does not match this game's " +
                 "title ID or version. No cheats will be changed."));
+        }
+        else if (Path.GetExtension(configuredPath).Equals(".xml", StringComparison.OrdinalIgnoreCase))
+        {
+            stack.Children.Add(Message("PS Patch System XML is ready. Start the game, then use PS / F10 to select patches for the next launch. The XML stays unchanged; selections are stored in a separate .enabled file."));
         }
         else
         {

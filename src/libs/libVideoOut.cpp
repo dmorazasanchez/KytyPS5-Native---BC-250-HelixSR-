@@ -23,7 +23,6 @@ LIB_DEFINE(InitVideoOut_1) {
 	LIB_FUNC("HuViW4HnrOw", ::Libs::LibKernel::OnHostStack<&VideoOut::VideoOutSubmitChangeBufferAttribute2>::Call);
 	LIB_FUNC("N5KDtkIjjJ4", VideoOut::VideoOutUnregisterBuffers);
 	LIB_FUNC("CBiu4mCE1DA", VideoOut::VideoOutSetFlipRate);
-	LIB_FUNC("pA8xxaySl7A", VideoOut::VideoOutSetGlobalBlendSpace);
 	LIB_FUNC("HXzjK9yI30k", VideoOut::VideoOutAddFlipEvent);
 	LIB_FUNC("Xru92wHJRmg", VideoOut::VideoOutAddVblankEvent);
 	LIB_FUNC("keipklF0pMY", VideoOut::VideoOutAddPreVblankStartEvent);
@@ -52,6 +51,7 @@ LIB_DEFINE(InitVideoOut_1) {
 	LIB_FUNC("MCJ8SkzsQxY", VideoOut::VideoOutLatencyMeasureSetStartPoint);
 	LIB_FUNC("DYhhWbJSeRg", VideoOut::VideoOutColorSettingsSetGamma);
 	LIB_FUNC("pv9CI5VC+R0", VideoOut::VideoOutAdjustColor);
+	LIB_FUNC("pA8xxaySl7A", VideoOut::VideoOutSetGlobalBlendSpace);
 	LIB_FUNC("w7Ipp9Xl7hg", VideoOut::VideoOutAllowOutputResolutionWqhdDetection);
 }
 

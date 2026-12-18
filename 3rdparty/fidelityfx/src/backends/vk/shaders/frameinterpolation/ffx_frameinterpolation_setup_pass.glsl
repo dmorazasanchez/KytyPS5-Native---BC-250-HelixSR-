@@ -33,8 +33,9 @@
 #define FFX_FRAMEINTERPOLATION_BIND_UAV_OPTICAL_FLOW_MOTION_VECTOR_FIELD_Y      4
 #define FFX_FRAMEINTERPOLATION_BIND_UAV_DISOCCLUSION_MASK                       5
 #define FFX_FRAMEINTERPOLATION_BIND_UAV_COUNTERS                                6
+#define FFX_FRAMEINTERPOLATION_BIND_UAV_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME  7
 
-#define FFX_FRAMEINTERPOLATION_BIND_CB_FRAMEINTERPOLATION                       7
+#define FFX_FRAMEINTERPOLATION_BIND_CB_FRAMEINTERPOLATION                       8
 
 #include "frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h"
 #include "frameinterpolation/ffx_frameinterpolation_common.h"

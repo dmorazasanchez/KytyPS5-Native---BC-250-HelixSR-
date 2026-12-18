@@ -38,7 +38,7 @@ FfxFloat32x4 SpdLoadSourceImage(FfxInt32x2 tex, FfxUInt32 slice)
     FfxFloat32x4 fColor = LoadFrameInterpolationOutput(tex) * FfxFloat32(DisplaySize().x > 0);
 
     // reverse sample weights
-    fColor.w = ffxSaturate(1.0f - fColor.w);
+    fColor.w = ffxSaturate(1.0f - KytyHoleWeight(fColor.w));
 
 
     if (tex.x < InterpolationRectBase().x || tex.x >= (InterpolationRectSize().x + InterpolationRectBase().x) || tex.y < InterpolationRectBase().y ||

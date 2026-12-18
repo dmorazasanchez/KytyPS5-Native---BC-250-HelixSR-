@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Text;
+using System.Runtime.InteropServices;
 using ZstdSharp;
 
 namespace SharpEmu.HLE.FileSystem;
@@ -25,9 +26,11 @@ public sealed class ZArchive : IDisposable
     private const int FooterBytes = 16 * 6 + 32 + 8 + 4 + 4;
     private const uint FooterMagic = 0x169F52D6;
     private const uint FooterVersion1 = 0x61BF3A01;
+    private const uint FooterKyl4 = 0x4B594C34;
     private const uint FileFlag = 0x80000000;
     private const uint NameOffsetMask = 0x7FFFFFFF;
     private const int CacheBlocks = 64;
+    private const ulong MaxArchiveIndexBytes = 64 * 1024 * 1024;
 
     public const int InvalidNode = -1;
 
@@ -37,6 +40,10 @@ public sealed class ZArchive : IDisposable
     private readonly Node[] _nodes;
     private readonly ulong _dataOffset;
     private readonly ulong _dataSize;
+    private readonly bool _lz4;
+    public bool IsKyl4 => _lz4;
+    [DllImport("liblz4.so.1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int LZ4_decompress_safe(byte[] source, byte[] destination, int sourceSize, int destinationCapacity);
     private readonly object _gate = new();
     private readonly Decompressor _decompressor = new();
     private readonly byte[] _compressed = new byte[BlockSize];
@@ -65,7 +72,7 @@ public sealed class ZArchive : IDisposable
 
     public string Path { get; }
 
-    private ZArchive(string path, FileStream stream, OffsetRecord[] offsetRecords, byte[] names, Node[] nodes, ulong dataOffset, ulong dataSize)
+    private ZArchive(string path, FileStream stream, OffsetRecord[] offsetRecords, byte[] names, Node[] nodes, ulong dataOffset, ulong dataSize, bool lz4)
     {
         Path = path;
         _stream = stream;
@@ -74,6 +81,7 @@ public sealed class ZArchive : IDisposable
         _nodes = nodes;
         _dataOffset = dataOffset;
         _dataSize = dataSize;
+        _lz4 = lz4;
     }
 
     public static bool IsArchivePath(string? path) =>
@@ -111,7 +119,7 @@ public sealed class ZArchive : IDisposable
         var magic = BinaryPrimitives.ReadUInt32BigEndian(footer[(FooterBytes - 4)..]);
         var version = BinaryPrimitives.ReadUInt32BigEndian(footer[(FooterBytes - 8)..]);
         var totalSize = BinaryPrimitives.ReadUInt64BigEndian(footer[(FooterBytes - 16)..]);
-        if (magic != FooterMagic || version != FooterVersion1 || totalSize != length)
+        if (magic != FooterMagic || (version != FooterVersion1 && version != FooterKyl4) || totalSize != length)
         {
             return null;
         }
@@ -135,8 +143,10 @@ public sealed class ZArchive : IDisposable
         var (recordsOffset, recordsSize) = sections[1];
         var (namesOffset, namesSize) = sections[2];
         var (treeOffset, treeSize) = sections[3];
-        if (recordsSize == 0 || recordsSize % OffsetRecordBytes != 0 || recordsSize > uint.MaxValue ||
-            namesSize > int.MaxValue || treeSize == 0 || treeSize % NodeBytes != 0 || treeSize > int.MaxValue)
+        if (recordsSize == 0 || recordsSize % OffsetRecordBytes != 0 || recordsSize > MaxArchiveIndexBytes ||
+            namesSize > MaxArchiveIndexBytes || treeSize > MaxArchiveIndexBytes ||
+            treeSize == 0 || treeSize % NodeBytes != 0 ||
+            recordsSize + namesSize + treeSize > MaxArchiveIndexBytes)
         {
             return null;
         }
@@ -184,7 +194,7 @@ public sealed class ZArchive : IDisposable
             }
         }
 
-        return new ZArchive(path, stream, records, names, nodes, dataOffset, dataSize);
+        return new ZArchive(path, stream, records, names, nodes, dataOffset, dataSize, version == FooterKyl4);
     }
 
     // The node at the path, with '/' or '\' separators and names compared without case;
@@ -333,7 +343,8 @@ public sealed class ZArchive : IDisposable
         else
         {
             ReadExactly(_stream, _dataOffset + offset, _compressed.AsSpan(0, size));
-            if (!_decompressor.TryUnwrap(_compressed.AsSpan(0, size), data, out var produced) || produced != BlockSize)
+            if (_lz4 ? LZ4_decompress_safe(_compressed, data, size, data.Length) != BlockSize :
+                (!_decompressor.TryUnwrap(_compressed.AsSpan(0, size), data, out var produced) || produced != BlockSize))
             {
                 throw new InvalidDataException($"The archive block {block} does not decompress to {BlockSize} bytes.");
             }

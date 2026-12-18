@@ -38,7 +38,7 @@ Status ReadStatus(const char* path) {
 		}
 		const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
 		if (key == "percent") {
-			s.percent = std::clamp(std::atoi(value.c_str()), 0, 100);
+			s.percent = std::clamp(std::atoi(value.c_str()), -1, 100);
 		} else if (key == "state") {
 			s.state = value;
 		} else if (key == "title") {
@@ -83,7 +83,7 @@ int ShowProgressScreen(const char* status_path) {
 		return 1;
 	}
 	SDL_Window* window = SDL_CreateWindow("KytyPS5-Native setup", 1280, 720, SDL_WINDOW_FULLSCREEN);
-	MarkGamescopeWindow(window);
+	if (window != nullptr) MarkGamescopeWindow(window);
 	// Vulkan, as the game and the videos: under gamescope with Steam unloaded an OpenGL window stays black.
 	SDL_Renderer* renderer = window != nullptr ? SDL_CreateRenderer(window, "vulkan") : nullptr;
 	if (renderer == nullptr && window != nullptr) {

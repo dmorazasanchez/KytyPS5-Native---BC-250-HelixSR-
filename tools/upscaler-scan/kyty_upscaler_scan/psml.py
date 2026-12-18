@@ -53,11 +53,14 @@ PSML_ABIS = {
                    'motion_vector_scale': (0x4c, 8), 'motion_vector_offset': (0x54, 8), 'depth_range': (0x5c, 8),
                    'reset': (0x64, 1), 'option_flags': (0x68, 4), 'sharpness': (0x6c, 4)},
         'discriminators': {},
-        'source': 'AnyPS5 reverse-engineered Api.hpp via the Stage 2 registry (no real dispatch captured yet)',
+        'source': 'AnyPS5 reverse-engineered Api.hpp via the Stage 2 registry, observed on PPSA38500 PPSA38500 01.002.001 (2026-12-14)',
     },
 }
 # Other libScePsml imports, labelled for the report only.
 PSML_ROLES = {
+    'o+NM86gEwFE': 'initialize', '1ic5q-kdOsc': 'shared_requirements', 'gMduXCLYrNg': 'create_shared_resources',
+    '0GAw7SmkwII': 'release_shared_resources', '5z2gBlqxJ+0': 'context_requirements',
+    'm9JLPc3wOQw': 'create_context', 'Kyy1baXgaVU': 'release_context', 'ZLL31lzzxr4': 'dispatch_size',
     '3WVD91e12ZQ': 'initialize', '+2KpvixvL6E': 'shared_requirements', 'eWoKNeB6V-k': 'create_shared_resources',
     'jEevBXmagOQ': 'release_shared_resources', 'ArakEpzsZo0': 'context_requirements',
     'gxv3i+MTEzU': 'create_context', 'fccGInHrj8A': 'create_context', 'JaLBe0P3jSU': 'release_context',
