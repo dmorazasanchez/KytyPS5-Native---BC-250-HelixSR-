@@ -180,7 +180,7 @@ uint64_t StallStampAddr(uint64_t id, unsigned which);
 // the flip that shows that frame.
 // Fsr3: one generated frame per real one, the title at half the refresh rate. Fsr3Dynamic: frames generated only for
 // the vblanks the title misses (60 real frames: none; 45: 15; 30: one per real frame; 20: two).
-enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Count };
+enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, Count };
 // The title may run two frames ahead of the flip that shows one (with HLX's gate, further), and dynamic mode holds a
 // set from its flip until the generator has read it: 4 recycled a set still waiting for its flip every other frame.
 constexpr int kFgSets = 6;

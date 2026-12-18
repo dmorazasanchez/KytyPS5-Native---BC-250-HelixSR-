@@ -205,7 +205,7 @@ void SaveMenuChoice(bool write_upscaler, bool write_framegen, int pending_up = -
 	std::string up = write_upscaler ? kUpscaler[pending_up >= 0 ? pending_up : static_cast<int>(CurrentSettings().upscaler)] : read_key("upscaler");
 	const auto  fg = pending_fg >= 0 ? static_cast<FrameGenMode>(pending_fg) : FrameGen();
 	std::string fg_str = write_framegen
-	                         ? (fg == FrameGenMode::Off ? "off" : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic" : "fsr3")
+	                         ? (fg == FrameGenMode::Off ? "off" : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic" : fg == FrameGenMode::Mako ? "mako" : "fsr3")
 	                         : read_key("framegen");
 
 	std::error_code ec;

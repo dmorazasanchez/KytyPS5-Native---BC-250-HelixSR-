@@ -1,0 +1,42 @@
+#version 450
+// Kyty frame generation with MAKO FG (makoFrameGen.cpp): copies a frame between the presenter's images and the images
+// shared with mako-fg-host. Those are created with exactly STORAGE | SAMPLED usage (the program's rule for imported
+// images), so no transfer command can write or read them: a compute pass does both directions.
+//   mode 0: a plain copy (the formats convert through the normalized values: B8G8R8A8 or A2B10G10R10 SDR to R8G8B8A8,
+//           and A2B10G10R10 PQ to A2B10G10R10 PQ unchanged);
+//   mode 1: a linear SDR frame to sRGB-encoded values (MAKO FG's 8-bit SDR input is display-encoded);
+//   mode 2: back from sRGB-encoded to linear (the generated frame, for a linear SDR title).
+// Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kMakoCopySpv -o makoCopy.spv.h makoCopy.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Read through a sampler, written format-less (shaderStorageImageWriteWithoutFormat, as fgMvCheck.comp).
+layout(binding = 0) uniform sampler2D u_src;
+layout(binding = 1) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Pc {
+	ivec2 size;
+	int   mode;
+} pc;
+
+vec3 ToSrgb(vec3 c) {
+	c = clamp(c, 0.0, 1.0);
+	return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+vec3 ToLinear(vec3 c) {
+	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= pc.size.x || p.y >= pc.size.y) {
+		return;
+	}
+	vec4 c = texelFetch(u_src, p, 0);
+	if (pc.mode == 1) {
+		c.rgb = ToSrgb(c.rgb);
+	} else if (pc.mode == 2) {
+		c.rgb = ToLinear(c.rgb);
+	}
+	imageStore(u_dst, p, c);
+}

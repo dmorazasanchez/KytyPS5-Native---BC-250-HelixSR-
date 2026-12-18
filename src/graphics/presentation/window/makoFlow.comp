@@ -1,0 +1,78 @@
+#version 450
+// Kyty's own MAKO FG runtime (makoRuntime.cpp, KYTY_MAKO_FG_RUNTIME=kyty): turns the title's motion vectors (the frame
+// generation guides, nativeUpscaler.h FgFrame) into the flow tensor MAKO FG's compositor reads. Kyty's code, GPL-2.
+//
+// Input: the guide buffer (R16G16_FLOAT motion and R32_FLOAT depth planes at the guide size; previous position =
+// current + mv * mv_scale, in guide pixels). Each pixel takes the motion of the nearest surface (by depth) in its 3x3
+// neighbourhood, so a moving object's edge keeps the object's motion (as FSR 3 dilates its vectors).
+//
+// Output: 8 planes of fp32 at the guide size (cstep = w * h), pixels of the guide size, pointing backward from the
+// generated frame at time t: (F0x, F0y, F1x, F1y) into frame A (earlier) and frame B (later), written twice (planes
+// 0..3 and 4..7; with an all-zero mask the compositor reads 4..7). For a point that sits at q in B and moved there from
+// q + m in A: at time t it is at q + (1 - t) m, so F0 = t m and F1 = -(1 - t) m, with m read at the generated pixel.
+// With the HUD mask (zero_static = 1), planes 0..3 hold zero motion instead: the compositor reads them where the mask
+// says a static overlay is, so the HUD stays in place while the scene under it moves.
+//
+// Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kMakoFlowSpv -o makoFlow.spv.h makoFlow.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly buffer Guides {
+	uint g[];
+};
+layout(std430, binding = 1) writeonly buffer Flow {
+	float f[];
+};
+
+layout(push_constant) uniform Pc {
+	uint  mv_offset;    // in 4-byte words
+	uint  mv_pitch;     // in texels (4 bytes each)
+	uint  depth_offset; // in 4-byte words
+	uint  depth_pitch;
+	ivec2 size;         // guide size, also the flow tensor's
+	vec2  mv_scale;
+	float t;
+	uint  inverted;     // 1: larger depth is nearer
+	uint  zero_static;  // 1: planes 0..3 zero (the HUD's set)
+} pc;
+
+float Depth(ivec2 p) {
+	return uintBitsToFloat(g[pc.depth_offset + uint(p.y) * pc.depth_pitch + uint(p.x)]);
+}
+vec2 Motion(ivec2 p) {
+	return unpackHalf2x16(g[pc.mv_offset + uint(p.y) * pc.mv_pitch + uint(p.x)]) * pc.mv_scale;
+}
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= pc.size.x || p.y >= pc.size.y) {
+		return;
+	}
+	ivec2 best   = p;
+	float best_d = Depth(p);
+	for (int dy = -1; dy <= 1; dy++) {
+		for (int dx = -1; dx <= 1; dx++) {
+			const ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), pc.size - 1);
+			const float d = Depth(q);
+			const bool  nearer = pc.inverted != 0u ? d > best_d : d < best_d;
+			if (nearer) {
+				best   = q;
+				best_d = d;
+			}
+		}
+	}
+	vec2 m = Motion(best);
+	if (any(isnan(m)) || any(isinf(m))) {
+		m = vec2(0.0);
+	}
+	const vec2 f0 = pc.t * m;
+	const vec2 f1 = -(1.0 - pc.t) * m;
+	const uint cstep = uint(pc.size.x) * uint(pc.size.y);
+	const uint i     = uint(p.y) * uint(pc.size.x) + uint(p.x);
+	for (uint s = 0u; s < 2u; s++) {
+		const float k = s == 0u && pc.zero_static != 0u ? 0.0 : 1.0;
+		f[(s * 4u + 0u) * cstep + i] = k * f0.x;
+		f[(s * 4u + 1u) * cstep + i] = k * f0.y;
+		f[(s * 4u + 2u) * cstep + i] = k * f1.x;
+		f[(s * 4u + 3u) * cstep + i] = k * f1.y;
+	}
+}

@@ -3892,8 +3892,9 @@ void LoadSettings() {
 			}
 		}
 	}
-	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto
+	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto | fsr3_dynamic | mako (opt-in, not on the PSSR route)
 		g_framegen = std::strcmp(f, "fsr3") == 0 || std::strcmp(f, "auto") == 0 ? static_cast<int>(FrameGenMode::Fsr3)
+		             : std::strcmp(f, "mako") == 0 ? static_cast<int>(FrameGenMode::Mako)
 		             : std::strcmp(f, "fsr3_dynamic") == 0                      ? static_cast<int>(FrameGenMode::Fsr3Dynamic)
 		                                                                        : 0;
 		g_fg_when_slow = std::strcmp(f, "auto") == 0;
@@ -3940,7 +3941,7 @@ void LoadSettings() {
 		} else {
 			g_fg_lines = lines;
 			if (g_framegen.load() != int(FrameGenMode::Off)) {
-				g_framegen = int(FrameGenMode::Fsr3);
+				if (g_framegen.load() != int(FrameGenMode::Mako)) g_framegen = int(FrameGenMode::Fsr3);
 				// Launch also goes through the start guard, after the helper has acquired its memory.
 				g_fg_paused = true;
 			}
@@ -8773,7 +8774,7 @@ uint32_t FgDepthFlags() {
 static std::mutex g_fg_mode_mutex;
 void SetFrameGen(FrameGenMode m) {
 	if (!TitleSupported() || (m != FrameGenMode::Off && !FrameGenOutputSupported())) return;
-	if (GtaFgQuality() && m != FrameGenMode::Off) m = FrameGenMode::Fsr3;
+	if (GtaFgQuality() && m != FrameGenMode::Off && m != FrameGenMode::Mako) m = FrameGenMode::Fsr3;
 	else if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
 	const MemState ms = m == FrameGenMode::Off ? MemState {} : ReadMemState(true);
@@ -9135,6 +9136,7 @@ const char* FrameGenName(FrameGenMode m) {
 		case FrameGenMode::Off: return "Off";
 		case FrameGenMode::Fsr3: return "FSR 3 (2x)";
 		case FrameGenMode::Fsr3Dynamic: return "FSR 3 (dynamic 60)";
+		case FrameGenMode::Mako: return "MAKO FG (experimental)";
 		default: return "?";
 	}
 }

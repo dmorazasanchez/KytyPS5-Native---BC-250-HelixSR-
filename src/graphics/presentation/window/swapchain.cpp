@@ -20,11 +20,13 @@
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
+#include "graphics/presentation/vrr.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/directPresent.h"
 #include "graphics/presentation/window/frameGen.h"
+#include "graphics/presentation/window/makoRuntime.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
@@ -381,6 +383,7 @@ public:
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present(const Presenter::Frame* source);
 
+	[[nodiscard]] vk::PresentModeKHR PresentMode() const noexcept { return m_present_mode; }
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
 	}
@@ -428,6 +431,7 @@ private:
 	uint32_t                       m_image_index         = 0;
 	uint32_t                       m_frame_index         = 0;
 	// Image count of a released swapchain whose overlay objects were kept (0: none kept).
+	vk::PresentModeKHR             m_present_mode = vk::PresentModeKHR::eFifo;
 	uint32_t                       m_kept_image_count    = 0;
 };
 
@@ -486,6 +490,7 @@ struct Presenter::Impl {
 	// Frame generation 2x (window/frameGen.h): a flip shows the generated frame and leaves its real frame
 	// here for the next VideoOut tick (PresentPendingReal), one vblank later.
 	bool TryFrameGen(Frame& real);
+	bool TryMakoFrameGen(Frame& real);
 	bool PresentPendingReal();
 	// Dynamic frame generation (FrameGen::Dynamic): real frames are queued as they arrive, on vblank ticks; each tick
 	// shows the content of `tick - (M - 1)`, M the longest recent gap between real frames in ticks: a real frame
@@ -527,6 +532,7 @@ struct Presenter::Impl {
 	std::atomic<uint32_t> direct_streak {0};
 	std::atomic_bool      hdr_ever {false};
 	std::unique_ptr<FrameGen::Generator> fg;
+	MakoFrameGen::LocalPtr mako;
     // Own the asynchronous retirement; its future joins before the presenter/device is destroyed.
     std::future<void> fg_reclaim;
 	Frame*                               fg_real = nullptr;
@@ -658,6 +664,7 @@ void Swapchain::Create() {
 		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
+	m_present_mode = create_info.presentMode;
 	create_info.clipped = VK_TRUE;
 	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 	                     "vkCreateSwapchainKHR");
@@ -2669,7 +2676,65 @@ bool Presenter::Impl::PresentPendingReal() {
 }
 
 // Called with present_mutex held and `real` this flip's main-bus frame (owned: busy).
+
+bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
+    if (!mako) {
+        if (!NativeUpscaler::FgPresenterCanStart()) return false;
+        mako = MakoFrameGen::MakeLocal(window.graphic_ctx, present_scheduler);
+    }
+    if (!mako || MakoFrameGen::LocalFailed(*mako)) return false;
+    if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
+        MakoFrameGen::LocalReset(*mako); return false;
+    }
+    const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
+    auto ensure_view = [&](Frame& f) {
+        if (f.view) return true;
+        vk::ImageViewCreateInfo v {};
+        v.image = f.image.image; v.viewType = vk::ImageViewType::e2D; v.format = f.image.format;
+        v.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+        return window.graphic_ctx.device.createImageView(&v, nullptr, &f.view) == vk::Result::eSuccess;
+    };
+    if (!ensure_view(real)) return false;
+    Frame* generated = frames.Acquire(extent, real.image.format);
+    if (!generated->Configure(window.graphic_ctx, extent, real.image.format, true) ||
+        !(generated->image.usage & vk::ImageUsageFlagBits::eStorage) || !ensure_view(*generated)) {
+        frames.Release(generated); MakoFrameGen::LocalReset(*mako); return false;
+    }
+    generated->source_flags = real.source_flags;
+    generated->blank = false; generated->fg_generated = true;
+    generated->fg_boundary = 0; generated->fg_parent = real.fg_boundary; generated->fg_detail = nullptr;
+    auto& input = present_scheduler.BeginCommand();
+    real.Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+    const bool recorded = MakoFrameGen::LocalRecordInput(*mako, input.Handle(),
+        {real.view, extent, real.IsHdr(), real.IsLinear(), real.image.format, real.fg_boundary, real.image.image}, nullptr);
+    const auto in_tick = present_scheduler.Submit();
+    MakoFrameGen::LocalSubmitted(*mako, in_tick);
+    real.present_tick = std::max(real.present_tick, in_tick);
+    if (!recorded || !MakoFrameGen::LocalSchedule(*mako)) {
+        frames.Release(generated); return false;
+    }
+    auto& output = present_scheduler.BeginCommand();
+    generated->Transit(output.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
+    MakoFrameGen::LocalRecordOutput(*mako, output.Handle(),
+        {generated->view, extent, real.IsHdr(), real.IsLinear(), generated->image.format, 0, generated->image.image}, nullptr);
+    generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
+    const auto tick = present_scheduler.Submit();
+    MakoFrameGen::LocalSubmitted(*mako, tick);
+    generated->present_tick = tick;
+    auto& main = layers[0];
+    if (main.frame != nullptr) frames.Release(main.frame);
+    main = {generated, 0, false};
+    Present(); CountFgPresent(true); fg_real = &real;
+    return true;
+}
+
 bool Presenter::Impl::TryFrameGen(Frame& real) {
+    if (NativeUpscaler::FrameGen() == NativeUpscaler::FrameGenMode::Mako) {
+        if (!FrameGen::Active()) { mako.reset(); return false; }
+        return TryMakoFrameGen(real);
+    }
+    mako.reset();
+
 	if (fg_reclaim.valid()) {
         if (fg_reclaim.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
         fg_reclaim.get();
@@ -2719,6 +2784,11 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 	Frame*                 generated = nullptr;
 	bool                   shown     = false;
 	bool                   dumping   = false;
+	if (auto* trace = Kyty::CriticalPath::Get()) {
+		trace->Put(Kyty::CriticalPath::Event::FgInput, real.fg_boundary, Kyty::CriticalPath::Now(),
+		           VideoOut::Vrr::Active(), VideoOut::Vrr::DisplayHz(), static_cast<uint32_t>(swapchain.PresentMode()),
+		           extent.width, extent.height);
+	}
 	if (fg->Begin(command.Handle(), source)) {
 		const vk::Extent2D out_extent = fg->OutputExtent(extent);
 		generated        = frames.Acquire(out_extent, real.image.format);
