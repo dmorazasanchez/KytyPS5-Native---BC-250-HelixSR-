@@ -86,6 +86,14 @@ void CycleKeyboardPlayer();
 void SetButton(int id, uint32_t button, bool down);
 void SetAxis(int id, Axis axis, int value);
 void SetRightStick(int id, int x, int y);
+// Mouse-look v2: accumulated relative-mouse delta consumed at guest pad reads.
+void AddMouseDelta(float delta_x, float delta_y);
+void SetMouseGain(double gain);
+void SetGuestSlewOff(bool off);
+void SetGuestActionScale(double scale);
+void SetInVehicle(bool in_vehicle);
+bool InVehicle();
+void ClearMouseDelta();
 // A host input controller touch also presses the touch pad button unless click is false.
 void SetTouchPad(int id, int finger, bool down, float x, float y, bool click = true);
 // A touch on touchpad `touchpad` (SDL numbering) of a pad with `touchpads` touchpads, as the game's touch pad sees

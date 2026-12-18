@@ -401,6 +401,184 @@ static void PadDebugShake(PadData* data) {
 	}
 }
 
+// Mouse-look v2: host poll accumulates raw relative delta (8 ms); each guest pad
+// read consumes it once into the latest state snapshot, so no mouse motion is
+// overwritten between guest frames. Empty accumulator leaves the snapshot
+// untouched (a real gamepad sharing the player slot keeps working).
+std::atomic<double> g_mouse_acc_x{0.0};
+std::atomic<double> g_mouse_acc_y{0.0};
+std::atomic<double> g_mouse_gain{1.0};
+std::atomic<long long> g_stat_reads{0};
+std::atomic<long long> g_stat_ok{0};
+std::atomic<long long> g_stat_carry{0};
+std::atomic<double>    g_stat_linear{0.0};
+std::atomic<double>    g_stat_px{0.0};
+std::atomic<long long> g_stat_last_ms{0};
+std::atomic<long long> g_last_consume_ms{0};
+
+std::atomic<double> g_budget_x{0.0};
+std::atomic<bool>   g_guest_slew_off{false};
+std::atomic<double> g_guest_scale{1.0};
+std::atomic<bool>   g_in_vehicle{false};
+std::atomic<double> g_budget_y{0.0};
+std::atomic<double> g_sim_frac{0.0};
+
+void AddMouseDelta(float delta_x, float delta_y) {
+	g_mouse_acc_x.fetch_add(delta_x, std::memory_order_relaxed);
+	g_mouse_acc_y.fetch_add(delta_y, std::memory_order_relaxed);
+	g_stat_px.fetch_add(std::hypot(delta_x, delta_y), std::memory_order_relaxed);
+}
+
+void SetMouseGain(double gain) {
+	g_mouse_gain.store(gain, std::memory_order_relaxed);
+}
+
+void SetGuestSlewOff(bool off) {
+	g_guest_slew_off.store(off, std::memory_order_relaxed);
+}
+
+void SetGuestActionScale(double scale) {
+	g_guest_scale.store(scale, std::memory_order_relaxed);
+}
+
+void SetInVehicle(bool in_vehicle) {
+	g_in_vehicle.store(in_vehicle, std::memory_order_relaxed);
+}
+
+bool InVehicle() {
+	return g_in_vehicle.load(std::memory_order_relaxed);
+}
+
+void ClearMouseDelta() {
+	g_mouse_acc_x.store(0.0, std::memory_order_relaxed);
+	g_mouse_acc_y.store(0.0, std::memory_order_relaxed);
+	g_budget_x.store(0.0, std::memory_order_relaxed);
+	g_budget_y.store(0.0, std::memory_order_relaxed);
+	g_sim_frac.store(0.0, std::memory_order_relaxed);
+}
+
+static bool MouseStatsEnabled() {
+	static const bool on = std::getenv("KYTY_MOUSE_STATS") != nullptr;
+	return on;
+}
+
+static bool ConsumeMouseDelta(ControllerState& state) {
+	// v6 rotation-budget integrator (inverts GTA VI's traced stick->camera curve):
+	// budget Q (2D, units of full-stick frames at max rate) += px*kappa/(Omega*dt).
+	// Output deflection inverts radial deadzone + response curve; only the
+	// fraction actually delivered (slew-simulated) is subtracted from Q, so
+	// total rotation is proportional to total mouse travel at any speed/framerate.
+	g_stat_reads.fetch_add(1, std::memory_order_relaxed);
+	const long long now_ms =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(
+	        std::chrono::steady_clock::now().time_since_epoch())
+	        .count();
+	const long long last_consume =
+	    g_last_consume_ms.exchange(now_ms, std::memory_order_relaxed);
+	double dt_ms = last_consume == 0 ? 33.0 : static_cast<double>(now_ms - last_consume);
+	dt_ms        = std::clamp(dt_ms, 1.0, 100.0);
+	const double dt = dt_ms / 1000.0;
+
+	const double dx = g_mouse_acc_x.exchange(0.0, std::memory_order_relaxed);
+	const double dy = g_mouse_acc_y.exchange(0.0, std::memory_order_relaxed);
+	const double sens  = g_mouse_gain.load(std::memory_order_relaxed);
+	const double scale = g_guest_scale.load(std::memory_order_relaxed);
+	// kappa=0.18 deg/px (2000px/360deg) at sens=1; Omega heading/pitch at S=1.65,
+	// multiplied by guest action scale (4.0 once the tuning patcher applies it).
+	const double gh = sens > 0.0 ? 0.18 * sens / (210.4 * scale * dt) : 0.0;
+	const double gp = sens > 0.0 ? 0.18 * sens / (133.7 * scale * dt) : 0.0;
+	double qx = g_budget_x.load(std::memory_order_relaxed) + dx * gh;
+	double qy = g_budget_y.load(std::memory_order_relaxed) + dy * gp;
+	double m = std::hypot(qx, qy);
+	if (m > 15.0) {
+		// Cap queued rotation at 15 full-stick frames (~0.5 s at 30 fps): excess
+		// flick demand is discarded so the camera stops promptly after the mouse.
+		const double s = 15.0 / m;
+		qx *= s;
+		qy *= s;
+		m = 15.0;
+	}
+	constexpr double DZ = 0.206; // guest deadzone slider 4 (traced)
+	const auto curveA = [](double mt) {
+		return mt <= 0.9 ? 0.8642 * mt * mt : 0.70 + 0.05 * std::sqrt(10.0 * (mt - 0.9));
+	};
+	const auto deliveredF = [&curveA](double mt, double sc) {
+		const double mc = std::min(1.0, mt * sc);
+		return std::min(curveA(mc), mc) * mt / 0.75;
+	};
+	const double mt32 = std::clamp((32.0 / 127.0 - DZ) / (1.0 - DZ), 0.0, 1.0);
+	const double QMIN = deliveredF(mt32, scale);
+	if (m < QMIN || sens <= 0.0) {
+		if (m >= QMIN) {
+			g_stat_carry.fetch_add(1, std::memory_order_relaxed);
+		}
+		g_budget_x.store(qx, std::memory_order_relaxed);
+		g_budget_y.store(qy, std::memory_order_relaxed);
+		return false;
+	}
+	const double frac = std::min(m, 1.0);
+	double       mt   = 1.0;
+	{
+		double lo = 0.0, hi = 1.0;
+		for (int i = 0; i < 24; i++) {
+			const double mid = 0.5 * (lo + hi);
+			if (deliveredF(mid, scale) < frac) { lo = mid; } else { hi = mid; }
+		}
+		mt = 0.5 * (lo + hi);
+	}
+	const double u     = DZ + (1.0 - DZ) * mt;
+	double       dmag  = std::floor(127.0 * u);
+	dmag               = std::clamp(dmag, 32.0, 127.0);
+	const double dirx  = qx / m;
+	const double diry  = qy / m;
+	const double dvx   = std::trunc(dirx * dmag);
+	const double dvy   = std::trunc(diry * dmag);
+	const double dlen  = std::hypot(dvx, dvy);
+	const double mt2   = std::clamp((dlen / 127.0 - DZ) / (1.0 - DZ), 0.0, 1.0);
+	const double mc2   = std::min(1.0, mt2 * scale);
+	const double mag_t = std::min(curveA(mc2), mc2);
+	double       sim       = g_sim_frac.load(std::memory_order_relaxed);
+	const bool   slew_off  = g_guest_slew_off.load(std::memory_order_relaxed);
+	const double up_rate   = slew_off ? 1000.0 : 8.4;
+	const double down_rate = slew_off ? 1000.0 : 9.0;
+	if (sim < mag_t) {
+		sim = std::min(mag_t, sim + up_rate * dt);
+	} else {
+		sim = std::max(mag_t, sim - down_rate * dt);
+	}
+	g_sim_frac.store(sim, std::memory_order_relaxed);
+	const double delivered = sim * mt2 / 0.75;
+	qx -= dirx * delivered;
+	qy -= diry * delivered;
+	g_budget_x.store(qx, std::memory_order_relaxed);
+	g_budget_y.store(qy, std::memory_order_relaxed);
+
+	state.axes[static_cast<int>(Axis::RightX)] =
+	    std::clamp(128 + static_cast<int>(dvx), 0, 255);
+	state.axes[static_cast<int>(Axis::RightY)] =
+	    std::clamp(128 + static_cast<int>(dvy), 0, 255);
+
+	g_stat_ok.fetch_add(1, std::memory_order_relaxed);
+	g_stat_linear.fetch_add(m, std::memory_order_relaxed);
+	{
+		long long last = g_stat_last_ms.load(std::memory_order_relaxed);
+		if (last == 0) {
+			g_stat_last_ms.store(now_ms, std::memory_order_relaxed);
+		} else if (MouseStatsEnabled() && now_ms - last >= 5000) {
+			g_stat_last_ms.store(now_ms, std::memory_order_relaxed);
+			const long long reads = g_stat_reads.exchange(0, std::memory_order_relaxed);
+			const long long oks   = g_stat_ok.exchange(0, std::memory_order_relaxed);
+			const long long carry = g_stat_carry.exchange(0, std::memory_order_relaxed);
+			const double    lin   = g_stat_linear.exchange(0.0, std::memory_order_relaxed);
+			const double    px    = g_stat_px.exchange(0.0, std::memory_order_relaxed);
+			std::fprintf(stderr,
+			             "[mousev6stats] reads=%lld ok=%lld carry=%lld avg_budget=%.3f px_in=%.0f\n",
+			             reads, oks, carry, oks > 0 ? lin / static_cast<double>(oks) : 0.0, px);
+		}
+	}
+	return true;
+}
+
 static void pad_fill_data(PadData* data, const ControllerState& state, bool connected,
                           int connected_count) {
 	EXIT_IF(data == nullptr);
@@ -1999,6 +2177,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ControllerState state;
 
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	ConsumeMouseDelta(state);
 	if (connected) TracePadSample(handle, 1);
 
 	pad_fill_data(data, state, connected, connected_count);
@@ -2034,6 +2213,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 		ret_num = 1;
 	}
 
+	if (connected && ret_num > 0) ConsumeMouseDelta(states[ret_num - 1]);
 	if (connected) TracePadSample(handle, ret_num);
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count);

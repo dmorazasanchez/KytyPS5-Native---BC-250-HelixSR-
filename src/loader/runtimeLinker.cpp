@@ -1495,6 +1495,11 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	auto* libc = Common::File::IsFileExisting(libc_path) ? LoadProgram(libc_path) : nullptr;
 	RelocateAll();
 
+	if (!m_programs.empty()) {
+		GamePatch::StartGuestTuningPatcher(m_programs.front()->base_vaddr,
+		                                   m_programs.front()->mapped_size);
+	}
+
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 	AstroTiming::Install(m_programs.empty() ? nullptr : m_programs.front());
 #endif

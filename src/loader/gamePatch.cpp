@@ -7,6 +7,8 @@
 #include "loader/elf.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
+#include "libs/controller.h"
+#include "graphics/presentation/window/hostInput.h"
 
 #include <Zydis/Zydis.h>
 #include <algorithm>
@@ -27,6 +29,10 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <thread>
+#include <chrono>
+#include <cmath>
+#include <unordered_set>
 
 namespace Loader::GamePatch {
 
@@ -956,6 +962,255 @@ CheatToggleResult ToggleCheat(size_t index) {
         "Applied immediately. Selection saved for next launch." :
         "Saved. Restart the game to apply this code-hook change.";
     return {true, changed_live, g_live_status};
+}
+
+namespace {
+
+// --- Guest tuning patcher (mnk-mod Tuning port): disables look slew/snap and
+// edge-ramp accel thresholds for PPSA38500 v01.002.001 at runtime.
+// Signature-gated: does nothing on any other build.
+std::atomic<bool> g_tuner_started{false};
+
+bool TunerRangeAccessible(uint64_t addr, size_t size, bool require_write) {
+	if (addr < 0x10000ull || size == 0 || addr > UINT64_MAX - size) return false;
+	uint64_t       cur = addr;
+	const uint64_t end = addr + size;
+	while (cur < end) {
+		Libs::LibKernel::Memory::VirtualQueryInfo info{};
+		if (Libs::LibKernel::Memory::KernelVirtualQuery(
+		        reinterpret_cast<const void*>(cur), 0, &info, sizeof(info)) != 0) {
+			return false;
+		}
+		if (!info.is_committed || info.end <= cur) return false;
+		const bool readable = (info.protection & 0x5) != 0;
+		const bool writable = (info.protection & 0x2) != 0;
+		if (!readable || (require_write && !writable)) return false;
+		cur = static_cast<uint64_t>(info.end);
+	}
+	return true;
+}
+
+bool TunerRead(uint64_t addr, void* dst, size_t size) {
+	if (!TunerRangeAccessible(addr, size, false)) return false;
+	std::memcpy(dst, reinterpret_cast<const void*>(addr), size);
+	return true;
+}
+
+bool TunerWrite(uint64_t addr, const void* src, size_t size) {
+	if (!TunerRangeAccessible(addr, size, true)) return false;
+	std::memcpy(reinterpret_cast<void*>(addr), src, size);
+	Common::VirtualMemory::FlushInstructionCache(addr, size);
+	return true;
+}
+
+template <typename T>
+bool TunerReadT(uint64_t addr, T* out) {
+	return TunerRead(addr, out, sizeof(T));
+}
+
+template <typename T>
+bool TunerWriteT(uint64_t addr, const T& val) {
+	return TunerWrite(addr, &val, sizeof(T));
+}
+
+constexpr uint64_t TUNER_ACCEL_TP_OFF = 0xB1690C0;
+constexpr uint64_t TUNER_ACCEL_FP_OFF = 0xB169508;
+constexpr uint64_t TUNER_POOL_OFF     = 0xAE76D78;
+constexpr uint64_t TUNER_CONST1000_OFF = 0x9AAA4B0;
+
+bool TunerIsLookInputVtable(uint64_t off) {
+	return off == 0xA2F9230 || off == 0xA2F92D0 || off == 0xA2F9370 || off == 0xA2F8430;
+}
+
+bool TunerIsLookMetaVtable(uint64_t off) {
+	return off == 0xA2EA4D8 || off == 0xA2EA498;
+}
+
+void GuestTuningPatcher(uint64_t base, uint64_t mapped_size) {
+	const auto in_module = [mapped_size](uint64_t off, size_t sz) {
+		return off < mapped_size && sz <= mapped_size - off;
+	};
+	if (base == 0 || !in_module(TUNER_ACCEL_TP_OFF, 4) || !in_module(TUNER_CONST1000_OFF, 4)) {
+		return;
+	}
+	const auto nearf = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+	bool       sig   = false;
+	for (int i = 0; i < 720 && !sig; i++) {
+		float tp = 0.0f, fp = 0.0f, c1000 = 0.0f;
+		if (TunerReadT(base + TUNER_ACCEL_TP_OFF, &tp) && TunerReadT(base + TUNER_ACCEL_FP_OFF, &fp) &&
+		    TunerReadT(base + TUNER_CONST1000_OFF, &c1000) && nearf(tp, 0.925f) && nearf(fp, 0.9f) &&
+		    nearf(c1000, 1000.0f)) {
+			sig = true;
+		} else {
+			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		}
+	}
+	if (!sig) {
+		std::fprintf(stderr, "[guest-tuner] signature mismatch; disabled\n");
+		return;
+	}
+	std::fprintf(stderr, "[guest-tuner] signature ok; applying camera tuning patches\n");
+	std::unordered_set<uint64_t> patched_params, patched_metas;
+	bool                         slew_off_set = false;
+	bool                         scale_done    = false;
+	bool                         scale_alogged = false;
+	bool                         prev_vehicle   = false;
+	auto                         next_scan    = std::chrono::steady_clock::now();
+	for (;;) {
+		for (const uint64_t off : {TUNER_ACCEL_TP_OFF, TUNER_ACCEL_FP_OFF}) {
+			float cur = 0.0f;
+			const float two = 2.0f;
+			if (TunerReadT(base + off, &cur) && !nearf(cur, two)) {
+				TunerWriteT(base + off, two);
+			}
+		}
+		{
+			uint32_t acount2 = 0;
+			uint64_t arr2    = 0;
+			if (TunerReadT(base + 0xD7B30EC, &acount2) && TunerReadT(base + 0xD7B30EC + 4, &arr2) &&
+			    acount2 == 699 && arr2 != 0) {
+				const auto action_active = [&](uint32_t index, uint32_t hash) {
+					const uint64_t act = arr2 + static_cast<uint64_t>(index) * 0x160;
+					uint32_t       id = 0, flags = 0;
+					uint16_t       own = 0;
+					if (!TunerReadT(act + 0x128, &id) || !TunerReadT(act + 0x12C, &own) ||
+					    !TunerReadT(act + 0x158, &flags)) {
+						return -1;
+					}
+					if (id != hash || own != index) return -1;
+					return (flags & 2u) != 0 ? 1 : 0;
+				};
+				const int v = action_active(238, 0x5B9FD4E2u);
+				const int p = action_active(249, 0x8FD015D8u);
+				if (v >= 0 && p >= 0) {
+					const bool veh = (v != 0 && p != 0);
+					if (veh != prev_vehicle) {
+						prev_vehicle = veh;
+						Libs::Controller::SetInVehicle(veh);
+						Libs::Graphics::HostInputVehicleChanged(veh);
+						std::fprintf(stderr, "[guest-tuner] vehicle=%d\n", veh ? 1 : 0);
+					}
+				}
+			}
+		}
+		if (std::chrono::steady_clock::now() >= next_scan) {
+			next_scan = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+			std::unordered_set<uint64_t> cameras, metas;
+			uint64_t                   pool_ptr = 0;
+			struct PoolHead {
+				uint64_t base_addr;
+				uint32_t elem_size;
+				uint32_t count;
+			};
+			PoolHead head{};
+			if (TunerReadT(base + TUNER_POOL_OFF, &pool_ptr) && pool_ptr != 0 &&
+			    TunerRead(pool_ptr, &head, sizeof(head)) && head.elem_size >= 0x60 &&
+			    head.elem_size <= 0x10000 && head.count > 0 && head.count <= 200000 &&
+			    head.base_addr != 0) {
+				for (uint32_t i = 0; i < head.count; i++) {
+					const uint64_t elem = head.base_addr + static_cast<uint64_t>(i) * head.elem_size;
+					uint64_t       vt   = 0;
+					if (!TunerReadT(elem, &vt)) break;
+					if (!TunerIsLookInputVtable(vt - base)) continue;
+					uint64_t meta = 0, owner = 0;
+					TunerReadT(elem + 0x48, &meta);
+					TunerReadT(elem + 0x58, &owner);
+					if (owner != 0) cameras.insert(owner);
+					if (meta != 0) {
+						uint64_t mvt = 0;
+						if (TunerReadT(meta, &mvt) && TunerIsLookMetaVtable(mvt - base)) {
+							metas.insert(meta);
+						}
+					}
+				}
+			}
+			for (const uint64_t meta : metas) {
+				uint8_t snap = 0;
+				if (TunerReadT(meta + 0x3C, &snap) && snap != 0) {
+					const uint8_t zero = 0;
+					if (TunerWriteT(meta + 0x3C, zero)) patched_metas.insert(meta);
+				} else if (snap == 0) {
+					patched_metas.insert(meta);
+				}
+			}
+			for (const uint64_t cam : cameras) {
+				uint32_t count = 0;
+				uint64_t arr   = 0;
+				if (!TunerReadT(cam + 476, &count) || !TunerReadT(cam + 480, &arr) || arr == 0 ||
+				    count == 0 || count > 1024) {
+					continue;
+				}
+				for (uint32_t j = 0; j < count; j++) {
+					uint64_t param = 0;
+					if (!TunerReadT(arr + static_cast<uint64_t>(j) * 8, &param) || param == 0) continue;
+					uint64_t pvt = 0;
+					uint32_t pid = 0;
+					if (!TunerReadT(param, &pvt) || !TunerReadT(param + 24, &pid)) continue;
+					if (pvt - base != 0x9FB0C00 || pid != 58) continue;
+					const uint64_t target = base + TUNER_CONST1000_OFF;
+					uint64_t       p1 = 0, p2 = 0;
+					TunerReadT(param + 0x68, &p1);
+					TunerReadT(param + 0x70, &p2);
+					if (p1 == target && p2 == target) {
+						patched_params.insert(param);
+						continue;
+					}
+					if (TunerWriteT(param + 0x68, target) && TunerWriteT(param + 0x70, target)) {
+						patched_params.insert(param);
+					}
+				}
+			}
+			if (!patched_params.empty() && !slew_off_set) {
+				Libs::Controller::SetGuestSlewOff(true);
+				slew_off_set = true;
+				std::fprintf(stderr, "[guest-tuner] slew off on %zu cameras, snap off on %zu inputs\n",
+				             patched_params.size(), patched_metas.size());
+			}
+
+			if (!scale_done) {
+				uint32_t acount = 0;
+				uint64_t arr    = 0;
+				if (TunerReadT(base + 0xD7B30EC, &acount) && TunerReadT(base + 0xD7B30EC + 4, &arr) &&
+				    acount == 699 && arr != 0) {
+					struct LookAction { uint32_t index; uint32_t id; };
+					const LookAction look[2] = {{390, 0xA987235Fu}, {637, 0xD2047988u}};
+					int              found   = 0;
+					for (const auto& la : look) {
+						const uint64_t act = arr + static_cast<uint64_t>(la.index) * 0x160;
+						uint32_t       id  = 0;
+						if (!TunerReadT(act + 0x128, &id) || id != la.id) continue;
+						float sc = 0.0f;
+						if (!TunerReadT(act + 0x110, &sc)) continue;
+						if (sc == 4.0f) {
+							found++;
+						} else if (sc == 1.0f) {
+							const float four = 4.0f;
+							if (TunerWriteT(act + 0x110, four)) found++;
+						}
+					}
+					if (found >= 2) {
+						Libs::Controller::SetGuestActionScale(4.0);
+						scale_done = true;
+						std::fprintf(stderr, "[guest-tuner] action scale 4.0 applied (%d look actions)\n", found);
+					}
+					if (!scale_done && !scale_alogged) {
+						scale_alogged = true;
+						std::fprintf(stderr, "[guest-tuner] action scale not applied (count=%u found=%d)\n", acount, found);
+					}
+				}
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+	}
+}
+
+} // namespace
+
+void StartGuestTuningPatcher(uint64_t base_vaddr, uint64_t mapped_size) {
+	if (g_tuner_started.exchange(true)) {
+		return;
+	}
+	std::thread([base_vaddr, mapped_size] { GuestTuningPatcher(base_vaddr, mapped_size); }).detach();
 }
 
 bool Apply(const std::filesystem::path& plan_path, Program* main_program,

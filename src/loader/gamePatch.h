@@ -40,6 +40,7 @@ struct AppliedRange {
 bool Apply(const std::filesystem::path& plan_path, Program* main_program,
            const std::vector<Program*>& programs);
 bool ApplyPending(Program* program);
+void StartGuestTuningPatcher(uint64_t base_vaddr, uint64_t mapped_size);
 void Clear();
 
 } // namespace GamePatch

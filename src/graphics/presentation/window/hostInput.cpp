@@ -138,7 +138,7 @@ struct Binding {
 	std::size_t control      = INVALID_CONTROL;
 };
 
-constexpr int              MOUSE_POLL_INTERVAL_MS = 33;
+constexpr int              MOUSE_POLL_INTERVAL_MS = 2;
 constexpr uint64_t         CURSOR_IDLE_HIDE_MS    = 2000;
 constexpr std::string_view MOUSE_SENSITIVITY      = "MouseSensitivity=";
 constexpr std::string_view TOUCH_PARTICLE_SKIN    = "TouchParticleSkin=";
@@ -234,7 +234,7 @@ public:
 				const float sensitivity =
 				    std::strtof(value.c_str() + MOUSE_SENSITIVITY.size(), nullptr);
 				m_mouse_sensitivity =
-				    std::clamp(std::isfinite(sensitivity) ? sensitivity : 1.0f, 0.1f, 5.0f);
+				    std::clamp(std::isfinite(sensitivity) ? sensitivity : 1.0f, 0.1f, 30.0f);
 				continue;
 			}
 			if (entry.starts_with(TOUCH_PARTICLE_SKIN) || entry.starts_with("TouchCursorImage=")) {
@@ -543,20 +543,18 @@ void DefaultKeyboardInput(int key_code, bool down) {
 }
 
 void MouseToJoystick(float delta_x, float delta_y) {
-	const double distance = std::hypot(delta_x, delta_y);
-	const double scale =
-	    std::clamp(distance * GetInputMap().MouseSensitivity() + 16.0, 64.0, 128.0) / distance;
-	const auto map_axis = [scale](float delta) {
-		return std::clamp(128 + static_cast<int>(std::lround(delta * scale)), 0, 255);
-	};
-	Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, map_axis(delta_x),
-	                          map_axis(delta_y));
+	// v2: accumulate raw delta; the guest pad read consumes it once (see
+	// ConsumeMouseDelta in controller.cpp), so nothing is overwritten between
+	// guest frames. Gain 2*sensitivity is applied at consume time.
+	Controller::SetMouseGain(GetInputMap().MouseSensitivity());
+	Controller::AddMouseDelta(delta_x, delta_y);
 }
 
 void CenterMouseStick() {
 	if (!g_mouse.output) {
 		return;
 	}
+	Controller::ClearMouseDelta();
 	Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, 128, 128);
 	g_mouse.output = false;
 }
@@ -579,7 +577,8 @@ int PollMouse(uint64_t now_ms) {
 	float delta_y = 0;
 	SDL_GetRelativeMouseState(&delta_x, &delta_y);
 	if (delta_x == 0 && delta_y == 0) {
-		CenterMouseStick();
+		// No motion: accumulated delta stays pending for the next guest pad read;
+		// snapshots without consumed delta keep their (possibly gamepad) stick.
 	} else {
 		MouseToJoystick(delta_x, delta_y);
 		g_mouse.output = true;
@@ -766,6 +765,13 @@ void HostInputShutdown() {
 }
 
 void HostInputKey(int key_code, bool down) {
+	if (Controller::InVehicle()) {
+		switch (NormalizeKey(static_cast<SDL_Keycode>(key_code))) {
+			case SDLK_W: SetButton(Controller::PAD_BUTTON_R2, down); return;
+			case SDLK_S: SetButton(Controller::PAD_BUTTON_L2, down); return;
+			default: break;
+		}
+	}
 	const auto& map = GetInputMap();
 	if (map.Custom()) {
 		SetControl(map.FindKey(key_code), down);
@@ -775,10 +781,29 @@ void HostInputKey(int key_code, bool down) {
 }
 
 void HostInputMouseButton(uint8_t mouse_button, bool down) {
+	if (Controller::InVehicle() && mouse_button != 0) {
+		if (mouse_button == SDL_BUTTON_LEFT) {
+			SetButton(Controller::PAD_BUTTON_R1, down);
+			return;
+		}
+		if (mouse_button == SDL_BUTTON_RIGHT) {
+			SetButton(Controller::PAD_BUTTON_L1, down);
+			return;
+		}
+	}
 	const auto& map = GetInputMap();
 	if (map.Custom() && mouse_button != 0) {
 		SetControl(map.FindMouseButton(mouse_button), down);
 	}
+}
+
+void HostInputVehicleChanged(bool in_vehicle) {
+	(void)in_vehicle;
+	// Release vehicle-mode overrides so nothing sticks across the transition.
+	SetButton(Controller::PAD_BUTTON_R2, false);
+	SetButton(Controller::PAD_BUTTON_L2, false);
+	SetButton(Controller::PAD_BUTTON_R1, false);
+	SetButton(Controller::PAD_BUTTON_L1, false);
 }
 
 void HostInputMouseTouchPad(bool down, float x, float y) {
