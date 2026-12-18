@@ -102,7 +102,10 @@ State Poll() {
 	std::lock_guard<std::mutex> lock(m.mutex);
 	if (m.file == nullptr) CheckFile(m, now);
 	if (m.file == nullptr) return s;
-	const Header& h = m.file->header();
+	// Holds the mapping while its header is read: CheckFile below may replace m.file (a run killed earlier leaves a
+	// file that Vice Suite's loader replaces), and the old file would be unmapped under h.
+	const std::shared_ptr<const MappedFile> held = m.file;
+	const Header&                           h    = held->header();
 	if (h.magic != kMagic || h.width != kWidth || h.height != kHeight || h.picture_offset != kHeaderBytes) {
 		CheckFile(m, now);
 		return s;
