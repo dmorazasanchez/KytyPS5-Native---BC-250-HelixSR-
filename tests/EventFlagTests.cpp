@@ -118,7 +118,7 @@ void TestTimeoutAndCancel() {
 	Check(EventFlag::KernelWaitEventFlag(ef, 1, kOr, nullptr, &micros) == KERNEL_ERROR_ETIMEDOUT && micros == 0, "a timed wait times out");
 	std::atomic<int> canceled {0};
 	std::vector<std::thread> threads;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 24; i++) {
 		threads.emplace_back([&, i] {
 			if (EventFlag::KernelWaitEventFlag(ef, 1ull << i, kOr, nullptr, nullptr) == KERNEL_ERROR_ECANCELED) {
 				canceled++;
@@ -127,11 +127,11 @@ void TestTimeoutAndCancel() {
 	}
 	Settle();
 	int waiting = 0;
-	Check(EventFlag::KernelCancelEventFlag(ef, 0, &waiting) == OK && waiting == 3, "cancel counts the waiters");
+	Check(EventFlag::KernelCancelEventFlag(ef, 0, &waiting) == OK && waiting == 24, "cancel counts the waiters");
 	for (auto& t: threads) {
 		t.join();
 	}
-	Check(canceled.load() == 3, "cancel releases every waiter");
+	Check(canceled.load() == 24, "cancel releases every waiter");
 	EventFlag::KernelDeleteEventFlag(ef);
 }
 
@@ -189,7 +189,7 @@ void TestDeleteReleasesWaiters() {
 	auto             ef = Make(0);
 	std::atomic<int> deleted {0};
 	std::vector<std::thread> threads;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 24; i++) {
 		threads.emplace_back([&] {
 			if (EventFlag::KernelWaitEventFlag(ef, 1, kOr, nullptr, nullptr) == KERNEL_ERROR_EACCES) {
 				deleted++;
@@ -201,7 +201,7 @@ void TestDeleteReleasesWaiters() {
 	for (auto& t: threads) {
 		t.join();
 	}
-	Check(deleted.load() == 3, "delete releases every waiter");
+	Check(deleted.load() == 24, "delete releases every waiter");
 }
 
 double Seconds(std::chrono::steady_clock::time_point start) {

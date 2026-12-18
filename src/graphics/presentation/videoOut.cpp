@@ -254,6 +254,7 @@ struct VideoOutConfig {
 	VideoOutConfig*                     master      = nullptr;
 	uint32_t                            slave_count = 0;
 	int                                 flip_rate   = 0;
+	int                                 title_flip_rate = 0;
 	uint64_t                            output_mode        = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
 	float                               gamma              = 1.0f;
 	uint32_t                            global_blend_space = 0; // 0=GAMMA, 1=LINEAR
@@ -305,6 +306,12 @@ public:
 	// `vrr`: the vblank at monotonic second `now` is a VRR one (Vrr::Active), whose flips are due by time.
 	// `at`: the time that vblank counts from (KYTY_VRR_ANCHOR, Vrr::AnchorVblank); negative: `now`.
 	bool Flip(bool vrr = false, double now = 0, double at = -1.0);
+	// KYTY_VRR_TRACE: the submit and ready times (DirectNow) of the last flip Flip showed under VRR.
+	void LastShownTimes(double* submit, double* ready) {
+		Common::LockGuard lock(m_mutex);
+		*submit = m_last_shown_submit;
+		*ready  = m_last_shown_ready;
+	}
 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
 	bool     IsSafeForRendering(VideoOutConfig& cfg, int index, uint64_t before, uint64_t eop_mark);
 	// The reserved, not yet submitted EOP flip whose interrupt context is `ctx`; it then gets the
@@ -383,6 +390,7 @@ private:
 		uint32_t pixmap;
 		double   direct_sent;     // monotonic seconds when it was sent to the display
 		double   direct_deadline; // the watchdog's limit for its CompleteNotify
+		double submit_time = 0, ready_time = 0;
 	};
 	void SignalDoneLocked();
 	// A change that may let Flip show a group: wakes a VrrWait.
@@ -428,6 +436,7 @@ private:
 	Common::CondVar      m_vrr_cond;
 	uint64_t             m_vrr_serial  = 0;
 	bool                 m_vrr_waiting = false;
+	double m_last_shown_submit = 0, m_last_shown_ready = 0;
 
 	struct DirectToken {
 		VideoOutConfig* cfg;
@@ -728,6 +737,42 @@ static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
 }
 
+// Open ports whose title set another output mode than the default one (VideoOutConfigureOutput): what gives a title a
+// configured rate of 119 Hz or more (Vrr::TitleVblankHz).
+static std::atomic<int> g_high_rate_ports {0};
+
+// Under the port's mutex.
+static void SetOutputModeLocked(VideoOutConfig& cfg, uint64_t mode) {
+	const bool was  = cfg.output_mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT;
+	const bool is   = mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT;
+	cfg.output_mode = mode;
+	if (was != is) {
+		g_high_rate_ports.fetch_add(is ? 1 : -1, std::memory_order_relaxed);
+	}
+}
+
+// KYTY_VBLANK_HIGH_RATE=always: with a rate set by hand (--vblank-frequency), every title gets it, as before;
+// otherwise a configured 119 Hz or more only reaches a title that asked for it. With the display's rate (no rate set)
+// it does nothing (Vrr::HighRateAlwaysApplies).
+static bool HighRateAlways() {
+	static const bool always = [] {
+		const char* v = std::getenv("KYTY_VBLANK_HIGH_RATE");
+		return v != nullptr && std::string_view(v) == "always";
+	}();
+	return always;
+}
+
+// The vblank rate the title gets now (Vrr::TitleVblankHz); it follows the title's output mode as it changes.
+// The output's rate now: the configured one, or without one the display's (Vrr::OutputHz), which follows gamescope.
+static uint32_t OutputHzNow() {
+	return Vrr::OutputHz(Config::GetVblankFrequency(), Config::VblankFrequencyAuto(), Vrr::DisplayHz());
+}
+
+static uint32_t TitleVblankHzNow() {
+	return Vrr::TitleVblankHz(OutputHzNow(), g_high_rate_ports.load(std::memory_order_relaxed) > 0,
+	                          Vrr::HighRateAlwaysApplies(HighRateAlways(), Config::VblankFrequencyAuto()));
+}
+
 // KYTY_VRR_ANCHOR (read once; Vrr::ParseVrrAnchor): 1 counts VRR vblanks and the flips they show from their due
 // time (Vrr::AnchorVblank, Vrr::FlipShownAt); 0 only reports the lateness; unset keeps the old timing, silently.
 static int VrrAnchorMode() {
@@ -737,7 +782,7 @@ static int VrrAnchorMode() {
 
 // The timing of VRR vblanks now: the output mode's period and the display's highest refresh.
 static Vrr::Timing VrrTimingNow() {
-	return Vrr::MakeTiming(Config::GetVblankFrequency(), Vrr::DisplayHz());
+	return Vrr::MakeTiming(TitleVblankHzNow(), Vrr::DisplayHz());
 }
 
 // With VRR the flip rate counts time, not vblanks, which then come with the frames
@@ -1024,7 +1069,7 @@ int VideoOutDriver::Impl::Open(int bus_type, int index) {
 	if (++config.generation == 0) {
 		EXIT("video-out port generation wrapped\n");
 	}
-	config.output_mode               = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
+	SetOutputModeLocked(config, VIDEO_OUT_OUTPUT_MODE_DEFAULT);
 	config.flip_status               = VideoOutFlipStatus();
 	config.flip_status.flipArg       = -1;
 	config.flip_status.currentBuffer = -1;
@@ -1068,6 +1113,8 @@ bool VideoOutDriver::Impl::Close(int handle) {
 				output_mode_events = std::move(config.events->output_mode);
 			}
 			config.flip_rate   = 0;
+			config.title_flip_rate = 0;
+			SetOutputModeLocked(config, VIDEO_OUT_OUTPUT_MODE_DEFAULT);
 			master             = config.master;
 			config.master      = nullptr;
 
@@ -1211,8 +1258,9 @@ double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double las
 }
 
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
-	using Clock       = std::chrono::steady_clock;
-	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
+	using Clock = std::chrono::steady_clock;
+	uint32_t hz = 0, last_output = 0;
+	auto period = Clock::duration {};
 
 	static const bool use_spare_slot = [] {
 		const char* v = std::getenv("KYTY_FG_VRR_EARLY_REAL");
@@ -1223,6 +1271,26 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	double                   vrr_last_vblank = 0;
 	Vrr::AnchorStats         anchor_stats; // KYTY_VRR_ANCHOR=0/1: this thread's lateness since the last report
 	while (!token.stop_requested()) {
+		// The rate follows the title's output mode (TitleVblankHzNow); the VRR path reads it per vblank (VrrTimingNow).
+		const uint32_t output = OutputHzNow();
+		if (const uint32_t hz_now = TitleVblankHzNow(); hz_now != hz || output != last_output) {
+			// Said at every change; not at the start for a rate that was set and is given as it is (as before).
+			const bool automatic = Config::VblankFrequencyAuto();
+			if (hz != 0 || automatic || hz_now != output) {
+				std::fprintf(stderr, "video out: %u vblanks a second (output at %u Hz, %s%s)\n", hz_now, output,
+				             automatic ? "from the display" : "as set",
+				             output < Vrr::HIGH_RATE_HZ ? ""
+				             : Vrr::HighRateAlwaysApplies(HighRateAlways(), automatic) ? "; KYTY_VBLANK_HIGH_RATE=always"
+				             : hz_now == output       ? "; the title asked for the high-rate output mode"
+				                                      : "; the title has not asked for a high-rate output mode");
+			}
+			if (hz_now != hz) {
+				hz         = hz_now;
+				period     = Clock::duration(std::chrono::seconds(1)) / hz;
+				total_wait = {};
+			}
+			last_output = output;
+		}
 		// VRR (Vrr::Active): the vblank comes when a flip is ready and due, or one period after the
 		// last (longer while a flip is pending, up to the display's lowest refresh).
 		// It follows gamescope's VRR as it turns on and off; dynamic frame generation (Fsr3Dynamic)
@@ -1273,6 +1341,26 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			if (use_spare_slot && fg_mode == ::NativeUpscaler::FrameGenMode::Fsr3 &&
 			    Vrr::SpareRealSlot(for_flip, presented, elapsed, VrrTimingNow())) {
 				presented = m_presenter.PresentPendingFrame(false);
+			}
+			// KYTY_VRR_TRACE=<file> (diagnostic, read once): one CSV row per VRR vblank: when the thread woke, when the
+			// vblank was scheduled, the time it counts from, whether it came for a flip and showed one, and for a shown
+			// flip when the title submitted it and when its frame was done. Buffered, closed at exit; ~60 rows a second.
+			static FILE* vrr_trace = [] {
+				const char* path = std::getenv("KYTY_VRR_TRACE");
+				FILE*       f    = path != nullptr && path[0] != '\0' ? std::fopen(path, "w") : nullptr;
+				if (f != nullptr) {
+					std::fprintf(f, "wake_s,scheduled_s,at_s,for_flip,presented,submit_s,ready_s\n");
+					std::fprintf(stderr, "video out: KYTY_VRR_TRACE: one row per VRR vblank to %s\n", path);
+				}
+				return f;
+			}();
+			if (vrr_trace != nullptr) {
+				double submit = 0, ready = 0;
+				if (presented) {
+					m_flip_queue.LastShownTimes(&submit, &ready);
+				}
+				std::fprintf(vrr_trace, "%.6f,%.6f,%.6f,%d,%d,%.6f,%.6f\n", now, scheduled, at, for_flip ? 1 : 0,
+				             presented ? 1 : 0, presented ? submit : 0.0, presented ? ready : 0.0);
 			}
 			m_vrr_skip_serial = for_flip && !presented ? m_flip_queue.VrrSerial() : ~uint64_t {0};
 			if (!presented && m_presenter.NeedsSystemOverlayRefresh() && OverlayFrameReady()) {
@@ -1531,6 +1619,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 
 	Request r {};
 	r.id         = m_next_request_id++;
+	r.submit_time = DirectNow();
 	r.group      = cfg.master == nullptr ? r.id : 0;
 	r.cfg        = &cfg;
 	r.master     = cfg.master;
@@ -1835,6 +1924,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
 		request->state      = RequestState::Ready;
+		request->ready_time = DirectNow();
 		VrrChangedLocked();
 		m_mutex.Unlock();
 		return;
@@ -1868,6 +1958,22 @@ bool FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread, size_
 		}
 		Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::Flip);
 		if (timeout_us == 0) {
+			if (on_gpu_thread && Graphics::GuestGpu::DrainInSubmitWait() && Graphics::GuestGpu::IsGpuThread()) {
+				// KYTY_GPU_DRAIN_IN_SUBMIT_WAIT=1 (KytyPS5#2615): host work queued for the GPU thread
+				// (SendCommandSync: an unmap, a write-back wait, a buffer readback) runs while it waits
+				// here, so a thread that frees the slot only after its job returns is not held by it.
+				auto& gpu = m_presenter.Renderer().GetGpu();
+				if (gpu.HasPendingCommands()) {
+					m_mutex.Unlock();
+					gpu.RunPendingCommands();
+					m_mutex.Lock();
+					continue;
+				}
+				// SendCommand does not signal this wait (it takes no video-out lock): look again
+				// after at most a millisecond.
+				m_submit_slot_cond_var.WaitFor(&m_mutex, 1000);
+				continue;
+			}
 			m_submit_slot_cond_var.Wait(&m_mutex);
 			continue;
 		}
@@ -2162,6 +2268,8 @@ bool FlipQueue::Flip(bool vrr, double now, double at) {
 		if (vrr) {
 			// The due check above uses `now`; the recorded time is the anchored one (KYTY_VRR_ANCHOR), never
 			// earlier than this flip was due, so the next FlipDue keeps the flip rate exactly.
+			m_last_shown_submit = r.submit_time;
+			m_last_shown_ready = r.ready_time;
 			r.cfg->vrr_flip_time =
 			    at < 0 ? now : Vrr::FlipShownAt(at, now, Vrr::FlipDue(r.cfg->vrr_flip_time, r.cfg->flip_rate, timing));
 		}
@@ -2311,6 +2419,7 @@ bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {
 		                                  [request_id](const auto& o) { return o.id == request_id; }));
 	}
 	it->state      = RequestState::Ready;
+	it->ready_time = DirectNow();
 	it->direct     = true;
 	it->frame  = nullptr;
 	it->pixmap = slot.pixmap;
@@ -2725,6 +2834,44 @@ KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribu
 	attribute->dcc_control                 = dcc_control;
 }
 
+// KYTY_FLIP_RATE=0|1|2 overrides the title's rate (0: a flip at every vblank, 1: every second, 2: every third);
+// anything else leaves the title's own. A title that caps itself at 30 fps (rate 1) on a host with room for more then
+// flips up to the vblank frequency; a title whose own timing follows its frame rate may then run fast. The in-game
+// menu (Upscaling page) switches it while the game runs: VideoOutSetFlipRateOverride.
+static std::atomic<int> g_flip_rate_override {[] {
+	const char* v = std::getenv("KYTY_FLIP_RATE");
+	return v != nullptr && v[0] >= '0' && v[0] <= '2' && v[1] == '\0' ? v[0] - '0' : -1;
+}()};
+
+int VideoOutFlipRateOverride() {
+	return g_flip_rate_override.load(std::memory_order_acquire);
+}
+
+void VideoOutSetFlipRateOverride(int rate) {
+	rate = rate >= 0 && rate <= 2 ? rate : -1;
+	g_flip_rate_override.store(rate, std::memory_order_release);
+	for (int handle = 1; handle < VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX; handle++) {
+		if (auto* ctx = DriverState().Get(handle); ctx != nullptr) {
+			Common::LockGuard lock(ctx->mutex);
+			ctx->flip_rate = rate >= 0 ? rate : ctx->title_flip_rate;
+			if (LogFlips()) {
+				std::fprintf(stderr, "flip [%.2f]: rate %d (menu; the title asked for %d)\n", FlipLogMs(), ctx->flip_rate,
+				             ctx->title_flip_rate);
+			}
+		}
+	}
+}
+
+int VideoOutTitleFlipRate() {
+	for (int handle = 1; handle < VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX; handle++) {
+		if (auto* ctx = DriverState().Get(handle); ctx != nullptr) {
+			Common::LockGuard lock(ctx->mutex);
+			return ctx->title_flip_rate;
+		}
+	}
+	return -1;
+}
+
 KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 	PRINT_NAME();
 
@@ -2739,23 +2886,24 @@ KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 		return VIDEO_OUT_ERROR_INVALID_VALUE;
 	}
 
-	static const int forced_rate = ParseFlipRateOverride(std::getenv("KYTY_FLIP_RATE"));
-    bool fps_patch = false;
-    if (forced_rate >= 0) {
-        const auto cheats = Loader::GamePatch::ListCheats();
-        fps_patch = std::any_of(cheats.begin(), cheats.end(), [](const auto& c) {
-            return c.applied && (c.name == "60 FPS" || c.name.starts_with("60 FPS (") ||
-                c.name == "40 FPS" || c.name.starts_with("40 FPS (") ||
-                c.name == "Unlock FPS" || c.name.starts_with("Unlock FPS ("));
-        });
-    }
-	if (!fps_patch && forced_rate >= 0 && forced_rate != rate) {
-		LOGF("\trate %d requested by the title, using %d from KYTY_FLIP_RATE\n", rate, forced_rate);
-		rate = forced_rate;
+	const int forced    = VideoOutFlipRateOverride();
+	bool      fps_patch = false;
+	if (forced >= 0) {
+		const auto cheats = Loader::GamePatch::ListCheats();
+		fps_patch         = std::any_of(cheats.begin(), cheats.end(), [](const auto& c) {
+			return c.applied && (c.name == "60 FPS" || c.name.starts_with("60 FPS (") ||
+			                     c.name == "40 FPS" || c.name.starts_with("40 FPS (") ||
+			                     c.name == "Unlock FPS" || c.name.starts_with("Unlock FPS ("));
+		});
+	}
+	if (!fps_patch && forced >= 0 && forced != rate) {
+		LOGF("\trate %d from the title, %d by KYTY_FLIP_RATE\n", rate, forced);
 	}
 
 	Common::LockGuard lock(ctx->mutex);
-	ctx->flip_rate = rate;
+	ctx->title_flip_rate = rate;
+	ctx->flip_rate       = !fps_patch && forced >= 0 ? forced : rate;
+	rate                 = ctx->flip_rate;
 	if (LogFlips()) {
 		std::fprintf(stderr, "flip [%.2f]: rate %d (a flip every %d vblanks)\n", FlipLogMs(), rate, rate + 1);
 	}
@@ -3790,7 +3938,7 @@ KYTY_SYSV_ABI int VideoOutConfigureOutput(int handle, uint64_t mode,
 	}
 
 	ctx->mutex.Lock();
-	ctx->output_mode = mode;
+	SetOutputModeLocked(*ctx, mode);
 	TriggerVideoOutEvents(*ctx, VideoOutEventKind::OutputMode,
 	                      reinterpret_cast<void*>(ctx->output_mode));
 	ctx->mutex.Unlock();

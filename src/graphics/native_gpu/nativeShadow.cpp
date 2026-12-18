@@ -4173,48 +4173,15 @@ public:
 		// and the tracker sleeps on it instead of polling its slots every millisecond. KYTY_NATIVE_GPU_IRQ=0
 		// keeps the polling.
 		if (!EnvIs("KYTY_NATIVE_GPU_IRQ", "0")) {
-            void* user_signal_page=nullptr;
+			void* user_signal_page = nullptr;
 			// The patched amdgpu takes them from every ring. The stock one only from KFD queues (or with
 			// KYTY_NATIVE_GPU_STOCK_IRQ=1): the ACBs' points raise the event from their own KFD queues, a
 			// relay queue raises it for the gfx ring's (RelayIrq), and the tracker arms its mailbox
 			// (KfdEopEvent::Arm). KYTY_NATIVE_GPU_STOCK_IRQ=0 polls there instead.
 			if (KfdEopEvent::FromEveryRing() && !EnvIs("KYTY_NATIVE_GPU_STOCK_IRQ", "1")) {
-				m_irq_event = KfdEopEvent::Create(m_gem->KfdFd());
-                // New KFD kernels require a userspace-owned GTT signal page.
-                // A successful registration pins this page to the KFD process;
-                // retain it until process teardown, like other KFD runtime state.
-                if (m_irq_event == 0 && errno == ENOMEM) {
-                    uint32_t handle=0;
-                    int dma_fd=-1;
-                    uint64_t va=0, kfd_handle=0;
-                    constexpr uint64_t signal_bytes=4096ull*8;
-                    if(m_gem->CreateKfdBuffer(signal_bytes,true,&handle,&dma_fd,&va,&kfd_handle)) {
-                        struct kfd_ioctl_create_event_args ev {};
-                        ev.event_type=KFD_IOC_EVENT_SIGNAL;
-                        ev.auto_reset=1;
-                        ev.event_page_offset=kfd_handle;
-                        if(::ioctl(m_gem->KfdFd(),AMDKFD_IOC_CREATE_EVENT,&ev)==0) {
-                            m_irq_event=ev.event_id;
-                            void* mapped=::mmap(nullptr,signal_bytes,PROT_READ|PROT_WRITE,MAP_SHARED,dma_fd,0);
-                            if(mapped!=MAP_FAILED) {
-                                user_signal_page=mapped;
-                                std::fprintf(stderr,"KFD_SIGNAL_PAGE: CPU dma-buf mapping ready\n");
-                            } else {
-                                std::fprintf(stderr,"KFD_SIGNAL_PAGE: dma-buf mapping failed: %s\n",std::strerror(errno));
-                            }
-                            std::fprintf(stderr,"KFD_SIGNAL_PAGE: registered %llu bytes, event %u\n",
-                                (unsigned long long)signal_bytes,m_irq_event);
-                        } else {
-                            // Registration may already have succeeded before event creation
-                            // failed; don't free kernel-owned backing while the VM exists.
-                            std::fprintf(stderr,"KFD_SIGNAL_PAGE: create failed: %s\n",std::strerror(errno));
-                        }
-                    } else {
-                        std::fprintf(stderr,"KFD_SIGNAL_PAGE: allocation failed\n");
-                    }
-                }
+				m_irq_event = m_irq_signal.Open(*m_gem, false, true, &user_signal_page);
 			} else if (m_kfd_queues && !EnvIs("KYTY_NATIVE_GPU_STOCK_IRQ", "0") && m_submitter->CreateKfdRelay()) {
-				m_irq_event = m_irq_stock.Stock(m_gem->KfdFd());
+				m_irq_event = m_irq_signal.Open(*m_gem, true, EnvIs("KYTY_NATIVE_GPU_STOCK_SIGNAL_PAGE", "1"), &user_signal_page);
 				m_irq_relay = m_irq_event != 0;
 			}
 			// A title's interrupts with context ids reach it through the EOP log (patched amdgpu), raised
@@ -4442,7 +4409,7 @@ public:
 		} else {
 			m_irq_timeouts++;
 		}
-		m_irq_stock.Arm(); // before the tracker looks at its points again
+		m_irq_signal.Arm(); // before the tracker looks at its points again
 #else
 		(void)timeout_ms;
 #endif
@@ -9172,7 +9139,7 @@ private:
 	std::atomic<uint64_t> m_irq_relayed {0};      // points the relay queue took
 	std::atomic<uint64_t> m_irq_relay_missed {0}; // and those left to the backstop
 #if KYTY_GEM_BACKING_SUPPORTED
-	KfdEopEvent           m_irq_stock;            // its mailbox (m_irq_relay)
+	KfdEopEvent           m_irq_signal;            // its mailbox (m_irq_relay)
 	KfdEopLog             m_eop_log;              // a title's interrupts the GPU raises (SetGuestInterruptsOnGpu)
 	bool                  m_irq_ctx0 = false;     // those with context id 0 too (SetGuestInterruptsCtx0)
 #endif

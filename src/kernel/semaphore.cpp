@@ -1,4 +1,5 @@
 #include "kernel/semaphore.h"
+#include "common/liveFlags.h"
 #include "kernel/longWait.h"
 #include "kernel/waitSlot.h"
 
@@ -37,6 +38,15 @@ static bool SyncFastPath() {
 		return v != nullptr && v[0] == '1';
 	}();
 	return on;
+}
+
+static bool WakeUnlocked() {
+#ifdef KYTY_WAIT_SLOT_FUTEX
+	static const Common::Live::Int enabled("KYTY_SEMAPHORE_WAKE_UNLOCKED", 0);
+	return enabled.Get() > 0;
+#else
+	return false;
+#endif
 }
 
 class KernelSemaPrivate {
@@ -78,9 +88,9 @@ private:
 
 	void AddWaiter(WaitingThread* waiter);
 	bool RemoveWaiter(WaitingThread* waiter);
-	void WakeWaiters();
-	void WakeWaitersFast();
-	void ReleaseAll(Result result);
+	void WakeWaiters(WaitWakes& wakes);
+	void WakeWaitersFast(WaitWakes& wakes);
+	void ReleaseAll(Result result, WaitWakes& wakes);
 
 	std::mutex                  m_mutex;
 	std::string                 m_name;
@@ -100,13 +110,14 @@ private:
 
 KernelSemaPrivate::~KernelSemaPrivate() {
 	{
+		WaitWakes wakes(WakeUnlocked());
 		std::lock_guard lock(m_mutex);
 		m_status = Status::Deleted;
 		if (SyncFastPath()) {
 			m_deleted.store(true, std::memory_order_release);
 			m_num_waiters.fetch_add(1, std::memory_order_seq_cst);
 		}
-		ReleaseAll(Result::Deleted);
+		ReleaseAll(Result::Deleted, wakes);
 	}
 	while (m_inside.load(std::memory_order_acquire) > 0) {
 		Common::Thread::SleepMicro(10);
@@ -114,7 +125,7 @@ KernelSemaPrivate::~KernelSemaPrivate() {
 }
 
 // Under m_mutex: every waiter leaves with `result` (a cancel, a delete).
-void KernelSemaPrivate::ReleaseAll(Result result) {
+void KernelSemaPrivate::ReleaseAll(Result result, WaitWakes& wakes) {
 	auto waiters = std::move(m_waiting_threads);
 	m_waiting_threads.clear();
 	if (SyncFastPath() && !waiters.empty()) {
@@ -122,11 +133,12 @@ void KernelSemaPrivate::ReleaseAll(Result result) {
 	}
 	for (auto* waiter: waiters) {
 		waiter->result = result;
-		waiter->slot.Release();
+		wakes.Release(waiter->slot);
 	}
 }
 
 KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_waiting_threads) {
+	WaitWakes wakes(WakeUnlocked());
 	std::lock_guard lock(m_mutex);
 
 	if (set_count > m_max_count) {
@@ -147,7 +159,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_wait
 		m_count.store(set_count < 0 ? m_init_count : set_count, std::memory_order_relaxed);
 	}
 
-	ReleaseAll(Result::Canceled);
+	ReleaseAll(Result::Canceled, wakes);
 
 	return Result::Ok;
 }
@@ -157,6 +169,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Signal(int signal_count) {
 		return SignalFast(signal_count);
 	}
 
+	WaitWakes wakes(WakeUnlocked());
 	std::lock_guard lock(m_mutex);
 
 	if (m_status == Status::Deleted) {
@@ -171,7 +184,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Signal(int signal_count) {
 
 	m_count.store(count + signal_count, std::memory_order_relaxed);
 
-	WakeWaiters();
+	WakeWaiters(wakes);
 
 	return Result::Ok;
 }
@@ -191,11 +204,12 @@ KernelSemaPrivate::Result KernelSemaPrivate::SignalFast(int signal_count) {
 					return Result::Ok;
 				}
 				// A waiter arrived concurrently: wake it under the lock without double-adding signal_count.
+				WaitWakes wakes(WakeUnlocked());
 				std::lock_guard lock(m_mutex);
 				if (m_status == Status::Deleted) {
 					return Result::Deleted;
 				}
-				WakeWaitersFast();
+				WakeWaitersFast(wakes);
 				return Result::Ok;
 			}
 			if (m_num_waiters.load(std::memory_order_seq_cst) != 0 || m_deleted.load(std::memory_order_acquire)) {
@@ -204,6 +218,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::SignalFast(int signal_count) {
 		}
 	}
 
+	WaitWakes wakes(WakeUnlocked());
 	std::lock_guard lock(m_mutex);
 
 	if (m_status == Status::Deleted) {
@@ -222,7 +237,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::SignalFast(int signal_count) {
 		}
 	}
 
-	WakeWaitersFast();
+	WakeWaitersFast(wakes);
 
 	return Result::Ok;
 }
@@ -251,7 +266,7 @@ bool KernelSemaPrivate::RemoveWaiter(WaitingThread* waiter) {
 }
 
 // Under m_mutex, fast paths off: nothing else touches m_count.
-void KernelSemaPrivate::WakeWaiters() {
+void KernelSemaPrivate::WakeWaiters(WaitWakes& wakes) {
 	int count = m_count.load(std::memory_order_relaxed);
 	for (auto it = m_waiting_threads.begin(); it != m_waiting_threads.end() && count > 0;) {
 		WaitingThread* waiter = *it;
@@ -263,12 +278,12 @@ void KernelSemaPrivate::WakeWaiters() {
 		m_count.store(count, std::memory_order_relaxed);
 		waiter->result = Result::Ok;
 		it             = m_waiting_threads.erase(it);
-		waiter->slot.Release();
+		wakes.Release(waiter->slot);
 	}
 }
 
 // Under m_mutex, fast paths on: a lockless Wait or Signal may change m_count concurrently.
-void KernelSemaPrivate::WakeWaitersFast() {
+void KernelSemaPrivate::WakeWaitersFast(WaitWakes& wakes) {
 	for (auto it = m_waiting_threads.begin(); it != m_waiting_threads.end();) {
 		int cur = m_count.load(std::memory_order_seq_cst);
 		if (cur <= 0) {
@@ -286,7 +301,7 @@ void KernelSemaPrivate::WakeWaitersFast() {
 		waiter->result = Result::Ok;
 		it             = m_waiting_threads.erase(it);
 		m_num_waiters.fetch_sub(1, std::memory_order_seq_cst);
-		waiter->slot.Release();
+		wakes.Release(waiter->slot);
 	}
 }
 
@@ -372,6 +387,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::WaitFast(int need_count, uint32_t* 
 	WaitingThread waiter {};
 
 	{
+		WaitWakes wakes(WakeUnlocked());
 		std::lock_guard lock(m_mutex);
 
 		if (m_status == Status::Deleted) {
@@ -381,7 +397,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::WaitFast(int need_count, uint32_t* 
 		// Register in m_num_waiters before inspecting m_count (Dekker-ordered with lockless Signal). A lockless Signal
 		// may have added counts that a queued waiter needs: they go to it first.
 		m_num_waiters.fetch_add(1, std::memory_order_seq_cst);
-		WakeWaitersFast();
+		WakeWaitersFast(wakes);
 
 		int cur = m_count.load(std::memory_order_seq_cst);
 		while (cur >= need_count) {
@@ -404,9 +420,10 @@ KernelSemaPrivate::Result KernelSemaPrivate::WaitFast(int need_count, uint32_t* 
 	}
 
 	if (!WaitForRelease(&waiter.slot, infinitely, micros, start)) {
+		WaitWakes wakes(WakeUnlocked());
 		std::lock_guard lock(m_mutex);
 		// A signal may have released it since, or (a lockless one) added counts that do.
-		WakeWaitersFast();
+		WakeWaitersFast(wakes);
 		if (!waiter.slot.Released()) {
 			if (RemoveWaiter(&waiter)) {
 				m_num_waiters.fetch_sub(1, std::memory_order_seq_cst);

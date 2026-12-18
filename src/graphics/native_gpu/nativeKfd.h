@@ -593,24 +593,57 @@ public:
 		return on >= 1;
 	}
 
-	// The event's id, 0 when the kernel would not deliver it (stock amdgpu, or no KFD process).
-	static uint32_t Create(int kfd_fd) { return FromEveryRing() ? CreateEvent(kfd_fd, nullptr) : 0; }
-
-	// The event on any amdgpu, signaled from KFD queues only unless FromEveryRing; `Arm` its mailbox
-	// before every wait. 0 without KFD.
-	uint32_t Stock(int kfd_fd) {
-		uint64_t offset = 0;
-		const uint32_t id = CreateEvent(kfd_fd, &offset);
-		if (id == 0 || offset == 0 || id >= kSlots) {
-			return 0;
+	// Try legacy first. A user signal BO can already belong to the KFD
+	// process even on CREATE_EVENT failure. Retain its handles until exit.
+	template <typename Backing>
+	uint32_t Open(Backing& gem, bool stock, bool retry, void** user_page) {
+		*user_page = nullptr;
+		m_mailbox = nullptr;
+		const int fd = gem.KfdFd();
+		if (fd < 0) return 0;
+		constexpr size_t bytes = kSlots * sizeof(uint64_t);
+		int dma = -1;
+		kfd_ioctl_create_event_args event {};
+		event.event_type = KFD_IOC_EVENT_SIGNAL;
+		event.auto_reset = 1;
+		if (::ioctl(fd, AMDKFD_IOC_CREATE_EVENT, &event) != 0) {
+			const auto error = errno;
+			std::fprintf(stderr, "KfdEopEvent: CREATE_EVENT failed: %s\n", std::strerror(error));
+			if (!retry || error != ENOMEM) return 0;
+			uint32_t handle = 0;
+			uint64_t va = 0, kfd_handle = 0;
+			if (!gem.CreateKfdBuffer(bytes, true, &handle, &dma, &va, &kfd_handle) || !kfd_handle || dma < 0) return 0;
+			event = {};
+			event.event_type = KFD_IOC_EVENT_SIGNAL;
+			event.auto_reset = 1;
+			event.event_page_offset = kfd_handle;
+			if (::ioctl(fd, AMDKFD_IOC_CREATE_EVENT, &event) != 0) {
+				std::fprintf(stderr, "KFD_SIGNAL_PAGE: create failed: %s\n", std::strerror(errno));
+				return 0;
+			}
+			std::fprintf(stderr, "KFD_SIGNAL_PAGE: registered %zu bytes, event %u\n", bytes, event.event_id);
 		}
-		void* page = ::mmap(nullptr, kSlots * 8, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(offset));
+		const auto id = event.event_id;
+		if (!id || (!stock && dma < 0)) return id;
+		const auto slot = event.event_slot_index ? event.event_slot_index : id;
+		auto abandon = [&] {
+			kfd_ioctl_destroy_event_args destroy {};
+			destroy.event_id = id;
+			(void)::ioctl(fd, AMDKFD_IOC_DESTROY_EVENT, &destroy);
+			return 0u;
+		};
+		if (stock && (slot >= kSlots || (dma < 0 && !event.event_page_offset))) return abandon();
+		void* page = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, dma < 0 ? fd : dma,
+		                    dma < 0 ? static_cast<off_t>(event.event_page_offset) : 0);
 		if (page == MAP_FAILED) {
 			std::fprintf(stderr, "KfdEopEvent: signal page mmap failed: %s\n", std::strerror(errno));
-			return 0;
+			return stock ? abandon() : id; // only the relay requires CPU arming
 		}
-		m_mailbox = static_cast<volatile uint64_t*>(page) + id;
-		Arm();
+		if (dma >= 0) *user_page = page;
+		if (stock) {
+			m_mailbox = static_cast<volatile uint64_t*>(page) + slot;
+			Arm();
+		}
 		return id;
 	}
 
@@ -639,23 +672,6 @@ public:
 
 private:
 	static constexpr uint32_t kSlots = 4096; // KFD_SIGNAL_EVENT_LIMIT
-
-	static uint32_t CreateEvent(int kfd_fd, uint64_t* page_offset) {
-		if (kfd_fd < 0) {
-			return 0;
-		}
-		struct kfd_ioctl_create_event_args a {};
-		a.event_type = KFD_IOC_EVENT_SIGNAL;
-		a.auto_reset = 1;
-		if (::ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a) != 0) {
-			std::fprintf(stderr, "KfdEopEvent: CREATE_EVENT failed: %s\n", std::strerror(errno));
-			return 0;
-		}
-		if (page_offset != nullptr) {
-			*page_offset = a.event_page_offset;
-		}
-		return a.event_id;
-	}
 
 	volatile uint64_t* m_mailbox = nullptr;
 };

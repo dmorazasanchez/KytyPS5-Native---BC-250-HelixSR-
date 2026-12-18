@@ -273,6 +273,13 @@ void LiveScaleWorker(uint64_t base) {
 void LiveRenderScaleSetup(const Program* program) {
 	const char* v = std::getenv("KYTY_LIVE_RENDER_SCALE");
 	if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0 || program == nullptr) return;
+	const char* pssr      = std::getenv("KYTY_NATIVE_PSSR");
+	const char* pssr_live = std::getenv("KYTY_PSSR_LIVE");
+	if ((pssr != nullptr && (std::strcmp(pssr, "hlx-hdr") == 0 || std::strcmp(pssr, "linear") == 0)) ||
+	    (pssr_live != nullptr && std::strcmp(pssr_live, "1") == 0)) {
+		::printf("live render scale: skipped (native PSSR route owns mode-5 live resize)\n");
+		return;
+	}
 	std::vector<std::pair<double, float>> steps;
 	char*       end  = nullptr;
 	const bool  menu = std::strncmp(v, "menu", 4) == 0;

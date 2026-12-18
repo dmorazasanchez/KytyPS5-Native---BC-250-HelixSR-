@@ -605,7 +605,8 @@ PYJITTER
                     pssr_live=1
                 fi
                 gta_live=0 gta_pssr=1
-                unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY
+                unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY KYTY_LIVE_RENDER_SCALE
+                if [[ "$up_fg" == fsr3 && -z "$fg_fuse_present" ]]; then fg_fuse_present=0; fi
                 # Preserve explicit opt-in GPU timestamps on the PSSR route.
                 export KYTY_FRAMEGEN_TIMING="$fg_timing"
                 export KYTY_NATIVE_PSSR=hlx-hdr KYTY_GTA_PSSR_BASE=hlx-hdr KYTY_HLX_MEMORY_GUARD=1
@@ -636,6 +637,7 @@ PYJITTER
             # Match the tested FIFO run: follow Gamescope VRR unless explicitly overridden.
             # Leave DCC opt-in and retain direct detile as the import fallback.
             export KYTY_PRESENT_TILED_IMPORT=1
+            if [[ -z "$upscaler_fit" ]]; then upscaler_fit=1; fi
             if [[ "$fg_reconstruct" == 1 ]]; then export KYTY_FRAMEGEN_RECONSTRUCT=1; fi
             export KYTY_VRR_ANCHOR="${candidate_overrides[KYTY_VRR_ANCHOR]:-1}"
             export KYTY_FG_VRR_EARLY_REAL="${candidate_overrides[KYTY_FG_VRR_EARLY_REAL]:-1}"

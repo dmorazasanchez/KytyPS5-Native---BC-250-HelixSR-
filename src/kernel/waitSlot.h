@@ -12,6 +12,8 @@
 #include <cstdlib>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+#include <array>
+#include <vector>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -131,6 +133,46 @@ private:
 #ifndef KYTY_WAIT_SLOT_FUTEX
 	std::mutex              m_mutex;
 	std::condition_variable m_cv;
+#endif
+};
+
+// Declare before the object's lock guard, so futex syscalls run after
+// unlocking, including on early returns. Never keep a released WaitSlot.
+class WaitWakes {
+public:
+	explicit WaitWakes(bool enabled): m_enabled(enabled) {}
+	WaitWakes(const WaitWakes&) = delete;
+	WaitWakes& operator=(const WaitWakes&) = delete;
+
+	void Release(WaitSlot& slot) {
+#ifdef KYTY_WAIT_SLOT_FUTEX
+		if (m_enabled) {
+			if (auto* word = slot.ReleaseNoWake()) {
+				if (m_count < m_words.size()) {
+					m_words[m_count++] = word;
+				} else {
+					m_more.push_back(word);
+				}
+			}
+			return;
+		}
+#endif
+		slot.Release();
+	}
+
+	~WaitWakes() {
+#ifdef KYTY_WAIT_SLOT_FUTEX
+		for (size_t i = 0; i < m_count; ++i) WaitSlot::Wake(m_words[i]);
+		for (auto* word: m_more) WaitSlot::Wake(word);
+#endif
+	}
+
+private:
+	[[maybe_unused]] bool m_enabled;
+#ifdef KYTY_WAIT_SLOT_FUTEX
+	std::array<uint32_t*, 16> m_words;
+	size_t m_count = 0;
+	std::vector<uint32_t*> m_more;
 #endif
 };
 
