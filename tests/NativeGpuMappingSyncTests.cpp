@@ -29,12 +29,33 @@ static bool missing_live_flush = false;
 static int vm_flush_errno = 0;
 static unsigned vm_flush_calls = 0;
 
+static struct {
+	int legacy_error = 0;
+	bool reject = false;
+	unsigned slot = 6, destroyed = 0;
+} signal_mock;
+
 extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
 	va_list args;
 	va_start(args, request);
 	void* argument = va_arg(args, void*);
 	va_end(args);
-	if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT) {
+	if (request == AMDKFD_IOC_CREATE_EVENT) {
+		auto* a = static_cast<kfd_ioctl_create_event_args*>(argument);
+		if (!a->event_page_offset && signal_mock.legacy_error) {
+			errno = signal_mock.legacy_error;
+			return -1;
+		}
+		if (a->event_page_offset && (a->event_page_offset != 123 || signal_mock.reject)) {
+			errno = EINVAL;
+			return -1;
+		}
+		a->event_page_offset = 4096;
+		a->event_id = 4;
+		a->event_slot_index = signal_mock.slot;
+	} else if (request == AMDKFD_IOC_DESTROY_EVENT) {
+		signal_mock.destroyed++;
+	} else if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT) {
 		++fence_calls;
 		if (fail_fence.exchange(false)) {
 			errno = ETIME;
@@ -95,6 +116,56 @@ bool CpShadowTailOk(std::span<const uint32_t> ib) {
 	return std::ranges::equal(ib, kCpShadowOff);
 }
 
+static void TestSignalPages() {
+	struct FakeBacking {
+		int fd = ::memfd_create("kfd-events", MFD_CLOEXEC);
+		bool fail = false, bad_map = false;
+		int allocations = 0;
+		int KfdFd() const { return fd; }
+		bool CreateKfdBuffer(uint64_t bytes, bool coherent, uint32_t*, int* dma, uint64_t*, uint64_t* handle) {
+			Check(coherent && bytes == 32768, "coherent 32 KiB signal page");
+			allocations++;
+			*dma = bad_map ? 1000000000 : fd;
+			*handle = 123;
+			return !fail;
+		}
+	} gem;
+	Check(gem.fd >= 0 && !::ftruncate(gem.fd, 4096 + 32768), "mock event fd");
+	for (bool stock: {false, true}) {
+		KfdEopEvent ev;
+		void* page = nullptr;
+		signal_mock = {};
+		gem.allocations = 0;
+		gem.bad_map = false;
+		Check(ev.Open(gem, stock, true, &page) == 4 && !page && !gem.allocations, "legacy first");
+		signal_mock.legacy_error = EINVAL;
+		Check(!ev.Open(gem, stock, true, &page) && !gem.allocations, "retry only ENOMEM");
+		signal_mock.legacy_error = ENOMEM;
+		Check(!ev.Open(gem, stock, false, &page) && !gem.allocations, "disabled fallback");
+		gem.fail = true;
+		Check(!ev.Open(gem, stock, true, &page), "allocation failure");
+		gem.fail = false;
+		signal_mock.reject = true;
+		Check(!ev.Open(gem, stock, true, &page), "possibly partial registration");
+		signal_mock.reject = false;
+		gem.bad_map = true;
+		Check(ev.Open(gem, stock, true, &page) == (stock ? 0u : 4u) && !page, "only stock needs mailbox");
+		gem.bad_map = false;
+		Check(ev.Open(gem, stock, true, &page) == 4 && page, "userspace retry");
+		auto* mailbox = static_cast<uint64_t*>(page) + 6;
+		Check(*mailbox == uint64_t(stock), "kernel slot distinct from event id");
+		*mailbox = 0;
+		ev.Arm();
+		Check(*mailbox == uint64_t(stock), "stock rearm");
+		::munmap(page, 32768);
+		if (stock) {
+			signal_mock.slot = 4096;
+			Check(!ev.Open(gem, true, true, &page) && signal_mock.destroyed == 2, "reject out-of-range mailbox");
+		}
+	}
+	::close(gem.fd);
+}
+
 struct GemBackingMappingTest {
 	static void StreamSlots() {
 		std::unique_ptr<NativeSubmitter> sub(new NativeSubmitter);
@@ -137,6 +208,53 @@ struct GemBackingMappingTest {
 		block.bo.handle    = 501;
 		block.bo.dmabuf_fd = ::dup(g.m_mem_fd);
 		Check(block.bo.dmabuf_fd >= 0, "mock resident buffer fd");
+	}
+	static void FastViews(uint64_t base) {
+		auto g = Make();
+		MakeResident(*g);
+		g->m_alias = static_cast<uint8_t*>(::mmap(nullptr, g->m_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->m_mem_fd, 0));
+		Check(g->m_alias != MAP_FAILED, "map permanent alias");
+		Check(g->MapView(base, 0x4000, 0x4000, PROT_READ | PROT_WRITE) && g->BindView(base, 0x4000, 0x4000), "offset view");
+		std::vector<GemBacking::DmabufPiece> pieces;
+		Check(g->DmabufPieces(base, 8, pieces) && pieces.size() == 1 && pieces[0].bo_offset == 0x4000, "populate pieces");
+		g->m_alias[0x4001] = 123;
+		{
+			std::lock_guard lock(g->m_lock);
+			auto reader = std::async(std::launch::async, [&] {
+				uint8_t byte = 0;
+				return g->TryReadGuest(base + 1, &byte, 1) == 1 && byte == 123 &&
+				       g->DmabufPieces(base, 8, pieces) && pieces[0].bo_offset == 0x4000;
+			});
+			Check(reader.wait_for(2s) == std::future_status::ready && reader.get(), "indexed hit while writer holds GEM lock");
+			g->InvalidatePiecesUnlocked();
+			Check(g->m_known.empty(), "move drops cached descriptors before retirement");
+			GemBacking::Carve carve {};
+			carve.size = 0x4000;
+			carve.bo.dmabuf_fd = ::dup(g->m_mem_fd);
+			g->m_carves.emplace(0x4000, carve);
+		}
+		Check(g->DmabufPieces(base, 8, pieces) && pieces[0].fd == g->m_carves.begin()->second.bo.dmabuf_fd &&
+		          pieces[0].bo_offset == 0, "re-resolve newly carved backing");
+		Check(g->BindView(base, 0x4000, 0) && g->DmabufPieces(base, 8, pieces) &&
+		          pieces[0].fd == g->m_blocks.front().bo.dmabuf_fd, "VA reuse cannot hit old carve");
+
+		int fd = ::memfd_create("apr-source", MFD_CLOEXEC);
+		Check(fd >= 0 && ::write(fd, "abcd", 4) == 4, "alias input");
+		uint64_t dirty = 0;
+		auto invalidate = [&](uint64_t va, uint64_t n) { Check(va == base, "invalidate address"); dirty += n; };
+		auto never = [](auto, auto) { return false; };
+		Check(!g->PreadAlias(fd, 0, base, 4, [](auto, auto) { return true; }, invalidate), "watched fallback");
+		Check(!g->PreadAlias(fd, 0, base + 0x4000, 4, never, invalidate), "unbacked fallback");
+		int calls = 0;
+		Check(g->PreadAlias(fd, 1, base, 8, [&](auto, auto) { return ++calls == 2; }, invalidate) == 3 &&
+		          dirty == 3 && !std::memcmp(g->m_alias, "bcd", 3), "partial read, watch added during write");
+		Check(g->PreadAlias(fd, 0, base + 0x3ffe, 8, never, invalidate) == 2 &&
+		          !std::memcmp(g->m_alias + 0x3ffe, "ab", 2) && dirty == 3, "stop at view boundary");
+		GemBacking::s_mover_wants++;
+		Check(!g->PreadAlias(fd, 0, base, 4, never, invalidate), "mover takes precedence");
+		GemBacking::s_mover_wants--;
+		Check(!GemBacking::s_direct_writers.load(), "no writer retained");
+		::close(fd);
 	}
 	static uint64_t VaPoint(const GemBacking& g) { return g.m_va_point; }
 	static void CheckBusySource(GemBacking& g, uint64_t base) {
@@ -276,6 +394,16 @@ int main(int argc, char** argv) {
 		TestSelectiveFlush(base);
 		return 0;
 	}
+
+	if (argc == 2 && std::strcmp(argv[1], "--views") == 0) {
+		setenv("KYTY_NATIVE_GPU_INDEX_READ", "1", 1);
+		setenv("KYTY_NATIVE_GPU_PIECE_CACHE", "1", 1);
+		Libs::Graphics::NativeGpu::GemBackingMappingTest::FastViews(base);
+		std::puts("NativeGpuMappingSyncTests: views passed");
+		return 0;
+	}
+
+	Libs::Graphics::NativeGpu::TestSignalPages();
 
 	// 1. Standard synchronous bind + lock-free query concurrency while fence is held
 	Check(gem->MapView(base, 0x2000, 0, PROT_READ | PROT_WRITE), "MapView");
