@@ -21,6 +21,12 @@ inline void AppendStreamDone(std::vector<uint32_t>& ib, uint64_t address, uint32
 	                     static_cast<uint32_t>(address >> 32u), n});
 }
 
+// Separate scratch word immediately before WAIT_REG_MEM, same PFP write
+// encoding as the trampoline marker. This one cannot release anything.
+inline void AppendStreamDryMarker(std::vector<uint32_t>& ib, bool enabled, uint64_t address, uint32_t n) {
+	if (enabled) AppendStreamDone(ib, address, n);
+}
+
 // A bare terminator has only CONTEXT_CONTROL and padding. No continuation
 // writes done for it. The next head on this same gfx ring has necessarily
 // left it behind. Mark that fact *before* waiting for n, or after 60 such

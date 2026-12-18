@@ -4,6 +4,11 @@
 using namespace Libs::Graphics::NativeGpu;
 
 int main() {
+	std::vector<uint32_t> ib;
+	AppendStreamDryMarker(ib, false, 0x123400000838ull, 37);
+	assert(ib.empty());
+	AppendStreamDryMarker(ib, true, 0x123400000838ull, 37);
+	assert((ib == std::vector<uint32_t>{0xc0033700, 0x40000500, 0x838, 0x1234, 37}));
 	constexpr StreamVmSnapshot vm {1, 2, 3, 4};
 	constexpr uint64_t credited = (1ull << 62) | 2;
 	assert(StreamFlushCovered(vm, vm, 0, credited));

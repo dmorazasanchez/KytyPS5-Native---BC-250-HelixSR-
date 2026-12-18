@@ -1,6 +1,9 @@
 #include "graphics/native_gpu/nativePm4.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/native_gpu/nativeRewind.h"
+#include <condition_variable>
+#include <mutex>
 #include "NativeGpuPm4ResultCompare.h"
 
 #include <algorithm>
@@ -3772,6 +3775,62 @@ void TestFlattenIndirectBuffers() {
 	buf = nop_a;
 	buf.insert(buf.end(), {0xc0005900u, 0x00000000u});
 	Check(!FlattenIndirectBuffers(buf, &out) && out.empty(), "a REWIND still waiting for the CPU is not inlined");
+
+	{
+		using namespace Libs::Graphics::NativeGpu;
+		RewindWake wake;
+		RewindStop stop;
+		auto* packet = buf.data() + 2;
+		packet[1] = 0x1234;
+		auto parent = ib(buf, true);
+		auto root = ib(parent, true);
+		Check(FindRewindStop(root, &stop) && stop.deep == packet, "chain stop identifies exact REWIND");
+		Check(!wake.Patch(packet, 1) && !FindRewindStop(root, &stop), "early set before registration");
+		wake.Arm(packet);
+		Check(wake.Valid(packet), "pre-sleep check sees early publication");
+		Check(!wake.Patch(packet, 2) && packet[1] == 0x1234, "low state bit clears without losing other bits");
+		uint32_t other[] = {packet[0], 0};
+		Check(!wake.Patch(other, 1) && !wake.Valid(packet), "different packet cannot release worker");
+
+		// The consumer waits on a flag set under the mutex, so a spurious return cannot pass the check, and it
+		// releases the mutex before each join: the producer still needs it after its store.
+		std::mutex mutex;
+		std::condition_variable cv;
+		bool woken = false, matched = false;
+		int payload = 0;
+		std::unique_lock lock(mutex);
+		std::thread producer([&] {
+			{ std::lock_guard started(mutex); } // the consumer is inside wait_for
+			payload = 42;
+			const bool m = wake.Patch(packet, 1);
+			{
+				std::lock_guard published(mutex);
+				matched = m;
+				woken   = true;
+			}
+			cv.notify_one();
+		});
+		const bool late_woken = cv.wait_for(lock, std::chrono::seconds(5), [&] { return woken; });
+		lock.unlock();
+		producer.join();
+		Check(late_woken && matched && wake.Valid(packet) && payload == 42, "late publication wakes and exposes commands");
+		Check(wake.Patch(packet, 1) && packet[1] == 0x80001234, "repeated publication");
+		wake.Clear();
+		Check(!wake.Patch(packet, 1), "retired registration");
+		wake.Arm(packet);
+		wake.Patch(packet, 0);
+		// A direct guest store never notifies: only the worker's timed recheck sees it (1 ms polls, bounded).
+		std::thread direct([&] { std::atomic_ref<uint32_t>(packet[1]).store(0x80001234, std::memory_order_release); });
+		bool seen = false;
+		for (int i = 0; i < 5000 && !seen; i++) {
+			lock.lock();
+			seen = cv.wait_for(lock, std::chrono::milliseconds(1), [&] { return wake.Valid(packet); });
+			lock.unlock();
+		}
+		direct.join();
+		Check(seen, "timed recheck observes direct guest store without notification");
+		wake.Clear();
+	}
 
 	// A command buffer of many chunks, each ending in a valid REWIND and a chain to the next.
 	std::vector<std::vector<uint32_t>> chunks(20);

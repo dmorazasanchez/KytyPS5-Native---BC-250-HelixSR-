@@ -225,6 +225,7 @@ bool ShadowFlipTimingWanted();
 void ShadowFlipStats(double present_seconds);
 // KYTY_NATIVE_GPU_FLIP_TRACE: the title has just submitted a DCB (agc), before the pipeline takes it.
 void ShadowNoteDcbSubmit();
+void ShadowPatchRewind(uint32_t* cmd, uint8_t state);
 // (#62, txjc) Presentation is about to queue a short Vulkan copy on the gfx ring the title's chain runs on: with
 // KYTY_NATIVE_GPU_STREAM_YIELD=1 (and stream slices possible) the chain ends at its next chunk boundary.
 void ShadowYieldGfxRing();

@@ -1,5 +1,6 @@
 #include "common/quietPlay.h"
 #include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/native_gpu/nativeRewind.h"
 #include "graphics/native_gpu/flipTraceRings.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeTimestampLog.h"
@@ -150,6 +151,18 @@ static bool StreamYieldOn() {
 }
 std::atomic<uint64_t> g_gfx_yield_seq {0}; // ShadowYieldGfxRing
 std::atomic<uint64_t> g_stream_slices {0}, g_stream_yields {0};
+RewindWake g_rewind_wake;
+std::atomic<uint64_t> g_rewind_sets {0}, g_rewind_matches {0};
+
+static bool RewindWakeOn() {
+	static const bool on = [] {
+		// Opt-in until a matched A/B shows setter hits per invalid stop and a shorter valid-to-seen delay.
+		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_WAKE");
+		return v != nullptr && std::strcmp(v, "1") == 0;
+	}();
+	return on;
+}
+
 double                g_rewind_stop_t0 = 0.0;
 std::atomic<uint64_t> g_dcb_guest_dw {0};
 std::atomic<uint64_t> g_dcb_chunked {0};
@@ -3521,6 +3534,12 @@ public:
 				             static_cast<double>(g_acb_queued_us.exchange(0, std::memory_order_relaxed)) / 1e3 / jobs,
 				             static_cast<double>(g_acb_ahead.exchange(0, std::memory_order_relaxed)) / m_flips);
 			}
+			const auto sets = g_rewind_sets.exchange(0, std::memory_order_relaxed);
+			const auto matches = g_rewind_matches.exchange(0, std::memory_order_relaxed);
+			if (sets || matches || g_rewind_stops.load()) {
+				std::fprintf(stderr, "native shadow: REWIND wake=%d HLE valid sets=%" PRIu64 " matches=%" PRIu64 " flips=%u\n",
+				             RewindWakeOn(), sets, matches, static_cast<unsigned>(m_flips));
+			}
 			if (const uint64_t n = g_flatten_rewind_waits.exchange(0, std::memory_order_relaxed); n != 0 || g_rewind_stops.load() != 0) {
 				std::fprintf(stderr, "native shadow: inlining waited on REWIND valid %.2f times per flip, %.3f ms per flip, max %.3f ms; "
 				                     "stops at a REWIND %.2f per flip (%.2f down a chain), %.3f ms per flip until seen valid, max %.3f ms\n",
@@ -3531,6 +3550,11 @@ public:
 				             static_cast<double>(g_rewind_stop_us.exchange(0)) / 1e3 / m_flips,
 				             static_cast<double>(g_rewind_stop_max_us.exchange(0)) / 1e3);
 				g_rewind_stops.store(0);
+			}
+			if (m_dry_samples) {
+				std::fprintf(stderr, "native shadow: PFP at stream wait before publication %" PRIu64 "/%" PRIu64 "\n",
+				             m_dry_hits, m_dry_samples);
+				m_dry_hits = m_dry_samples = 0;
 			}
 			if (m_stream_chunks != 0 || m_stream_fallbacks != 0) {
 				std::fprintf(stderr,
@@ -4332,6 +4356,7 @@ public:
 		if (!m_stream_ready) {
 			*reinterpret_cast<volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamFlagOffset) = 0;
 			*reinterpret_cast<volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamDoneOffset) = 0;
+			if (StreamDryStats()) *reinterpret_cast<volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamDryOffset) = 0;
 			__sync_synchronize();
 			m_stream_counter = 0;
 			m_stream_ready   = true;
@@ -5928,6 +5953,10 @@ private:
 	// (Pm4Translator::SetCpShadowWaitOff) it goes off first, as at every GPU wait of a shadowing job: the worker may owe
 	// the next chunk for long, and a reset there must not find shadowing on. The next part turns it on again right
 	// after its counter write (m_stream_wait_off).
+	static bool StreamDryStats() {
+		static const bool enabled = EnvIs("KYTY_NATIVE_GPU_STREAM_DRY_STATS", "1");
+		return enabled;
+	}
 	void AppendStreamWaitLocked(std::vector<uint32_t>& ib, uint32_t n, bool shadow_on = false) {
 		const uint64_t flag  = m_submitter->ScratchVa() + kStreamFlagOffset;
 		const uint64_t tramp = m_submitter->ScratchVa() + StreamTrampOffset(n);
@@ -5935,6 +5964,7 @@ private:
 		if (m_stream_wait_off) {
 			ib.insert(ib.end(), kCpShadowWaitOff.begin(), kCpShadowWaitOff.end());
 		}
+		AppendStreamDryMarker(ib, StreamDryStats(), m_submitter->ScratchVa() + kStreamDryOffset, n);
 		ib.push_back(StatPkt3(0x3c, 6));                     // WAIT_REG_MEM
 		ib.push_back(5u | (1u << 4u) | (1u << 8u));          // greater or equal, memory, PFP
 		ib.push_back(static_cast<uint32_t>(flag));
@@ -6048,6 +6078,10 @@ private:
 			t[k++] = 0xffff1000u;
 		}
 		__sync_synchronize();
+		if (StreamDryStats() && va != 0) {
+			++m_dry_samples;
+			m_dry_hits += *reinterpret_cast<const volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamDryOffset) == n;
+		}
 		const uint64_t p0_before = p0_batch ? CpTrace::Now() : 0;
 		*reinterpret_cast<volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamFlagOffset) = n;
 		__sync_synchronize();
@@ -7989,7 +8023,10 @@ private:
 	// The stream counter and its trampolines, in the scratch page past the samples and tracker slots.
 	static constexpr uint32_t kStreamFlagOffset  = 2048;
 	static constexpr uint32_t kStreamDoneOffset  = 2052; // last trampoline passed by the PFP
+	static constexpr uint32_t kStreamDryOffset   = 2104; // diagnostic only, never proves slot retirement
 	static constexpr uint32_t kStreamTrampOffset = 2112;
+	static_assert(kStreamDryOffset + sizeof(uint32_t) <= kStreamTrampOffset);
+	uint64_t m_dry_samples = 0, m_dry_hits = 0;
 	// Exit guards (Pm4Translator::SetExitGuard): the gfx ring's abort word (0 while the title runs), the
 	// compute rings' run word (1), and the empty IB a gfx guard chains to, past the trampolines.
 	static constexpr uint32_t kExitAbortOffset = 2056;
@@ -7999,6 +8036,7 @@ private:
 	// KYTY_NATIVE_GPU_INJECT_HANG's wait word (Pm4Translator::SetInjectWait), between the run word and the trampolines:
 	// 0 from Init on, written by nobody but a stop's release of the injected wait.
 	static constexpr uint32_t kInjectOffset = 2064;
+	static_assert(kInjectOffset + sizeof(uint32_t) <= kStreamDryOffset);
 	// KYTY_NATIVE_GPU_INJECT_HANG=fault|spin's shader, past the GPU clock pairs (4096 + 2048 x 16), 256-byte aligned.
 	static constexpr uint32_t kInjectCodeOffset = 65536;
 	// The guest waits each emitted segment gives the GPU, until the GPU has passed the segment's end
@@ -8902,8 +8940,8 @@ private:
 				std::unique_lock<std::mutex> lock(m_mutex);
 				if (m_held > 0 || m_rewind_rest) {
 					// A label with no GPU writer shows up in memory when the tracker writes it, or when
-					// the GPU does and the fence (or this timeout) says so. Not a 50 us poll. A REWIND's valid
-					// bit only shows up in memory.
+					// the GPU does and the fence (or this timeout) says so. Not a 50 us poll. AGC wakes us for a matching REWIND.
+					// Check early stores before sleeping and still poll for direct guest writes.
 					// KYTY_NATIVE_GPU_REWIND_POLL_US: how often a REWIND the title has not set valid yet is looked at again.
 					static const auto poll = std::chrono::microseconds([] {
 						const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_POLL_US");
@@ -8911,7 +8949,10 @@ private:
 					}());
 					const bool open = m_rewind_rest && m_rewind_rest->continues;
 					m_cv.wait_for(lock, open ? std::chrono::microseconds(100) : m_rewind_rest ? poll : std::chrono::microseconds(2000),
-					              [this] { return !m_jobs.empty() || m_wake || !m_acb_done.empty(); });
+					              [this] {
+					              return !m_jobs.empty() || m_wake || !m_acb_done.empty() ||
+					                     (m_rewind_rest && RewindWakeOn() && RewindWake::Valid(m_rewind_rest->buffer));
+				              });
 					if (open && Shadow::Instance().StreamCloseWanted(0.5)) {
 						// KeepResident waits for an idle GPU, or the title takes long: the CP stops waiting on our trampoline.
 						Shadow::Instance().EndOpenStream();
@@ -8925,7 +8966,7 @@ private:
 			}
 			const double picked = NowSecShadow();
 			const uint64_t p0_poll = m_rewind_rest && m_rewind_rest->p0_parent != 0 ? CpTrace::Now() : 0;
-			if (m_rewind_rest && (__atomic_load_n(&m_rewind_rest->buffer[1], __ATOMIC_ACQUIRE) & 0x80000000u) != 0) {
+			if (m_rewind_rest && RewindWake::Valid(m_rewind_rest->buffer)) {
 				const uint64_t p0_seen = p0_poll != 0 ? CpTrace::Now() : 0;
 				const uint64_t p0_gate = m_rewind_rest->p0_fragment;
 				if (p0_seen != 0) {
@@ -8936,6 +8977,7 @@ private:
 				// The title set the REWIND valid: the rest of its buffer, then what waited behind it, then the new jobs.
 				std::deque<Job> round;
 				round.push_back(std::move(*m_rewind_rest));
+				g_rewind_wake.Clear();
 				m_rewind_rest.reset();
 				{
 					const auto us = static_cast<uint64_t>((picked - g_rewind_stop_t0) * 1e6);
@@ -9024,9 +9066,10 @@ private:
 							if (p0_scan != 0) {
 								rest.p0_invalid = p0_scan;
 								CpTrace::Get()->Put(P0Event::RewindStop, rest.p0_parent, rest.p0_fragment,
-								                    p0_stop, job.p0_fragment, p0_scan);
+								                    p0_stop, job.p0_fragment, p0_scan, reinterpret_cast<uint64_t>(rest.buffer));
 							}
 							m_rewind_rest  = std::move(rest);
+							g_rewind_wake.Arm(m_rewind_rest->buffer);
 							g_rewind_stop_t0 = NowSecShadow();
 						}
 						if (stop.deep == nullptr) {
@@ -10913,6 +10956,21 @@ void ShadowSetTessellationRings(uint64_t tf_ring_base, uint32_t tf_ring_bytes, u
 
 void ShadowYieldGfxRing() {
 	if (StreamYieldOn()) g_gfx_yield_seq.fetch_add(1, std::memory_order_release);
+}
+
+void ShadowPatchRewind(uint32_t* cmd, uint8_t state) {
+	auto* trace = CpTrace::Get();
+	const auto before = trace ? CpTrace::Now() : 0;
+	const bool matched = g_rewind_wake.Patch(cmd, state);
+	if (trace) {
+		trace->Put(P0Event::RewindSet, reinterpret_cast<uint64_t>(cmd), before, CpTrace::Now(), state & 1u,
+		           matched, RewindWakeOn());
+	}
+	if ((state & 1u) != 0) g_rewind_sets.fetch_add(1, std::memory_order_relaxed);
+	if (matched) {
+		g_rewind_matches.fetch_add(1, std::memory_order_relaxed);
+		if (RewindWakeOn()) LabelPipeline::Instance().WakeHeld();
+	}
 }
 
 void ShadowNoteDcbSubmit() {

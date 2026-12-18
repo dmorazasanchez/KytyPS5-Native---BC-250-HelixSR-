@@ -4036,7 +4036,7 @@ int KYTY_SYSV_ABI AgcRewindPatchSetRewindState(uint32_t* cmd, uint8_t state) {
 		return GRAPHICS5_ERROR_INVALID_PACKET;
 	}
 
-	cmd[1] = (cmd[1] & 0x7fffffffu) | (static_cast<uint32_t>(state) << 31u);
+	NativeGpu::ShadowPatchRewind(cmd, state);
 	return OK;
 }
 
