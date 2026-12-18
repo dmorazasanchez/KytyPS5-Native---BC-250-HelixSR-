@@ -83,7 +83,7 @@ void TestCancelAndDelete() {
 	auto             sem = Make(0, 10);
 	std::atomic<int> canceled {0};
 	std::vector<std::thread> threads;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 24; i++) {
 		threads.emplace_back([&] {
 			if (Semaphore::KernelWaitSema(sem, 1, nullptr) == KERNEL_ERROR_ECANCELED) {
 				canceled++;
@@ -92,16 +92,16 @@ void TestCancelAndDelete() {
 	}
 	Settle();
 	int waiting = 0;
-	Check(Semaphore::KernelCancelSema(sem, 2, &waiting) == OK && waiting == 3, "cancel counts the waiters");
+	Check(Semaphore::KernelCancelSema(sem, 2, &waiting) == OK && waiting == 24, "cancel counts the waiters");
 	for (auto& t: threads) {
 		t.join();
 	}
 	threads.clear();
-	Check(canceled.load() == 3, "cancel releases every waiter");
+	Check(canceled.load() == 24, "cancel releases every waiter");
 	Check(Semaphore::KernelPollSema(sem, 2) == OK, "cancel set the count");
 
 	std::atomic<int> deleted {0};
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 24; i++) {
 		threads.emplace_back([&] {
 			if (Semaphore::KernelWaitSema(sem, 1, nullptr) == KERNEL_ERROR_EACCES) {
 				deleted++;
@@ -113,7 +113,7 @@ void TestCancelAndDelete() {
 	for (auto& t: threads) {
 		t.join();
 	}
-	Check(deleted.load() == 3, "delete releases every waiter");
+	Check(deleted.load() == 24, "delete releases every waiter");
 }
 
 // Two threads pass a token back and forth 20,000 times on two semaphores: no hand-off is lost or waits out a poll slice.

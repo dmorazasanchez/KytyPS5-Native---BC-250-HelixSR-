@@ -65,7 +65,7 @@ std::optional<int> ParseValue(std::string_view name, std::string_view value) {
     if (err!=std::errc{} || end!=value.data()+value.size()) return {};
     if (name=="KYTY_APR_DIRECT" || name=="KYTY_AMM_FAST_RESERVE") return v>=0 && v<=2 ? std::optional<int>(v) : std::nullopt;
     if (name=="KYTY_AUDIO_PROPAGATION_REFLECT") return v>=0 && v<=100 ? std::optional<int>(v) : std::nullopt;
-    if (name=="KYTY_AMM_DEMOTE" || name=="KYTY_AMM_RESIDENT_PACK" || name=="KYTY_AMPR_CROSS_WAKE" || name=="KYTY_EVENT_FLAG_WAKE_UNLOCKED" || name=="KYTY_AUDIO_PROPAGATION" || name=="KYTY_AUDIO_PROPAGATION_LOG") return v==0 || v==1 ? std::optional<int>(v) : std::nullopt;
+    if (name=="KYTY_AMM_DEMOTE" || name=="KYTY_AMM_RESIDENT_PACK" || name=="KYTY_AMPR_CROSS_WAKE" || name=="KYTY_EVENT_FLAG_WAKE_UNLOCKED" || name=="KYTY_SEMAPHORE_WAKE_UNLOCKED" || name=="KYTY_AUDIO_PROPAGATION" || name=="KYTY_AUDIO_PROPAGATION_LOG") return v==0 || v==1 ? std::optional<int>(v) : std::nullopt;
     return {};
 }
 

@@ -837,6 +837,18 @@ if(BUILD_TESTING)
 	add_test(NAME kernel_file_system_mutex_fast COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	set_tests_properties(kernel_file_system_mutex_fast PROPERTIES ENVIRONMENT "KYTY_GUEST_MUTEX_FAST=1")
 	add_test(NAME event_flag COMMAND $<TARGET_FILE:event_flag_tests>)
+	add_test(NAME semaphore COMMAND $<TARGET_FILE:semaphore_tests>)
+	add_test(NAME acm_conv_reverb COMMAND $<TARGET_FILE:acm_conv_reverb_tests>)
+	if(LINUX)
+		foreach(sync_case IN ITEMS event_flag semaphore)
+			foreach(fast IN ITEMS 0 1)
+				foreach(unlocked IN ITEMS 0 1)
+					add_test(NAME ${sync_case}_fast${fast}_unlock${unlocked} COMMAND $<TARGET_FILE:${sync_case}_tests>)
+					set_tests_properties(${sync_case}_fast${fast}_unlock${unlocked} PROPERTIES ENVIRONMENT "KYTY_SYNC_FASTPATH=${fast};KYTY_EVENT_FLAG_WAKE_UNLOCKED=${unlocked};KYTY_SEMAPHORE_WAKE_UNLOCKED=${unlocked}")
+				endforeach()
+			endforeach()
+		endforeach()
+	endif()
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_out_timing COMMAND $<TARGET_FILE:audio_out_timing_tests>)
@@ -970,6 +982,9 @@ if(BUILD_TESTING)
 		event_queue_lifetime_tests
 		kernel_file_system_tests
 		sync_on_address_tests
+		event_flag_tests
+		semaphore_tests
+		acm_conv_reverb_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
 		agc_reset_table_cp_tests
