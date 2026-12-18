@@ -19,9 +19,11 @@ extern "C" {
 #include <libavutil/sha.h>
 }
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -41,6 +43,12 @@ struct Site {
 	uint8_t  to;
 };
 
+// A byte the diagnostic watch logs whenever it changes (first two minutes of the session).
+struct Watch {
+	uint32_t    rva;
+	const char* name;
+};
+
 struct Unlock {
 	const char*           title;
 	const char*           version;
@@ -49,16 +57,20 @@ struct Unlock {
 	uint32_t              pro_flag; // the cached Pro byte the sites compare
 	std::span<const Site> sites;
 	const char*           what;
+	std::span<const Watch> watch;
 };
 
 // Marvel's Wolverine 01.001.005. KernelGetOperationMode == 3 sets the flag at 0xad13be5 (startup 0x39dc500). The
 // PSSR startup 0x3ec4100 needs it set (0x3ec4125) and picks the 3840x2160 PSML sizes with it (0x3ec417c, else
 // 3328x1872, which the HLE refuses). Its pass 0x3ec4720 runs once that startup succeeded.
 inline constexpr Site kWolverine[] = {{0x3ec4125, 1, 0}, {0x3ec417c, 0, 1}};
+// The startup's other gates: 0xbeab174 must be 0, 0xbdfa6e0 (set once its CreateContext succeeds) must be 0.
+inline constexpr Watch kWolverineWatch[] = {
+    {0xad13be4, "mode_aux"}, {0xad13be5, "pro"}, {0xbeab174, "gate_b"}, {0xbdfa6e0, "pssr_ready"}};
 
 inline constexpr Unlock kUnlocks[] = {
     {"PPSA03671", "01.001.005", 192387322, "3f15c99ec93aaf827b2d0338ee730400be12ebc7c20ebfe76773597d015f5497", 0xad13be5,
-     kWolverine, "PSSR startup"},
+     kWolverine, "PSSR startup", kWolverineWatch},
 };
 
 inline bool ExactFile(const Program& p, uint64_t size, const char* sha256) {
@@ -178,6 +190,22 @@ inline bool Install(Program* p) {
 	for (const auto& site: unlock->sites) {
 		text[site.rva + 6] = site.to;
 		if (!Common::VirtualMemory::FlushInstructionCache(base + site.rva, 7)) return false;
+	}
+	// Diagnostic, read only: log the gate bytes whenever they change, so a run shows which one keeps PSSR off.
+	if (!unlock->watch.empty()) {
+		std::thread([base, watch = unlock->watch] {
+			std::vector<int> last(watch.size(), -1);
+			for (int t = 0; t < 1200; t++) {
+				for (size_t i = 0; i < watch.size(); i++) {
+					const int v = __atomic_load_n(reinterpret_cast<const uint8_t*>(base + watch[i].rva), __ATOMIC_RELAXED);
+					if (v != last[i]) {
+						std::fprintf(stderr, "[pssr-unlock] t=%.1fs %s (0x%x) = %d\n", t * 0.1, watch[i].name, watch[i].rva, v);
+						last[i] = v;
+					}
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			}
+		}).detach();
 	}
 	static const Session session {base, false, CheckStage};
 	GtaPssr::active.store(&session, std::memory_order_release);
