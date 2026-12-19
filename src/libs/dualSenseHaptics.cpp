@@ -54,8 +54,7 @@ constexpr int      FRAME_BYTES  = 4 * sizeof(float);
 constexpr uint32_t MAX_QUEUE_MS = 80;
 // KYTY_DUALSENSE_BT_HAPTICS=0: a DualSense on Bluetooth gets no haptic audio (report 0x39, ~47 large reports a second, more
 // than some Bluetooth links carry: BlueZ drops the controller, bluez#2431). Its haptics drive the rumble motors instead, at
-// most every MOTOR_MIN_MS, and its speaker port is refused, so the pad speaker's sound plays on the main output (as when
-// no DualSense takes it, audio.cpp). USB is unchanged.
+// most every MOTOR_MIN_MS, and its speaker plays nothing. USB is unchanged.
 constexpr uint64_t MOTOR_MIN_MS = 50;
 // Rumble made from haptics on a wireless pad: at most every MOTOR_MIN_MS_WIRELESS, in MOTOR_LEVELS steps per motor (SDL
 // sends no report for an unchanged value, so nearby values cost nothing). A DualShock 4 over Bluetooth takes a 78-byte
@@ -448,7 +447,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	}
 	// A Steam Controller (2026) (KYTY_STEAM_GRIP_HAPTICS=1, guarded by its USB ids): the haptics play on its grips.
 	// With KYTY_STEAM_GRIP_SPEAKER=1 the pad speaker port does too, mixed in (else it plays on the main output).
-	if ((!stream->speaker || SteamGrip::SpeakerEnabled()) && !is_dualsense && SteamGrip::Claims(controller)) {
+	if ((!stream->speaker || SteamGrip::SpeakerEnabled(controller)) && !is_dualsense && SteamGrip::Claims(controller)) {
 		CloseDevice(stream);
 		stream->next_check = 0;
 		stream->buffer.assign(static_cast<size_t>(frames) * 2, 0.0f);

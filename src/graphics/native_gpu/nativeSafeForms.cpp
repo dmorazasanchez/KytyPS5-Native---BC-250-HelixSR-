@@ -863,7 +863,13 @@ private:
 				break;
 			}
 			const uint32_t op = Op(h);
-			if (Plain(op, w + end + 1u, len - 1u)) {
+			// 12-19 merge: the watched registers follow this pass (tables after Fetch below); a packet one of Kyty's hooks
+			// acts on is never part of a plain run, and ends the pass, so the watched values at it are its own.
+			if (op != kSetCtxRegIndirect && op != kSetShRegIndirect) {
+				Watch(op, w + end + 1u, len - 1u, nullptr);
+			}
+			const bool kyty = KytyCut(op, h, w + end + 1u, len - 1u);
+			if (!kyty && Plain(op, w + end + 1u, len - 1u)) {
 				if (count != 0 && batch[count - 1u].plain) {
 					batch[count - 1u].len += len;
 				} else {
@@ -874,16 +880,23 @@ private:
 			}
 			batch[count++] = {static_cast<uint32_t>(end), len, op, nullptr, false};
 			end += len;
+			if (kyty) {
+				break; // 12-19 merge: planned with the watched values as they stand here
+			}
 			if (op == kCondExec) {
 				break; // the packets of its range are walked one by one
 			}
 			if (op == kIndirectBuffer || op == kSetCtxRegIndirect || op == kSetShRegIndirect || op == kSetUcRegIndirect) {
 				batch[count - 1u].table = Fetch(op, w + (end - len), len);
+				Watch(op, w + (end - len) + 1u, len - 1u, batch[count - 1u].table); // 12-19 merge
 				if (op == kIndirectBuffer) {
 					break; // the walk goes into its target
 				}
 			}
 		}
+		// 12-19 merge: what this pass watched; Single does not watch it again.
+		m_hp_lo = m_stack[at].va + 4ull * m_stack[at].pos;
+		m_hp_hi = m_stack[at].va + 4ull * end;
 		if (count == 0) {
 			Single(m_stack[at]);
 			return;
@@ -899,7 +912,9 @@ private:
 				m_res.dwords += k.len;
 				continue;
 			}
-			if (k.plain || (PlanOpen() && !m_cond_active && RunsAsWritten(k.op, w[k.pos], b, k.len - 1u, k.table))) {
+			// 12-19 merge: a packet one of Kyty's hooks acts on (KytyCut) never joins a run as written.
+			if (k.plain || (PlanOpen() && !m_cond_active && !KytyCut(k.op, w[k.pos], b, k.len - 1u) &&
+			                RunsAsWritten(k.op, w[k.pos], b, k.len - 1u, k.table))) {
 				if (run == run_end) {
 					run = k.pos;
 				}
@@ -925,6 +940,63 @@ private:
 			Attach(&m_run_regs, false);
 		}
 		m_stack[at].pos = end;
+	}
+
+	// 12-19 merge: follow the watched registers (Options::watch) through a register write or a register table.
+	void Watch(uint32_t op, const uint32_t* b, uint32_t n, const uint32_t* table) {
+		WatchRegs* w = m_opt.watch;
+		if (w == nullptr || n == 0) {
+			return;
+		}
+		switch (op) {
+			case kSetShReg:
+			case kSetShRegIndex:
+			case kSetContextReg:
+			case kSetCtxRegIndex: {
+				const bool                ctx  = op == kSetContextReg || op == kSetCtxRegIndex;
+				const std::bitset<1024>*  bits = ctx ? w->ctx : w->sh;
+				if (bits == nullptr) {
+					return;
+				}
+				const uint32_t first = b[0] & 0xffffu;
+				for (uint32_t i = 1; i < n && first + i - 1u < 1024u; i++) {
+					const uint32_t reg = first + i - 1u;
+					if ((*bits)[reg]) {
+						(ctx ? w->ctx_val : w->sh_val)[reg] = b[i];
+						(ctx ? w->ctx_set : w->sh_set).set(reg);
+					}
+				}
+				return;
+			}
+			case kSetCtxRegIndirect:
+			case kSetShRegIndirect: {
+				const bool               ctx  = op == kSetCtxRegIndirect;
+				const std::bitset<1024>* bits = ctx ? w->ctx : w->sh;
+				if (bits == nullptr || table == nullptr || n < 4 || b[2] != 0x80000000u || (b[0] & 3u) != 0) {
+					return;
+				}
+				const uint32_t dw = 2u * (b[3] & 0x3fffu);
+				for (uint32_t i = 0; i + 1u < dw; i += 2) {
+					const uint32_t reg = table[i] & 0xffffu;
+					if (reg < 1024u && (*bits)[reg]) {
+						(ctx ? w->ctx_val : w->sh_val)[reg] = table[i + 1u];
+						(ctx ? w->ctx_set : w->sh_set).set(reg);
+					}
+				}
+				return;
+			}
+			default: return;
+		}
+	}
+	// 12-19 merge: a packet Kyty's hooks act on, cut out of the direct spans so the forwarder sees it: libPsml's R_PSSR
+	// marker NOP (always), and the DISPATCH_DIRECT / DRAW_INDEX_AUTO packets Options::kyty_cut asks for.
+	bool KytyCut(uint32_t op, uint32_t h, const uint32_t* b, uint32_t n) const {
+		if (op == kNop) {
+			return ((h >> 2u) & 0x3fu) == 0x1Bu;
+		}
+		static const WatchRegs none {};
+		return (op == kDispatchDirect || op == kDrawIndexAuto) && m_opt.kyty_cut &&
+		       m_opt.kyty_cut(op, h, b, n, m_opt.watch != nullptr ? *m_opt.watch : none);
 	}
 
 	// Most packets: register writes of which the copy keeps nothing, draws and dispatches.
@@ -1057,6 +1129,9 @@ private:
 		const size_t       found = m_res.findings.size();
 		m_wait_writer            = kFormCount;
 		const size_t       uc_at = m_plan != nullptr ? m_plan->uconfig.size() : 0u; // a 0x64 table's go in from Packet
+		if (m_opt.watch != nullptr && !(va >= m_hp_lo && va < m_hp_hi)) { // 12-19 merge: not watched by a header pass
+			Watch(op, b, n, op == kSetCtxRegIndirect || op == kSetShRegIndirect ? Fetch(op, b - 1, static_cast<uint32_t>(len)) : nullptr);
+		}
 		Packet(f, p, va, op, b, n, first, &enter, &chain);
 		if (m_plan != nullptr) {
 			PlanPacket(f, p, va, h, op, b, n, found, uc_at);
@@ -1519,6 +1594,18 @@ private:
 
 	void Cut(const PlanItem& c) {
 		auto& items = m_plan->items;
+		if (c.va == m_kyty_snap_va && c.kind == Item::Packet) { // 12-19 merge: the watched values at a Kyty cut
+			m_kyty_snap_va = ~0ull;
+			PlanSnap s;
+			s.va = c.va;
+			if (const WatchRegs* w = m_opt.watch; w != nullptr) {
+				for (uint32_t r = 0; r < 1024u; r++) {
+					if (w->sh_set[r]) s.sh.emplace_back(r, w->sh_val[r]);
+					if (w->ctx_set[r]) s.ctx.emplace_back(r, w->ctx_val[r]);
+				}
+			}
+			m_plan->snaps.push_back(std::move(s));
+		}
 		m_gated     = m_gated || c.kind == Item::GateWait || c.kind == Item::GateLod;
 		// CONTEXT_CONTROL and the CLEAR_STATE push or pop right after it are one cut (libSceAgc writes them as a pair).
 		if (c.kind == Item::Context && c.op == kClearState && !c.cond && !items.empty()) {
@@ -2132,6 +2219,13 @@ private:
 		if (op == kNop && Acb() && ((h >> 2u) & 0x3fu) != 0u) {
 			Stronger(&a, Act::Cut, Item::Packet); // a marker NOP: the passthrough acts on it, MEC never sees it
 		}
+		// 12-19 merge: a packet Kyty's hooks act on (KytyCut: libPsml's R_PSSR marker on either ring, the CP would skip it
+		// and leave the PSSR output unwritten; Options::kyty_cut's dispatches and draws): the forwarder must see it, with the
+		// watched registers as they stand here (Cut takes them into Plan::snaps).
+		if (KytyCut(op, h, b, n)) {
+			Stronger(&a, Act::Cut, Item::Packet);
+			m_kyty_snap_va = va;
+		}
 		switch (op) {
 			case kWaitRegMem:
 			case kWaitRegMem64:
@@ -2290,6 +2384,11 @@ private:
 	uint64_t                     m_packet_va   = 0; // the packet being walked (GpuWrite::va)
 	// The plan.
 	Plan*                        m_plan        = nullptr;
+	// 12-19 merge (Options::watch, kyty_cut): the guest range the last batch header pass watched (Single does not watch it
+	// again), and the packet whose Cut takes a PlanSnap.
+	uint64_t                     m_hp_lo       = 0;
+	uint64_t                     m_hp_hi       = 0;
+	uint64_t                     m_kyty_snap_va = ~0ull;
 	bool                         m_plan_done   = false;
 	bool                         m_slot        = false;      // the push/pop slot, in ring order
 	Form                         m_wait_writer = kFormCount; // the writer class of a NOA/BYPASS wait just walked
@@ -2560,6 +2659,7 @@ bool BufferScan::Next() {
 void Plan::Clear() {
 	built = false;
 	items.clear();
+	snaps.clear();
 	uconfig.clear();
 	draw = {};
 	waits.clear();

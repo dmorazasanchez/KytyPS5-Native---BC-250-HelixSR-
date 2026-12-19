@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -49,11 +50,7 @@ public:
 	// (VideoOutDriver::EopFlip) has just arrived. False when the GPU is shutting down: the flip is
 	// dropped (never shown).
 	bool SubmitEopFlipRequest(uint64_t request_id);
-	// Native rendering, from the pipeline's worker (VideoOutDriver::EopFlipAhead): the presenter's passes of
-	// the reserved EOP flip with interrupt context `ctx` are recorded and submitted on the GPU thread, ahead of
-	// queued submissions, and the caller waits for that. False when the GPU thread did not get to it within a
-	// few milliseconds (the passes are then queued whenever it does) or no longer takes work.
-	bool SubmitEopFlipAhead(uint32_t ctx);
+	bool SubmitEopFlipAhead(uint32_t context);
 	// Host work that records into Kyty's current command buffer on the GPU thread, like a CPU flip's
 	// preparation (it does not wait behind the native pipeline): `record` runs there and returns a
 	// result, and `after` gets that result once the command buffer has completed. Used by VideoOut to
@@ -68,7 +65,7 @@ public:
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 
-	// KYTY_GPU_DRAIN_IN_SUBMIT_WAIT=1 (read once, off by default): the GPU thread runs queued host
+	// KYTY_GPU_DRAIN_IN_SUBMIT_WAIT=1 (read once, off by default; MastaG): the GPU thread runs queued host
 	// commands (SendCommand, SendCommandSync) while it waits for a flip-queue slot.
 	[[nodiscard]] static bool DrainInSubmitWait();
 	[[nodiscard]] bool        HasPendingCommands() const;
@@ -86,6 +83,13 @@ private:
 
 	friend struct GuestGpuSubmissionLifetimeTest;
 
+	struct FlipAhead {
+		uint32_t context;
+		std::chrono::steady_clock::time_point deadline;
+		std::binary_semaphore submitted {0};
+		bool copied = false; // published by the semaphore
+	};
+
 	struct Submission {
 		SubmissionType            type     = SubmissionType::Commands;
 		uint32_t                  queue_id = 0;
@@ -96,15 +100,15 @@ private:
 		bool                      started          = false;
 		bool                      blocked          = false;
 		uint64_t                  flip_request_id  = 0;           // FlipPreparation; EopFlip if reserved
+		std::shared_ptr<FlipAhead> flip_ahead;
 		int                       eop_flip[3]      = {};          // EopFlip: handle, index, mode
 		int64_t                   eop_flip_arg     = 0;
 		uint64_t                  flip_watermark   = UINT64_MAX;  // NextFlipRequestId() at submission
 		uint64_t                  blocked_since_ms = 0;           // first time Process left it unfinished
 		bool                      blocked_logged   = false;
-		uint32_t                  flip_ahead_ctx   = 0;           // EopFlip: the passes of this flip, ahead of it
-		std::shared_ptr<std::binary_semaphore> flip_ahead_done;   // released when they are submitted
 		std::function<void*(CommandBuffer&)> host_record;  // HostTask
 		std::function<void(void*)>           host_after;   // HostTask
+
 		void SetCommands(std::span<const uint32_t> src, bool copy) {
 			if (copy && !src.empty()) {
 				owned_commands = std::make_unique<std::vector<uint32_t>>(src.begin(), src.end());

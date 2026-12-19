@@ -1,7 +1,6 @@
 #ifndef KERNEL_WAITSLOT_H_
 #define KERNEL_WAITSLOT_H_
 
-#include "common/liveFlags.h"
 #include "common/threads.h"
 #include "common/config.h"
 
@@ -14,8 +13,6 @@
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
-#include <array>
-#include <vector>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -71,16 +68,6 @@ public:
 #endif
 	}
 
-#ifdef KYTY_WAIT_SLOT_FUTEX
-	// Release in two steps, for a releaser that wants to leave the object's lock before the wake: ReleaseNoWake under
-	// the lock returns the word to wake (nullptr: the waiter was not asleep), Wake after the lock is left. The waiter
-	// may be gone by then: see Release.
-	[[nodiscard]] uint32_t* ReleaseNoWake() {
-		return m_state.exchange(RELEASED, std::memory_order_release) == SLEEPING ? reinterpret_cast<uint32_t*>(&m_state) : nullptr;
-	}
-	static void Wake(uint32_t* word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0); }
-#endif
-
 	[[nodiscard]] bool Released() const { return m_state.load(std::memory_order_acquire) == RELEASED; }
 
 	// Spins up to `micros` for the release; true when released.
@@ -119,11 +106,13 @@ public:
 #endif
 	}
 
-	// KYTY_WAIT_SPIN_US, 0 (no spin) when unset. Live (common/liveFlags.h): it can be changed while a game runs.
+	// KYTY_WAIT_SPIN_US, 0 (no spin) when unset.
 	static uint32_t SpinMicros() {
-		static const Common::Live::Int micros("KYTY_WAIT_SPIN_US", 0);
-		const int v = micros.Get();
-		return v > 0 ? static_cast<uint32_t>(v) : 0u;
+		static const uint32_t micros = [] {
+			const char* v = std::getenv("KYTY_WAIT_SPIN_US");
+			return v == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+		}();
+		return micros;
 	}
 
 private:

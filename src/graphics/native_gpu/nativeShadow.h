@@ -66,10 +66,6 @@ void ShadowSetEopFlipOrderHost(std::function<uint64_t()> order);
 // on the GPU and before anything else is queued: the host queues that flip's own GPU passes (the copy of its frame),
 // which then run right behind the frame. Returns when they are queued.
 void ShadowSetFlipAheadHost(std::function<bool(uint32_t ctx)> ahead);
-// KYTY_FLIP_AHEAD=1 (exactly "1", read once; unset or anything else: off): the flip's own GPU passes are queued from
-// the pipeline's worker (above) instead of at the flip's interrupt. The one switch for nativeShadow.cpp and
-// videoOut.cpp, so the worker never collects flips the video-out side would not take, or the other way round.
-bool FlipAheadEnabled();
 
 // Guest memory rendered natively, as pieces of exported GPU buffers (dma-buf fd, buffer size, offset,
 // length), so Kyty's presenter can copy a surface on the GPU instead of reading it on the CPU. False
@@ -81,10 +77,6 @@ struct NativeDmabufPiece {
 	uint64_t len;
 };
 bool ShadowDmabufPieces(uint64_t vaddr, uint64_t size, std::vector<NativeDmabufPiece>& out);
-// A label a held piece waits on was written outside the tracker (host memory): look at held pieces now.
-void ShadowWakeHeld();
-// KYTY_HLX_EARLY_RELEASE: the next CS on the title's gfx ring waits in the kernel for this sync_file (the caller keeps it).
-bool ShadowSetGfxInFence(int sync_file);
 
 // A video-out buffer registered with DCC: in native primary mode (KYTY_NATIVE_GPU_GEM and
 // KYTY_NATIVE_GPU_PRIMARY, unless KYTY_NATIVE_GPU_DISPLAY_DCC=1) the presenter takes it as uncompressed; true then.
@@ -107,11 +99,6 @@ struct NativeDisplaySurface {
 	uint32_t height        = 0;
 	uint32_t format        = 0; // texture descriptor format
 	uint32_t tile_mode     = 0; // texture descriptor tile mode
-	// KYTY_PRESENT_DCC_IMPORT=3: guest range [plain_release, plain_release + plain_size), whole GEM blocks of the
-	// backing that hold the plain buffer and nothing else (given back once the buffer is shown through its DCC
-	// import); plain_size 0 otherwise.
-	uint64_t plain_release = 0;
-	uint64_t plain_size    = 0;
 };
 // How video-out buffers reach the presenter in native primary mode with GEM backing (0 outside it, and with direct
 // scan-out, which shows the title's buffer itself). 2, the default: buffers registered with DCC keep it and are
@@ -134,66 +121,6 @@ int ShadowDisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain);
 // plain buffer to present. The flip's command buffer carried the copy pass, or (a flip submitted from the CPU has no
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
-// KYTY_PRESENT_DCC_COMPARE (swapchain.cpp, test): for a plain copy's address, the buffer it is copied from and how the
-// title draws that buffer with DCC: `dcc` is the metadata address its draws use (0: not learned yet), `dcc6`/`dcc7`
-// dwords 6 and 7 of the title's descriptor, `registered_dcc` the metadata it was registered with.
-struct NativeDisplayDcc {
-	uint64_t source         = 0;
-	uint64_t size           = 0;
-	uint64_t dcc            = 0;
-	uint64_t dcc_size       = 0;
-	uint64_t registered_dcc = 0;
-	uint32_t dcc6           = 0;
-	uint32_t dcc7           = 0;
-	uint32_t control        = 0; // the title's CB_COLORn_DCC_CONTROL
-	uint32_t width          = 0;
-	uint32_t height         = 0;
-};
-bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out);
-// A video-out buffer's DCC layout, by the title's CB_COLORn_DCC_CONTROL (MAX_UNCOMPRESSED_BLOCK_SIZE bits 3:2,
-// MAX_COMPRESSED_BLOCK_SIZE bits 6:5, INDEPENDENT_64B_BLOCKS bit 9, INDEPENDENT_128B_BLOCKS bit 20).
-// Readable: the layout the texture unit was measured to read right (independent 64B blocks, 64B max compressed: GT7,
-// Ghost of Yotei, 0x80208); others (Hollow Knight: Silksong's 256B blocks, not independent, 0x48) showed colour noise
-// through the copy pass and the import. Importable: a layout the DCC import modifiers describe (256B max uncompressed,
-// as RADV's descriptors always use).
-inline bool DisplayDccTextureReadable(uint32_t control) {
-	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) == 0u && (control & (1u << 9u)) != 0 &&
-	       (control & (1u << 20u)) == 0;
-}
-inline bool DisplayDccImportable(uint32_t control) {
-	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) <= 2u;
-}
-// The presenter shows such buffers through the DCC import with the CB's decompress (KYTY_PRESENT_DCC_IMPORT 1 or 3, the
-// carve's conditions, and a driver that offers every layout: patch 0008 with the decompress). Where it does not, the
-// translator draws video-out buffers whose layout is not readable without DCC (nativePm4.cpp, fix_display_dcc).
-// SetDisplayDccDecompressImport / DisplayDccDecompressImport: nativePm4.h.
-// KYTY_PRESENT_DCC_COMPARE set (with the native GEM primary path): DCC display buffers are carved at registration.
-bool DccCompareCarveWanted();
-// The presenter's device offers the DCC import modifier (vulkanWindow.cpp, once after device creation). Until it is set,
-// and when it is false, DccCompareCarveWanted is false: no carve and no whole-block plain copies.
-void SetDccImportDriverOffered(bool offered);
-// The driver also offers every layout's modifier, with the CB's decompress for the unreadable ones (vulkanWindow.cpp).
-void SetDccDecompressDriverOffered(bool offered);
-// KYTY_PRESENT_DCC_IMPORT: the presenter showed the buffer whose plain copy is `plain` through its DCC import with
-// metadata `dcc` (ok), or could not (!ok, the copy pass comes back). True when that changed the buffer's state.
-bool ShadowDisplayImported(uint64_t plain, uint64_t dcc, bool ok);
-// KYTY_PRESENT_DCC_IMPORT=3 (with the conditions of DccCompareCarveWanted): as =1, and a plain buffer's RAM is given
-// back (GemBacking::DemoteGuestRange, data dropped) once every flip of it has gone through the import for
-// kReleaseAfter flips; an import that fails later brings it back (zeros) before the copy pass comes back.
-bool DccImportFreesPlain();
-// KYTY_PRESENT_DCC_IMPORT=3: the inodes of the exported buffers a plain copy given back lay in, since the last call.
-// The presenter drops its imports of them (TextureCache::ForgetDmabufs): an import keeps the buffer alive.
-void ShadowTakeReleasedDmabufs(std::vector<uint64_t>& out);
-// GEM backing's block size (16 MiB unless KYTY_NATIVE_GPU_BLOCK_MIB).
-uint64_t ShadowGemBlockSize();
-// KYTY_PRESENT_TILED_IMPORT and KYTY_PRESENT_DCC_IMPORT as every reader sees them: the variable's value, or the code
-// default when it is unset or empty. Defaults since 2026-12-17: tiled import "1" (on), DCC import "3" (on, plain
-// copies given back); "0" (or any value the readers do not know) turns a switch off. The DCC import needs a driver
-// that offers the modifier (patched RADV, RADV_BC250_KYTY_DCC_IMPORT=1); without one it does nothing.
-const char* PresentTiledImportSetting();
-const char* PresentDccImportSetting();
-// The GEM backing offset of guest address `vaddr` (false when it is not in the backing).
-bool ShadowBackingOffsetOf(uint64_t vaddr, uint64_t* offset);
 
 // Direct scan-out flips (KYTY_DIRECT_PRESENT=1; off unless set, for now). On the PS5 a flip does no GPU
 // work: the title's release has written the frame, and the kernel queues the buffer itself to the display
@@ -217,12 +144,6 @@ struct NativeDisplayBuffer {
 // Vulkan), when DirectPresentWanted() is false or the carve is refused. Never takes the native path's lock
 // and never waits for the GPU; takes tens of milliseconds.
 bool ShadowCarveDisplayBuffer(uint64_t addr, uint64_t size, NativeDisplayBuffer* out);
-// KYTY_PRESENT_TILED_IMPORT=1 (read once; on by default since 2026-12-17, =0 off): a display buffer being registered that direct presentation
-// did not carve is carved the same way (GemBacking::CarveGuestRange: one VRAM buffer at the same guest addresses,
-// within KYTY_DIRECT_PRESENT_VRAM_MIB), so the presenter can import it as one tiled Vulkan image (swapchain.cpp,
-// TiledImports). Needs GEM + primary mode. False when off or refused; the buffer then stays as it was.
-bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size);
-bool TiledImportCarveWanted();
 // sceVideoOutUnregisterBuffers / close: [addr, addr + size) is no longer a registered display buffer. Its
 // carve stays (and keeps the data), to be reused if the range is registered again. Any thread.
 void ShadowReleaseDisplayBuffer(uint64_t addr, uint64_t size);
@@ -239,14 +160,9 @@ void ShadowSetTessellationRings(uint64_t tf_ring_base, uint32_t tf_ring_bytes, u
 
 // KYTY_NATIVE_GPU_FLIP_STATS=1: called at each flip with the time the presenter spent preparing it;
 // logs per-flip averages (flip interval, native submission time, presenter time).
-bool ShadowFlipTimingWanted();
 void ShadowFlipStats(double present_seconds);
 // KYTY_NATIVE_GPU_FLIP_TRACE: the title has just submitted a DCB (agc), before the pipeline takes it.
 void ShadowNoteDcbSubmit();
-// Lock-free hint from presentation (FlipQueue::Prepare / Presenter::Present) that a short Vulkan
-// present CS is about to be queued on gfx_0.0.0: lets an open native stream end cleanly at the
-// next chunk boundary instead of trapping the present copy behind the rest of the frame.
-void ShadowYieldGfxRing();
 
 // The title's call that sets the REWIND at `cmd` valid (RewindPatchSetRewindState): wakes the pipeline's worker if it waits
 // for that one (the rest of a graphics buffer behind it), instead of its poll finding it. Nothing otherwise: a title sets
@@ -297,19 +213,6 @@ void CmdTrapSetCode(uint64_t lo, uint64_t hi);
 bool CmdTrapFault(uint64_t vaddr, uint64_t pc, bool write, void* native_context);
 // KYTY_CMD_TRAP=hle: libSceAgc's register setters report a pixel shader they set (0: none found; `first`: the first pairs).
 bool CmdTrapHleArmed();
-// KYTY_NATIVE_GPU_WWATCH=1 (diagnostics, nativeWwatch.cpp): a hardware write watch on X + 0x20 after a graphics
-// RELEASE_MEM that writes 1 to X and raises the title's interrupt with context id 0 (Saros's load stall, ISSUES #20).
-// The hooks record what touches the watched label while a watch is set; each is one relaxed load when off.
-bool WwatchOn();
-bool WwatchArmed();
-void WwatchArm(uint64_t x);
-void WwatchGpuWrite(uint64_t addr, uint64_t bytes, uint64_t value, bool compute, bool gpu);
-void WwatchIrq(int event_id, uint32_t context_id, uint32_t registrations, int result, int merge);
-void WwatchPick(uint64_t ident, uint64_t data, uint32_t fflags);
-void WwatchSetCode(uint64_t lo, uint64_t hi);
-// The stop paths, before anything is released or the process ends: the blocks of the watches still set, with their
-// records (up to 500 ms; once per process; nothing when the watch is off or no watch is set).
-void WwatchFlush(const char* why);
 void CmdTrapHleRecord(uint32_t ps, uint32_t kind, uint64_t table, const uint32_t* first, uint32_t first_n);
 
 // Called at every video-out flip with the guest surface about to be presented. For the flips
@@ -329,6 +232,44 @@ void CmdTrapHleRecord(uint32_t ps, uint32_t kind, uint64_t table, const uint32_t
 void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t height,
                   uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx,
                   const std::function<uint32_t(uint64_t, uint64_t)>& download_region);
+
+
+// ---- 12-19 merge stand-ins (Superkeka aab8ba4 onto our v0.1.9): our presenter / HelixSR API that his rewrite does not
+// have. nativeShadowMergeStandins.cpp answers "not available", so callers take their plain path; each logs once
+// ("[merge stand-in] <name>"). Step 3 of the merge replaces them with real versions on his design.
+void ShadowWakeHeld();
+bool ShadowSetGfxInFence(int sync_file);
+bool ShadowCarriedDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* source);
+struct NativeDisplayDcc {
+	uint64_t source         = 0;
+	uint64_t size           = 0;
+	uint64_t dcc            = 0;
+	uint64_t dcc_size       = 0;
+	uint64_t registered_dcc = 0;
+	uint32_t dcc6           = 0;
+	uint32_t dcc7           = 0;
+	uint32_t control        = 0;
+	uint32_t width          = 0;
+	uint32_t height         = 0;
+};
+bool ShadowDisplayDccOf(uint64_t plain, NativeDisplayDcc* out);
+inline bool DisplayDccTextureReadable(uint32_t control) {
+	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) == 0u && (control & (1u << 9u)) != 0 &&
+	       (control & (1u << 20u)) == 0;
+}
+inline bool DisplayDccImportable(uint32_t control) {
+	return ((control >> 2u) & 3u) == 2u && ((control >> 5u) & 3u) <= 2u;
+}
+bool        DccCompareCarveWanted();
+void        SetDccImportDriverOffered(bool offered);
+void        SetDccDecompressDriverOffered(bool offered);
+const char* PresentTiledImportSetting();
+const char* PresentDccImportSetting();
+bool        ShadowCarveForTiledImport(uint64_t addr, uint64_t size);
+bool        TiledImportCarveWanted();
+bool        ShadowFlipTimingWanted();
+void        ShadowYieldGfxRing();
+// ---- end of merge stand-ins
 
 } // namespace Libs::Graphics::NativeGpu
 

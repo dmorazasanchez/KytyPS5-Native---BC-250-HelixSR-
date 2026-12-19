@@ -42,7 +42,10 @@ const char* PassthroughLayout::Lay(const SafeForms::Plan& plan, uint64_t stop, c
 	spans.clear();
 	waits.clear();
 	regs.clear();
+	cut_vas.clear();
+	cut_regs.clear();
 	m_ranges.clear();
+	size_t snap_next = 0; // 12-19 merge: Plan::snaps are in walk order, as the cuts
 	size_t     w = 0, k = 0;
 	uint64_t   skip_to = 0; // a WaitUntilSafe's group ends here: the segment after it starts here
 	uint64_t   group_from = 0; // and the part the segment holds starts here
@@ -108,6 +111,14 @@ const char* PassthroughLayout::Lay(const SafeForms::Plan& plan, uint64_t stop, c
 			}
 			case SafeForms::Item::Interrupt:
 			case SafeForms::Item::Packet:
+				cut_vas.emplace_back(static_cast<uint32_t>(stream->size()), it.va);
+				for (size_t s = snap_next; s < plan.snaps.size(); s++) {
+					if (plan.snaps[s].va == it.va) { // 12-19 merge: this cut's watched registers
+						cut_regs.push_back({static_cast<uint32_t>(stream->size()), plan.snaps[s].sh, plan.snaps[s].ctx});
+						snap_next = s + 1;
+						break;
+					}
+				}
 				if (!copy(it.va, it.dw)) {
 					return "a cut could not be read";
 				}

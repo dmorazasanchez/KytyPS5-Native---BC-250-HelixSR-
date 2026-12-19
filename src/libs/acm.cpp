@@ -301,7 +301,7 @@ static const AcmFftPlan* acm_plan(uint32_t n) { // (under g_acm_conv_mutex)
 	}
 	auto it = plans.find(n);
 	if (it == plans.end()) {
-		it = plans.emplace(n, AcmRealFft(n)).first;
+		it = plans.emplace(n, AcmFftPlan(n)).first;
 	}
 	return &it->second;
 }
@@ -368,68 +368,8 @@ struct AcmSpectra {
 		state.assign(count, 0);
 	}
 };
-
-// A recorded job. The DSP runs it once its batch is started, so a title may fill the input or clear the
-// output between the two calls, and may reuse or clear the descriptors themselves: the ring moves and the descriptors
-// (sizes, channel counts, the buffers they point at) are read when the job is recorded, as the library does; the
-// samples when a batch starts. The batch runs on the ACM thread, so nothing of the title's but the samples is read
-// there.
-struct AcmConvFilterJob {
-	uint32_t             block_count = 0, channel_count = 0, format = 0; // channel_count 0: the pair is left out
-	const unsigned char* taps[16] {};                                    // nullptr: the channel is left out
-};
-struct AcmConvOutputJob {
-	uint32_t channel_count = 0;
-	float*   samples[16] {}; // nullptr: the channel is left out
-};
-struct AcmConvJob {
-	uint32_t         b = 0, blocks = 0, channels = 0, format = 0, current = 0, available = 0, count = 0; // b 0: left out
-	unsigned char*   history[16] {}; // each input channel's ring (nullptr: the channel is left out)
-	const float*     fresh[16] {};
-	AcmConvFilterJob filter[16];
-	AcmConvOutputJob output[16];
-	float            gain[16] {};
-};
-
-// The tail of a long filter: its blocks from the kTailBlocks-th on, taken kTailBlocks at a time with one transform of
-// that length. What a tail adds to kTailBlocks blocks of output depends only on input from before the first of them,
-// so it is made once for all of them, with an eighth of the products the blocks would take one by one (a room's
-// response is 160 blocks long: over 1 MiB of spectra read for each job). The head, the first kTailBlocks blocks, goes
-// block by block. The result is the same convolution.
-constexpr uint32_t kTailBlocks = 8;
-// What a filter's tail adds to the kTailBlocks blocks of input group `group`, not scaled by the job's gain.
-struct AcmTail {
-	uintptr_t          taps     = 0;
-	uint32_t           length   = 0; // the filter blocks taken, head included
-	uint64_t           made_for = 0; // AcmFilter::made
-	uint64_t           group    = UINT64_MAX;
-	uint64_t           last_job = 0;
-	bool               loud     = false;
-	std::vector<float> samples;
-};
-struct AcmHistory: AcmSpectra {
-	// The input in groups of kTailBlocks blocks: group g is the blocks g * kTailBlocks on. The count starts somewhere
-	// in group 0 when the table begins to follow a ring, each ring at another block, so that the reverbs of a title do
-	// not all reach a new group, and the work that comes with one, in the same batch. The spectrum of group g is over [group g - 1 | group g], in slot g % block_count.
-	AcmSpectra            groups;
-	std::vector<uint64_t> group_at; // a slot's group, plus one
-	std::vector<float>    recent;   // the samples of the last two groups
-	uint64_t              next_block = 0;
-	bool                  following  = false;
-	uint32_t              last_current = 0, last_available = 0;
-	bool                  from_start = false; // the ring was empty before the first block: what came before is silence
-	std::vector<AcmTail>  tails;
-};
-struct AcmFilter: AcmSpectra {
-	AcmSpectra            groups; // group 0, the head, is left out
-	std::vector<uint64_t> group_tag;  // what each block held when its group's spectrum was made
-	uint32_t              length      = 0;
-	uint64_t              made        = 0; // changes when a group's samples do
-	uint64_t              checked_job = 0;
-};
 static std::mutex                                g_acm_conv_mutex;
-static std::unordered_map<uintptr_t, AcmHistory> g_acm_histories;
-static std::unordered_map<uintptr_t, AcmFilter>  g_acm_filters;
+static std::unordered_map<uintptr_t, AcmSpectra> g_acm_histories, g_acm_filters;
 static uint64_t g_acm_conv_jobs = 0, g_acm_conv_ns = 0, g_acm_conv_max_ns = 0, g_acm_conv_blocks = 0, g_acm_conv_loud = 0;
 static int64_t  g_acm_conv_report_ms = 0;
 static int64_t  g_acm_job_ms = 0; // when the job that runs now started: the stamp of every table entry it names
@@ -460,7 +400,7 @@ static uint64_t acm_block_tag(const float* block, uint32_t block_size) {
 }
 
 // The spectrum of [first | second] (each blockSize samples; null: zeros) into slot `index` of `spectra`.
-static void acm_block_spectrum(AcmSpectra* spectra, uint32_t index, const float* first, const float* second, const AcmRealFft& plan,
+static void acm_block_spectrum(AcmSpectra* spectra, uint32_t index, const float* first, const float* second, const AcmFftPlan& plan,
                                std::vector<float>* work_re, std::vector<float>* work_im) {
 	const uint32_t b = spectra->block_size, n = 2 * b;
 	(void)work_im;
@@ -1064,7 +1004,6 @@ static void acm_conv_run(const AcmConvJob& job) {
 		// The newest block's spectrum, over [the block before it | it]. Older ones were made when they were the newest;
 		// one this table never saw (the table is younger than the ring) is made from the ring now.
 		acm_block_spectrum(&past, current % blocks, available > 1 ? slot(1) : nullptr, slot(0), *plan, &work_re, &work_im);
-		acm_follow_input(&past, job, slot(0), &work_re, &work_im);
 
 		for (uint32_t o = 0; o < count; o++) {
 			const AcmConvFilterJob& filter          = job.filter[o];
@@ -1075,7 +1014,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 			}
 			const uint32_t first  = filter_channels == channels ? channel : 0;
 			const uint32_t last   = filter_channels == channels ? channel + 1 : channels == 1 ? filter_channels : 1;
-			const uint32_t whole  = std::min(available, filter.block_count);
+			const uint32_t length = std::min(available, filter.block_count);
 			const float    scale  = job.gain[o] / static_cast<float>(2 * b);
 			for (uint32_t fc = first; fc < last; fc++) {
 				const uint32_t       oc       = channel - first + fc;

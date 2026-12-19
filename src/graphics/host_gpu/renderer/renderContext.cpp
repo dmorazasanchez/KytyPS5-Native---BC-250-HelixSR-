@@ -3,16 +3,12 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
-#include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/videoOut.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdio>
 #include <cstdlib>
 
 namespace Libs::Graphics {
@@ -145,95 +141,50 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
-    const std::pair<uint64_t,uint64_t> range{vaddr,size};
-    UnmapMemoryBatch(std::span(&range,1));
-}
-
-void RenderContext::UnmapMemoryBatch(std::span<const std::pair<uint64_t,uint64_t>> ranges) {
-    if(ranges.empty()) return;
-	// Superkeka 00c83f40: the AMM window under native rendering. Draws, dispatches and DMA of the title run on the GPU
-	// natively, so Kyty's own caches never take ranges there, and an unmap does not wait for the GPU thread (it may be busy
-	// with a whole frame's tail). KYTY_AMM_UNMAP_SYNC=1 sends these through the GPU thread as before.
+	if (CommandScheduler::InDeferredOperation()) {
+		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
+		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+		     vaddr, size);
+	}
+	// The AMM window under native rendering: draws, dispatches and DMA of the title run on the GPU natively, so
+	// Kyty's own caches never take ranges there, and an unmap does not wait for the GPU thread (it may be busy
+	// with a whole frame's tail: AMM unmaps, and AMM maps, which clear their target first, waited 20-60 ms each,
+	// behind them the title's whole APR ring).
+	// KYTY_AMM_UNMAP_SYNC=1 sends these through the GPU thread as before.
 	static const bool unmap_sync = [] {
 		const char* v = std::getenv("KYTY_AMM_UNMAP_SYNC");
 		return v != nullptr && v[0] == '1';
 	}();
-	if (!unmap_sync && NativeGpu::PrimaryRendering() &&
-	    std::all_of(ranges.begin(), ranges.end(), [](const auto& range) {
-		    return range.first >= LibKernel::Memory::kExtendedMemoryBase &&
-		           range.first + range.second <= LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize;
-	    })) {
+	if (!unmap_sync && NativeGpu::PrimaryRendering() && vaddr >= LibKernel::Memory::kExtendedMemoryBase &&
+	    vaddr + size <= LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize) {
 		std::lock_guard lock(m_mapped_ranges_mutex);
-		for (const auto& [vaddr, size]: ranges) {
-			m_mapped_ranges.Subtract(vaddr, size);
-		}
+		m_mapped_ranges.Subtract(vaddr, size);
 		return;
 	}
-    if(CommandScheduler::InDeferredOperation()) {
-        EXIT("unsupported memory unmap from an asynchronous GPU completion\n");
-    }
-    using Clock=std::chrono::steady_clock;
-    static const bool trace=[] {const char* p=std::getenv("KYTY_LOG_STREAMING_TIMING");return p && p[0]=='1';}();
-    const auto queued=trace?Clock::now():Clock::time_point{};
-    const auto unmap=[this,ranges,queued] {
-        auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
-        const auto started=trace?Clock::now():Clock::time_point{};
-        double finish_ms=0, callbacks_ms=0, cache_ms=0;
-        unsigned registered=0,pending=0;
-        // Exact ranges and original order. Keep every original lifetime barrier.
-        for(const auto& [vaddr,size]:ranges) {
-            const bool active=m_command_scheduler.Active();
-            const bool reg=active && (m_buffer_cache.IsRegionRegistered(vaddr,size) ||
-                                      m_texture_cache.IsRegionRegistered(vaddr,size));
-            const bool any_pending=active && m_command_scheduler.HasPendingPriorityOperations();
-            static const bool isolate=[] {const char* p=std::getenv("KYTY_AMM_SKIP_PRESENT_DRAIN");return p && p[0]=='1';}();
-            // The original cache tests protect the source image and buffer.
-            // Only native primary mode, uncached ranges, and classified host-frame
-            // completions may skip the global Vulkan drain. Ordering of the
-            // callbacks themselves, native mapping fences and cache invalidation
-            // remains unchanged.
-            const bool pend=any_pending &&
-                (!isolate || !NativeGpu::PrimaryRendering() || reg ||
-                 m_command_scheduler.HasPendingMemoryPriorityOperations());
-            if(any_pending && !pend && trace) {
-                static std::atomic<uint64_t> skips{0};
-                const auto n=skips.fetch_add(1,std::memory_order_relaxed)+1;
-                if(n==1 || n%1000==0) std::fprintf(stderr,"[present-isolation] avoided unrelated drain=%llu\n",(unsigned long long)n);
-            }
-            registered+=reg;pending+=pend;
-            if(reg || pend) {
-                const auto t=trace?Clock::now():Clock::time_point{};
-                const auto tick=m_command_scheduler.CurrentTick();
-                m_command_scheduler.Finish();
-                const auto f=trace?Clock::now():Clock::time_point{};
-                m_command_scheduler.WaitPriorityOperations(tick);
-                if(trace){finish_ms+=ms(t,f);callbacks_ms+=ms(f,Clock::now());}
-            }
-            const auto t=trace?Clock::now():Clock::time_point{};
-            m_buffer_cache.InvalidateMemory(vaddr,size);
-            m_texture_cache.UnmapMemory(vaddr,size);
-            m_image_heap.UnmapMemory(vaddr,size);
-            {
-                std::lock_guard lock(m_mapped_ranges_mutex);
-                m_mapped_ranges.Subtract(vaddr,size);
-            }
-            if(trace)cache_ms+=ms(t,Clock::now());
-        }
-        if(trace) {
-            const double queue=ms(queued,started),total=ms(queued,Clock::now());
-            static std::atomic<unsigned> samples{0};
-            static std::atomic<uint64_t> batches{0};
-            if(ranges.size()>1) {
-                const auto n=batches.fetch_add(1,std::memory_order_relaxed)+1;
-                if(n==1 || n%100==0) std::fprintf(stderr,"[renderer-batch] batches=%llu ranges=%zu\n",(unsigned long long)n,ranges.size());
-            }
-            if(total>=2.0 && samples.fetch_add(1,std::memory_order_relaxed)<8000)
-                std::fprintf(stderr,"[renderer-unmap] ranges=%zu queue=%.3fms finish=%.3fms callbacks=%.3fms cache=%.3fms total=%.3fms registered=%u pending=%u\n",ranges.size(),queue,finish_ms,callbacks_ms,cache_ms,total,registered,pending);
-        }
-    };
-    // Same lifetime as the original: ranges stay valid until synchronous dispatch returns.
-    if(m_gpu==nullptr || m_gpu->IsStopping()) {unmap();return;}
-    m_gpu->SendCommandSync(unmap);
+	const auto unmap = [this, vaddr, size] {
+		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
+		// access a range with no cached data, so they must finish before it is unmapped.
+		if (m_command_scheduler.Active() &&
+		    (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
+		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
+		     m_command_scheduler.HasPendingPriorityOperations())) {
+			const auto tick = m_command_scheduler.CurrentTick();
+			m_command_scheduler.Finish();
+			m_command_scheduler.WaitPriorityOperations(tick);
+		}
+		m_buffer_cache.InvalidateMemory(vaddr, size);
+		m_texture_cache.UnmapMemory(vaddr, size);
+		m_image_heap.UnmapMemory(vaddr, size);
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.Subtract(vaddr, size);
+	};
+	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
+	// longer accepts external work. Use the guest GPU's state for the teardown route.
+	if (m_gpu == nullptr || m_gpu->IsStopping()) {
+		unmap();
+		return;
+	}
+	m_gpu->SendCommandSync(unmap);
 }
 
 void RenderContext::PrepareBda() {
@@ -335,20 +286,7 @@ void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
 		}
 	}
 
-	const bool watch = NativeGpu::WwatchArmed();
-	if (watch && registrations.empty()) {
-		NativeGpu::WwatchIrq(event_id, context_id, 0, 0, -1);
-	}
-	// KYTY_AGC_EVENT_DATA_PACKED=1: the event data is (context_id << 16) | event_id (upstream 8adeaa1e);
-	// unset: the bare context id, as before. Every registration here has registration.event_id == event_id.
-	const bool packed = AgcEventDataPacked();
 	for (const auto& registration: registrations) {
-		if (watch) {
-			(void)Sync::TakeInterruptMerge(); // forget an earlier trigger's
-		}
-		auto* data = packed ? reinterpret_cast<void*>((static_cast<uintptr_t>(context_id) << 16u) |
-		                                              static_cast<uintptr_t>(registration.event_id))
-		                    : reinterpret_cast<void*>(static_cast<uintptr_t>(context_id));
 		const auto result = LibKernel::EventQueue::KernelTriggerEvent(
 		    registration.eq, static_cast<uintptr_t>(registration.event_id),
 		    LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS,

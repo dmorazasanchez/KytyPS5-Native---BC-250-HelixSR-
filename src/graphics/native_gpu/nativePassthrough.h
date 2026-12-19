@@ -38,6 +38,8 @@ public:
 	std::vector<DirectSpan> spans;
 	std::vector<DirectWait> waits;
 	std::vector<DirectReg>  regs;
+	std::vector<std::pair<uint32_t, uint64_t>> cut_vas; // 12-19 merge: each copied cut (stream dword, guest VA)
+	std::vector<DirectCutRegs> cut_regs; // 12-19 merge: a Kyty cut's watched registers (stream dword)
 	// Counted over the plans.
 	uint64_t                empty_pops = 0; // pops of an empty slot left out
 	uint64_t                stop_valid = 0; // plans ended at `stop` whose REWIND the scan saw valid

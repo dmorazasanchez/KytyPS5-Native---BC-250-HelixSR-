@@ -1,6 +1,7 @@
 #include "kernel/eventQueue.h"
+
+#include "diagnostics/criticalPath.h"
 #include "kernel/longWait.h"
-#include "graphics/native_gpu/nativeShadow.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -12,7 +13,6 @@
 #include "libs/libs.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <fmt/format.h>
 #include <limits>
 #include <list>
@@ -100,10 +100,6 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 		bool  erase = false;
 		while (event.triggered) {
 			ev[ret++] = event.event;
-			if (event.event.filter == KERNEL_EVFILT_GRAPHICS && ::Libs::Graphics::NativeGpu::WwatchArmed()) {
-				::Libs::Graphics::NativeGpu::WwatchPick(event.event.ident, static_cast<uint64_t>(event.event.data),
-				                                        static_cast<uint32_t>(event.event.fflags));
-			}
 			if ((event.event.flags & EV_ONESHOT) != 0) {
 				erase = true;
 				break;
@@ -206,18 +202,6 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
 	return 0;
 }
 
-// KYTY_EQUEUE_WAKE_ALL=1 makes AddEvent and TriggerEvent wake every waiter on the queue instead of one
-// (upstream Kyty db7035c3): a level event stays triggered, so each waiter can collect it, and a single
-// wake leaves the others asleep until something else signals. Unset, one waiter is woken as before.
-// Parsed once.
-static bool EqueueWakeAll() {
-	static const bool wake_all = [] {
-		const char* v = std::getenv("KYTY_EQUEUE_WAKE_ALL");
-		return v != nullptr && v[0] == '1';
-	}();
-	return wake_all;
-}
-
 int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
 	Common::LockGuard lock(m_mutex);
 
@@ -240,11 +224,7 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
 		m_events.push_back(event);
 	}
 
-	if (EqueueWakeAll()) {
-		m_cond_var.SignalAll();
-	} else {
-		m_cond_var.Signal();
-	}
+	m_cond_var.Signal();
 	return OK;
 }
 
@@ -266,11 +246,7 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
 			event.triggered = true;
 		}
 
-		if (EqueueWakeAll()) {
-			m_cond_var.SignalAll();
-		} else {
-			m_cond_var.Signal();
-		}
+		m_cond_var.Signal();
 
 		return OK;
 	}
@@ -421,6 +397,7 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 		const KernelEvent* ev;
 		const int*         out;
 	} returned {ev, out};
+	Kyty::CriticalPath::WaitScope p0_wait(Kyty::CriticalPath::Wait::EventQueue);
 	LongWait long_wait("equeue", reinterpret_cast<const void*>(eq), __builtin_return_address(0),
 	                   timo == nullptr ? ~0ull : static_cast<uint64_t>(*timo));
 	long_wait.SetDescribe(

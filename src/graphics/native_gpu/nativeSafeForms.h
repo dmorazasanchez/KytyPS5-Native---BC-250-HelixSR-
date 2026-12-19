@@ -301,6 +301,25 @@ struct RegWrite {
 	uint32_t value;
 };
 
+// 12-19 merge: register values the scan follows for Kyty's own hooks, which the forwarder cannot see where a direct span
+// sets them (the PSSR route's shaders, user data and colour target). Not part of the plan's register copy (Options::keep_*):
+// a watched register's write stays plain. Owned by the caller and kept across a ring's buffers, in submission order.
+struct WatchRegs {
+	const std::bitset<1024>*   sh  = nullptr;
+	const std::bitset<1024>*   ctx = nullptr;
+	std::array<uint32_t, 1024> sh_val {};
+	std::array<uint32_t, 1024> ctx_val {};
+	std::bitset<1024>          sh_set;
+	std::bitset<1024>          ctx_set;
+	uint32_t Sh(uint32_t reg) const { return reg < 1024u ? sh_val[reg] : 0u; }
+	uint32_t Ctx(uint32_t reg) const { return reg < 1024u ? ctx_val[reg] : 0u; }
+};
+// 12-19 merge: the watched values at a cut Kyty's hooks act on (Options::kyty_cut, the R_PSSR marker).
+struct PlanSnap {
+	uint64_t                                   va = 0; // the cut packet
+	std::vector<std::pair<uint32_t, uint32_t>> sh, ctx;
+};
+
 struct Plan {
 	bool                  built = false;
 	std::vector<PlanItem> items;
@@ -322,6 +341,7 @@ struct Plan {
 	std::array<uint32_t, static_cast<size_t>(Item::Count)> counts {};
 	uint64_t              segment_dw  = 0;     // dwords run as written
 	uint64_t              cut_dw      = 0;     // dwords the passthrough replaces
+	std::vector<PlanSnap> snaps;               // 12-19 merge: Kyty cuts with the watched registers (WatchRegs)
 
 	uint32_t Count(Item k) const { return counts[static_cast<size_t>(k)]; }
 	// Runs from guest memory once step `stage` (2..4) lays out all of its items.
@@ -379,6 +399,11 @@ struct Options {
 	// BufferScan: asked where the CP enters or leaves an IB or a chain, whether what is planned so far goes to the GPU now,
 	// ahead of the rest. Unset: the buffer is planned whole.
 	std::function<bool()> part;
+	// 12-19 merge: registers the scan follows for Kyty's hooks (WatchRegs; the caller's, kept across buffers), and the
+	// DISPATCH_DIRECT / DRAW_INDEX_AUTO packets those hooks act on: Item::Packet cuts, each with its watched values in
+	// Plan::snaps. libPsml's R_PSSR marker NOP is always cut. Unset: none.
+	WatchRegs* watch = nullptr;
+	std::function<bool(uint32_t op, uint32_t header, const uint32_t* body, uint32_t n, const WatchRegs& w)> kyty_cut;
 	uint32_t max_depth  = 8;         // IB and COND_IB nesting
 	uint64_t max_dwords = 1u << 26u; // dwords walked in all, before the walk gives up (kIndirectUnreadable)
 };

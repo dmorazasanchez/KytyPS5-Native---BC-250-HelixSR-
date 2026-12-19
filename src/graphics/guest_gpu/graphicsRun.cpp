@@ -26,7 +26,6 @@
 #include <cstdlib>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -115,7 +114,7 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	// On the heap, not the caller's stack: the caller is often a guest thread, whose stack is guest
 	// memory, and libstdc++ before GCC 15 waits with a futex on the semaphore itself. On the native
 	// backend's guest memory that futex fails with EFAULT and acquire() throws (the release built on
-	// Ubuntu aborted in a title's audio thread).
+	// Ubuntu aborted in Gran Turismo 7's audio thread).
 	auto done = std::make_shared<std::binary_semaphore>(0);
 	SendCommand([operation = std::move(command), done]() mutable {
 		operation();
@@ -186,29 +185,50 @@ bool GuestGpu::SubmitEopFlipRequest(uint64_t request_id) {
 	return true;
 }
 
-bool GuestGpu::SubmitEopFlipAhead(uint32_t ctx) {
-	if (IsGpuThread()) {
-		return false; // the pipeline runs on this thread: nothing is queued behind the flip's buffer yet anyway
-	}
-	// In arrival order with the end-of-pipe flips, ahead of everything else queued.
+bool GuestGpu::SubmitEopFlipAhead(uint32_t context) {
+	if (IsGpuThread()) return false;
+	using Clock = std::chrono::steady_clock;
+	const auto start = Clock::now();
+	auto ahead = std::make_shared<FlipAhead>();
+	ahead->context = context;
+	ahead->deadline = start + std::chrono::milliseconds(8);
 	Submission submission;
-	submission.type            = SubmissionType::EopFlip;
-	submission.queue_id        = 0;
-	submission.flip_ahead_ctx  = ctx;
-	submission.flip_ahead_done = std::make_shared<std::binary_semaphore>(0);
-	const auto done            = submission.flip_ahead_done;
+	submission.type = SubmissionType::EopFlip;
+	submission.flip_ahead = ahead;
 	{
 		Common::LockGuard lock(m_queue_mutex);
-		if (!m_accepting || m_drained) {
-			return false;
-		}
+		if (!m_accepting || m_drained) return false;
 		InsertAfterEopFlips(m_queues[0], std::move(submission));
 		m_submission_count++;
 		m_work_available.Signal();
 	}
-	// The GPU thread takes it within its current slice. A wait without end could hang the pipeline's worker on a
-	// GPU thread that waits for the pipeline.
-	return done->try_acquire_for(std::chrono::milliseconds(8));
+	const bool submitted = ahead->submitted.try_acquire_until(ahead->deadline);
+	const bool copied = submitted && ahead->copied;
+	const char* timing = std::getenv("KYTY_LOG_STREAMING_TIMING");
+	if (timing != nullptr && timing[0] == '1') {
+		const auto now = Clock::now();
+		const double ms = std::chrono::duration<double, std::milli>(now - start).count();
+		static std::mutex stats_mutex;
+		std::lock_guard lock(stats_mutex);
+		static auto since = start;
+		static uint64_t count = 0, copies = 0, timeouts = 0;
+		static double sum = 0, longest = 0;
+		++count;
+		copies += copied;
+		timeouts += !submitted;
+		sum += ms;
+		longest = std::max(longest, ms);
+		const double seconds = std::chrono::duration<double>(now - since).count();
+		if (seconds >= 5) {
+			std::fprintf(stderr, "[flip-ahead] window=%.2fs attempts=%llu copies=%llu timeouts=%llu worker_wait avg=%.3fms max=%.3fms total=%.1fms/s\n",
+			             seconds, static_cast<unsigned long long>(count), static_cast<unsigned long long>(copies),
+			             static_cast<unsigned long long>(timeouts), sum / static_cast<double>(count), longest, sum / seconds);
+			since = now;
+			count = copies = timeouts = 0;
+			sum = longest = 0;
+		}
+	}
+	return copied;
 }
 
 void GuestGpu::InsertAfterEopFlips(std::deque<Submission>& queue, Submission&& submission) {
@@ -568,7 +588,7 @@ void GuestGpu::ThreadRun(void* data) {
 				// out engine flips at a vblank whatever the GPU is doing. With native rendering the blocked
 				// submission is a frame's CPU tail (its GPU work is done), and its wait for a buffer to stop
 				// being displayed (AgcDcbWaitUntilSafeForRendering) can only end once a later flip is shown:
-				// the flip goes first. A title stopped here for good.
+				// the flip goes first. My First GT's quality mode stopped here for good.
 				if (selected_queue < 0 && NativeGpu::PrimaryRendering() && gpu->m_queues[0].size() > 1 &&
 				    gpu->m_queues[0].front().blocked) {
 					auto& gfx  = gpu->m_queues[0];
@@ -709,9 +729,13 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::EopFlip: {
-			if (submission.flip_ahead_ctx != 0) {
-				cp.EopFlipAhead(submission.flip_ahead_ctx);
-				submission.flip_ahead_done->release();
+			if (auto& ahead = submission.flip_ahead; ahead != nullptr) {
+				if (std::chrono::steady_clock::now() < ahead->deadline) {
+					auto& scheduler = m_renderer.GetCommandScheduler();
+					ahead->copied = m_renderer.GetVideoOut().PrepareFlipAhead(ahead->context, scheduler.Current());
+					if (ahead->copied) scheduler.Flush();
+				}
+				ahead->submitted.release();
 			} else if (submission.flip_request_id != 0) {
 				cp.EopFlipRequest(submission.flip_request_id);
 			} else {
@@ -1355,24 +1379,15 @@ void CommandProcessor::EopFlipRequest(uint64_t request_id) {
 	m_renderer.GetOcclusionQueries().Publish();
 
 	auto& command = CurrentBuffer();
-	// The early copy still belongs to the scheduler. Retire it at the
-	// normal completion point, including when FG changed before the flip.
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPresentationCompletion(
 	    [&renderer = m_renderer, request_id] { renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();
 }
 
-void CommandProcessor::EopFlipAhead(uint32_t ctx) {
-	auto& video_out = m_renderer.GetVideoOut();
-	if (video_out.PrepareFlipAhead(ctx, CurrentBuffer())) {
-		GetScheduler().Flush();
-	}
-}
-
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
-	(void)m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPresentationCompletion(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();

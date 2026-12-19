@@ -109,7 +109,15 @@ void Initialize() {
 	// command buffer's CPU tail (the flips whose release ran before the wait hold its buffer).
 	NativeGpu::ShadowSetEopFlipOrderHost([] { return g_renderer->GetVideoOut().EopFlipOrder(); });
 	// The copy of an EOP flip's frame is queued when its command buffer went to the GPU, not at its interrupt.
-	NativeGpu::ShadowSetFlipAheadHost([](uint32_t ctx) { return g_renderer->GetGpu().SubmitEopFlipAhead(ctx); });
+	// Superkeka's flip ahead on our presenter, opt-in (KYTY_FLIP_AHEAD=1) as on both of our lines (MastaG's live switch,
+	// v0.1.9's merge): the shadow thread waits up to 8 ms for the GPU thread to take it.
+	NativeGpu::ShadowSetFlipAheadHost([](uint32_t ctx) {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_FLIP_AHEAD");
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		}();
+		return on && g_renderer->GetGpu().SubmitEopFlipAhead(ctx);
+	});
 	// Native driver module startup reserves its DMEM before the guest can allocate it.
 	EXIT_IF(Gen5Driver::Initialize() != OK);
 	ShaderInit();
