@@ -12,7 +12,7 @@
 
 namespace SF = Libs::Graphics::NativeGpu::SafeForms;
 
-// nativePm4.cpp is linked only for Pm4Forwarder::UconfigAllowed (the list the module mirrors; ours is Pm4Translator).
+// nativePm4.cpp is linked only for Pm4Forwarder::UconfigAllowed (the list the module mirrors).
 
 namespace {
 
@@ -144,7 +144,7 @@ void TestInfo() {
 }
 
 void TestUconfigList() {
-	using Pm4Forwarder = Libs::Graphics::NativeGpu::Pm4Translator; // ours: the translator holds the list
+	using Libs::Graphics::NativeGpu::Pm4Forwarder;
 	for (uint32_t reg = 0; reg < 0x4000u; reg++) {
 		if (SF::DefaultUconfigAllowed(reg) != Pm4Forwarder::UconfigAllowed(reg)) {
 			std::fprintf(stderr, "UCONFIG 0x%x: module %d, forwarder %d\n", reg, SF::DefaultUconfigAllowed(reg), Pm4Forwarder::UconfigAllowed(reg));

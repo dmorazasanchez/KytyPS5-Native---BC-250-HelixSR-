@@ -343,8 +343,7 @@ namespace Libs::Controller::SteamGrip {
 bool     Claims(int) { return false; }
 uint64_t Queue(int, const float*, uint32_t, uint32_t, bool) { return 0; }
 bool     Busy(int) { return false; }
-bool     SpeakerEnabled(int) { return false; }
-void     Forget(int) {}
+bool     SpeakerEnabled() { return false; }
 void     Shutdown() {}
 } // namespace Libs::Controller::SteamGrip
 

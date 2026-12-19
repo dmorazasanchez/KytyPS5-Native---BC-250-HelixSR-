@@ -38,17 +38,12 @@ while a game runs; the Home menu (Settings > System) installs the shipped one th
 """
 import asyncio
 import base64
-import fcntl
-import hashlib
 import json
 import os
-import shutil
 import struct
-import subprocess
 import sys
 import time
 import urllib.parse
-import zipfile
 
 DECKY = os.environ.get("KYTYPS5_DECKY_URL", "http://127.0.0.1:1337")
 ALWAYS_KEEP = {"KytyPS5-Native"}
@@ -221,7 +216,6 @@ class Decky:
                 # Decky keeps the answer to an id until it hears it was received, over connections too: ids that
                 # were not used before, so that a connection lost half way does not answer for the next one.
                 self.next_id = time.time_ns() // 1000
-                self.events = []
                 return self
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as e:
                 last = e
@@ -259,20 +253,13 @@ class Decky:
         async def answers():
             while waiting:
                 data = await self.ws.receive_json()
-                # Events Decky emits on its own (plugin loaded, disabled...) are not an answer; they are kept for
-                # wait_event (a few per call, read only by install).
-                if isinstance(data, dict) and data.get("type") == EVENT:
-                    self.events.append(data)
-                    del self.events[:-64]
-                    continue
+                # Events Decky emits on its own (plugin loaded, disabled...) are not an answer.
                 if not isinstance(data, dict) or data.get("id") not in waiting or \
                         data.get("type") not in (REPLY, DISCARD, ERROR):
                     continue
                 index = waiting.pop(data["id"])
                 if data["type"] == ERROR:
-                    error = data.get("error")
-                    message = error.get("message") if isinstance(error, dict) else error
-                    finish(index, RuntimeError(message or error))
+                    finish(index, RuntimeError((data.get("error") or {}).get("message") or data.get("error")))
                 else:
                     finish(index, data.get("result"))
                 await self.ws.send_json({"type": RECEIVED, "id": data["id"]})
@@ -283,22 +270,6 @@ class Decky:
             for index in waiting.values():
                 finish(index, ConnectionError(str(e) or "Decky did not answer in time"))
         return results
-
-    async def wait_event(self, name, match, timeout):
-        """The arguments of the first event called name for which match(args) is true, seen during a call or after."""
-
-        async def look():
-            while True:
-                for e in self.events:
-                    args = e.get("args") or []
-                    if e.get("event") == name and match(args):
-                        self.events.remove(e)
-                        return args
-                data = await self.ws.receive_json()
-                if isinstance(data, dict) and data.get("type") == EVENT:
-                    self.events.append(data)
-
-        return await asyncio.wait_for(look(), timeout)
 
 
 async def list_plugins(decky):
@@ -331,20 +302,17 @@ async def disable():
         names = [p["name"] for p in plugins if p["name"] not in off and p["name"] not in keep]
         if not names:
             return
-        # Default to a single batch so shutdown timeouts overlap. Keep the
-        # explicit sequential option for plugins that cannot stop together.
-        serial = os.environ.get("KYTY_DECKY_PARALLEL_DISABLE") == "0"
-        for batch in ([[name] for name in names] if serial else [names]):
-            # Only record the batch about to be sent. A crash during serial
-            # shutdown must leave unrequested plugins out of recovery.
-            state = read_state()
-            write_state(state + [n for n in batch if n not in state])
+        # Written before the calls: a stop half done is still turned back on after the game.
+        state = read_state()
+        write_state(state + [n for n in names if n not in state])
 
-            def done(index, result, batch=batch):
-                failed = isinstance(result, Exception)
-                say(f"{batch[index]}: " + (f"could not turn off ({result})" if failed else "off"))
+        def done(index, result):
+            failed = isinstance(result, Exception)
+            say(f"{names[index]}: " + (f"could not turn off ({result})" if failed else "off"))
 
-            await decky.call_each("utilities/disable_plugin", [(n,) for n in batch], done=done)
+        # All at once: Decky gives a plugin that does not stop when asked 5 s before it kills it, and one by
+        # one those add up to half a minute of black screen before the game.
+        await decky.call_each("utilities/disable_plugin", [(n,) for n in names], done=done)
 
 
 async def sync_flags(decky):

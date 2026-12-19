@@ -21,8 +21,7 @@ public:
 		uint64_t begin;
 		uint64_t end;
 		bool     writable;
-		uint64_t wait_point = 0;
-		uint64_t backing = 0; // direct view offset at begin, independent of GPU readiness
+		uint64_t backing = 0; // Direct: where the first byte lies in the backing
 	};
 	struct Answer {
 		uint64_t begin    = 0;
@@ -90,6 +89,17 @@ public:
 		return {};
 	}
 
+	// The direct range holding `address`, in `out`. False when there is none, or a writer is replacing it.
+	[[nodiscard]] bool LookupDirect(uint64_t address, Range* out) const {
+		std::lock_guard lock(m_mutex);
+		const auto*     r = Find(m_direct, address);
+		if (r == nullptr) {
+			return false;
+		}
+		*out = *r;
+		return true;
+	}
+
 	[[nodiscard]] uint64_t Generation() const {
 		return m_generation.load(std::memory_order_acquire);
 	}
@@ -150,15 +160,10 @@ private:
 			it      = ranges.erase(it);
 			changed = true;
 			if (old.begin < begin) {
-				auto left = old;
-				left.end = begin;
-				ranges.emplace(left.begin, left);
+				ranges.emplace(old.begin, Range {old.begin, begin, old.writable, old.backing});
 			}
 			if (old.end > end) {
-				auto right = old;
-				right.begin = end;
-				right.backing += end - old.begin;
-				ranges.emplace(end, right);
+				ranges.emplace(end, Range {end, old.end, old.writable, old.backing + (end - old.begin)});
 			}
 		}
 		return changed;

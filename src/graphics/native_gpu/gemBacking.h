@@ -66,13 +66,13 @@ namespace Libs::Graphics::NativeGpu {
 //
 // The CPU side is a memfd, like the upstream backing: the guest views and the contiguous alias all
 // map it, its pages are allocated on first touch and the kernel may swap them. A game can map far
-// more direct memory than the BC-250 can keep resident (ASTRO BOT maps ~13 GiB of its 13.5 GiB
+// more direct memory than the BC-250 can keep resident (one maps ~13 GiB of its 13.5 GiB
 // budget and touches ~7 GiB), and GPU buffers cannot be swapped while submissions use them.
 //
 // The GPU side works in BlockSize() blocks of the backing. A block becomes resident when the CPU
 // has written to it, which the memfd shows as data (PromoteTouched, via SEEK_DATA), or when a
 // command buffer about to run references it (PromoteGuestRange: render targets, index buffers,
-// pointers in shader user data, as the PM4 translator reports them). Promotion creates a cached GTT
+// pointers in shader user data, as the PM4 forwarder reports them). Promotion creates a cached GTT
 // GEM buffer for the block, write-protects the block's views and alias slot, copies its data into
 // the buffer, maps them onto the buffer with their protection restored through a dma-buf export
 // (mmap through the DRM file only maps a buffer whole and from its start; a dma-buf mmap takes any
@@ -82,7 +82,7 @@ namespace Libs::Graphics::NativeGpu {
 // work on them, which only matters for process_vm_readv (Kyty uses it for crash-report stacks).
 //
 // GPU mappings of blocks that are not resident point at one shared dummy buffer, so an access the
-// translator did not foresee reads garbage or loses its write instead of faulting: on this board a
+// forwarder did not foresee reads garbage or loses its write instead of faulting: on this board a
 // GPU page fault hangs the ring and can take the whole board down. DummyWritten() reports when the
 // GPU wrote there. The dummy holds memory the guest has; guest addresses with nothing mapped are
 // another matter: PRT mappings (AMDGPU_VM_PAGE_PRT, which read zeros and drop writes, as the PS5's
@@ -416,8 +416,8 @@ class GemBacking {
 public:
 	// Residency granularity. Listed in every submission, small blocks once cost CS time (16 MiB was
 	// ~600 buffers, 1.5-2 ms per CS); always-valid blocks (map residency, the default) are listed in
-	// none, so a block's size now only decides how much a partly used one wastes. ASTRO BOT in gameplay,
-	// 28.10: 64 MiB 12.0 GiB resident and 0.4 GB of RAM left, 16 MiB 11.7 GiB and 1.0 GB left (map-time
+	// none, so a block's size now only decides how much a partly used one wastes. A large title in
+	// gameplay: 64 MiB 12.0 GiB resident and 0.4 GB of RAM left, 16 MiB 11.7 GiB and 1.0 GB left (map-time
 	// residency reaches 11.5 GiB instead of 10.6), 3.9% late frames. KYTY_NATIVE_GPU_BLOCK_MIB: a power
 	// of two from 2 to 1024, default 16; 16 to 512 divide the 13.5 GiB backing evenly.
 	static uint64_t BlockSize() {
@@ -434,10 +434,10 @@ public:
 	// the GPU page table entries at map time, and command buffers carry no residency work (no
 	// per-draw references, no CPU-write scan before each submission) while every such block got
 	// resident (MapComplete). That is within a budget: the PS5's game memory is its own, here the
-	// system and Steam share it (ASTRO BOT maps 12.5 GiB of 15). A block that would leave less than
+	// system and Steam share it (a title maps up to 12.5 GiB of 15). A block that would leave less than
 	// KYTY_NATIVE_GPU_MAP_RESERVE_MIB (default 512) of available RAM and free swap stays out (MapBudgetAllows), and from then on
-	// submissions make blocks resident as they reference them, which costs the translator per-draw
-	// references for the whole game. The default was 1536 until 3.11: Demon's Souls (12688 MiB with its
+	// submissions make blocks resident as they reference them, which costs the forwarder per-draw
+	// references for the whole game. With 1536 a title (12688 MiB with its
 	// direct memory, Steam unloaded) then stopped at 12320 MiB and ran on references, its frames 18 ms
 	// median and 28% over 20 ms while moving; with 512 every block is resident and the same replay holds
 	// 16.6 ms, 2% over 20 ms, the system's own pages going to swap, which the budget now counts as room. KYTY_NATIVE_GPU_RESIDENCY=partial:
@@ -453,7 +453,7 @@ public:
 	// Direct memory is resident from its allocation, as on the PS5, where an allocation is physical memory the GPU
 	// reaches at once: sceKernelAllocateDirectMemory makes every block of it a buffer (PromoteBackingAtAlloc), with no
 	// MapReserve budget, so a mapping only binds views of buffers and nothing waits for a promotion, the dummy or a
-	// move (ASTRO BOT allocates 12406 MiB, Demon's Souls 12288, GT7 10562: all resident with Steam unloaded, the
+	// move (titles allocate up to 12406 MiB: all resident with Steam unloaded, the
 	// system's own pages in swap). A block that cannot be made resident (out of RAM) ends that: the log says the game
 	// runs in a non-PS5 mode, and the rest goes the map-time way. KYTY_NATIVE_GPU_RESIDENCY=map starts at map time,
 	// =partial on reference only.
@@ -476,11 +476,10 @@ public:
 		return on;
 	}
 
-	// Defers end-of-call WaitVaUpdates() inside VaSync::~VaSync() on the current thread until the
+	// Defers the WaitVaUpdates() of the current thread's mapping calls (VaSync) until the
 	// outermost DeferVaSync scope ends, coalescing many individual AMM/batch page-table waits into
-	// a single DRM timeline syncobj wait at the highest timeline point recorded by the batch. A VaSync that finishes
-	// mid-call (Finish() before more work under the lock) still settles at once. The scope's end settles after the
-	// backing lock (SettleVa with locked = false): the batch's calls released it.
+	// a single DRM timeline syncobj wait at the highest timeline point recorded by the batch. The views are published as
+	// they are made: nothing may go on them before that wait, which the scope's owner, or who Take()s the point, sees to.
 	class DeferVaSync {
 	public:
 		explicit DeferVaSync(const GemBacking* g): m_gem(VaBatchSyncWanted() ? g : nullptr) {
@@ -499,17 +498,21 @@ public:
 			}
 		}
 		~DeferVaSync() { Flush(); }
+		// Ends the outermost scope without the wait: the point its updates reach, for WaitVaUpdates (0: none to wait for).
+		[[nodiscard]] uint64_t Take() {
+			if (!m_owner) {
+				return 0;
+			}
+			auto&          s     = DeferredVa();
+			const uint64_t point = s.point;
+			s                    = {};
+			m_owner              = false;
+			return point;
+		}
 		void Flush() {
 			if (m_owner) {
-				auto&          s     = DeferredVa();
-				const uint64_t point = s.point;
-				const bool     defer = s.defer_all;
-				s.depth              = 0;
-				s.point              = 0;
-				s.gem                = nullptr;
-				m_owner              = false;
-				if (point != 0) {
-					m_gem->SettleVa(point, defer, false); // (after the backing lock: the batch's calls released it)
+				if (const uint64_t point = Take(); point != 0) {
+					m_gem->WaitVaUpdates(50, point);
 				}
 			} else if (m_nested) {
 				DeferredVa().depth--;
@@ -562,7 +565,7 @@ public:
 	// Map-time residency for backing bytes [offset, offset + size) before their new view is bound: BindView then maps
 	// the view straight onto the blocks' buffers. Bound first, the view would map the dummy and PromoteAtMap would
 	// replace it; amdgpu writes the invalid entries of a replaced or cleared mapping only after the VM's running CS
-	// jobs end, and every page-table update after it waits in line (GT7 loading a race: updates 50 ms and more
+	// jobs end, and every page-table update after it waits in line (while a title loads: updates 50 ms and more
 	// late, its compute queues read pages whose entries were not written yet). Returns how many blocks were promoted.
 	uint32_t PromoteBackingAtMap(uint64_t offset, uint64_t size) {
 		if (size == 0 || !EnsureRange(offset, size)) {
@@ -621,7 +624,7 @@ public:
 
 	// With map residency, blocks are VM_ALWAYS_VALID buffers, the way PS5 memory is always in the GPU
 	// page tables: the kernel keeps them valid for every submission of this VM, so submissions list
-	// none of them (a listed buffer costs the CS ioctl ~2 us; ASTRO BOT has ~800 blocks). Such a buffer
+	// none of them (a listed buffer costs the CS ioctl ~2 us, and there are ~800 blocks). Such a buffer
 	// has no dma-buf (the kernel refuses the export) and its DRM mmap only maps it whole from its start,
 	// so CPU views map it whole and mremap the piece they need into place (MapBoPiece).
 	// KYTY_NATIVE_GPU_ALWAYS_VALID=0 keeps listed, exportable blocks.
@@ -664,8 +667,8 @@ public:
 		}();
 		return on;
 	}
-	// KYTY_NATIVE_GPU_PRT_NET_AUDIT=1: the translator logs the references it sees into the net ("reads the PRT net
-	// (zeros)"), so the net does not hide translation bugs (a zero base is a translator error to fix). Log only.
+	// KYTY_NATIVE_GPU_PRT_NET_AUDIT=1: the forwarder logs the references it sees into the net ("reads the PRT net
+	// (zeros)"), so the net does not hide forwarding bugs (a zero base is a forwarder error to fix). Log only.
 	static bool PrtNetAudit() {
 		static const bool on = [] {
 			const char* v = std::getenv("KYTY_NATIVE_GPU_PRT_NET_AUDIT");
@@ -794,7 +797,7 @@ public:
 		const double ms = static_cast<double>(t1.tv_sec - t0.tv_sec) * 1e3 + static_cast<double>(t1.tv_nsec - t0.tv_nsec) / 1e6;
 		std::fprintf(stderr,
 		             "GemBacking: PRT net over %s (KYTY_NATIVE_GPU_PRT_NET=%s, %.2f ms%s): unmapped guest GPU addresses read 0 and "
-		             "drop writes; KYTY_NATIVE_GPU_PRT_NET=ps5 with KYTY_NATIVE_GPU_PRT_NET_AUDIT=1 logs the translator's references "
+		             "drop writes; KYTY_NATIVE_GPU_PRT_NET=ps5 with KYTY_NATIVE_GPU_PRT_NET_AUDIT=1 logs the forwarder's references "
 		             "into it\n",
 		             where.c_str(), name, ms, landed ? "" : ", page-table update NOT signaled");
 		return true;
@@ -952,30 +955,9 @@ public:
 			return true;
 		});
 		if (ok) {
-			const bool replaced = EraseViewsUnlocked(vaddr, size);
-			SetViewUnlocked(vaddr, View {size, offset, false, replaced});
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false, 0, offset});
-		}
-		if (win && !ok) {
-			// A single backing piece may already have queued window updates before
-			// mmap failed in a gap. Undo the whole range in order, preserving other
-			// queued maps, even if an ejection disabled the last CPU window.
-			bool replacing = false;
-			ForEachViewOverlap(vaddr, size, [&](auto...) { replacing = true; });
-			if (replacing || WinCpuUnmapParts(vaddr, size) < 0) {
-				std::fprintf(stderr, "[amm-winmap] cannot restore failed CPU mapping at 0x%llx\n",
-				             static_cast<unsigned long long>(vaddr));
-				std::abort();
-			}
-		} else if (win && !WinBatchHere()) {
-			WinCpuLock cpu(*this);
-			WinFlushCpuLocked();
-		}
-		lock.unlock();
-		if (ok) {
-			for (size_t i = 0; i < touch_count; i++) {
-				pretouch->Queue(touch[i].first, touch[i].second);
-			}
+			EraseViewsUnlocked(vaddr, size);
+			SetViewUnlocked(vaddr, View {size, offset, false});
+			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false, offset});
 		}
 		return ok;
 	}
@@ -984,848 +966,9 @@ public:
 	// address the CPU view uses, so guest pointers are valid on the GPU unchanged: resident blocks
 	// map their buffer, the others the dummy, a display buffer's bytes their carve (plain page flags, as
 	// CarveGuestRange maps them). REPLACE drops whatever was mapped there before. All guest memory is
-	// mapped readable, writable and executable (shaders live in guest memory).
-	// For the VA journal's fault report: what Kyty believes is at GPU address `addr`. The mapping index and the PRT
-	// net need no lock; the view, its block or carve and an external range need m_lock, taken only if it frees up
-	// within 20 ms (a GEM_VA can hold it while the kernel waits).
-	std::string DescribeGpuPage(uint64_t addr) const {
-		char        b[640];
-		size_t      n = 0;
-		auto        add = [&](const char* fmt, auto... a) {
-            if (n < sizeof(b)) {
-                const int k = std::snprintf(b + n, sizeof(b) - n, fmt, a...);
-                n += k > 0 ? static_cast<size_t>(k) : 0;
-            }
-		};
-		const auto  q = m_mapping_index.Lookup(addr);
-		add("index %s [0x%llx, 0x%llx) writable %d ready %d wait-point %llu; PRT net %d", q.mapped ? (q.backed ? "direct" : "external") : "nothing",
-		    static_cast<unsigned long long>(q.begin), static_cast<unsigned long long>(q.end), q.writable ? 1 : 0, q.ready ? 1 : 0,
-		    static_cast<unsigned long long>(q.wait_point), InPrtNetUnlocked(addr, 1) ? 1 : 0);
-		GemLockSite gem_lock_site(__func__);
-		std::unique_lock<TimedMutex> lock(m_lock, std::defer_lock);
-		for (int i = 0; i < 20 && !lock.try_lock(); i++) {
-			struct timespec ms = {0, 1000000};
-			nanosleep(&ms, nullptr);
-		}
-		if (!lock.owns_lock()) {
-			add("%s", "; backing lock busy for 20 ms");
-			return b;
-		}
-		add("; PRT aperture %d; va point %llu, changes %llu", InPrtApertureUnlocked(addr, 1) ? 1 : 0, static_cast<unsigned long long>(m_va_point),
-		    static_cast<unsigned long long>(VaChanges()));
-		auto it = m_views.upper_bound(addr);
-		if (it != m_views.begin() && (--it, addr < it->first + it->second.size)) {
-			const uint64_t off = it->second.offset + (addr - it->first);
-			add("; view 0x%llx +0x%llx at backing 0x%llx gpu %d", static_cast<unsigned long long>(it->first),
-			    static_cast<unsigned long long>(it->second.size), static_cast<unsigned long long>(it->second.offset), it->second.gpu ? 1 : 0);
-			auto c = m_carves.upper_bound(off);
-			if (c != m_carves.begin() && (--c, off < c->first + c->second.size)) {
-				add("; carve 0x%llx +0x%llx h%u", static_cast<unsigned long long>(c->first), static_cast<unsigned long long>(c->second.size),
-				    c->second.bo.handle);
-			} else if (off / BlockSize() < m_blocks.size()) {
-				const Block& blk = m_blocks[off / BlockSize()];
-				add("; block %llu %s h%u%s", static_cast<unsigned long long>(off / BlockSize()), blk.resident ? "resident" : "NOT resident (dummy)",
-				    blk.resident ? blk.bo.handle : m_dummy.handle, blk.bo.always_valid ? " always-valid" : (blk.resident ? " NOT always-valid" : ""));
-			}
-		} else {
-			add("%s", "; no view");
-		}
-		auto e = m_external.upper_bound(addr);
-		if (e != m_external.begin() && (--e, addr < e->second.end)) {
-			add("; external 0x%llx-0x%llx h%u%s", static_cast<unsigned long long>(e->first), static_cast<unsigned long long>(e->second.end),
-			    e->second.handle, e->second.writable ? " rw" : " ro");
-		}
-		return b;
-	}
-
-	// ---------------------------------------------------------------------------------------------------------------------
-	// (bc250) KYTY_AMM_WINMAP: direct memory in the extended (AMM) guest range through DRM_IOCTL_AMDGPU_BC250_WINMAP
-	// windows (gemWinMap.h; linux-cachyos-bc250 patch 0044). On by default (unset or 1: CPU and GPU sides; 2: GPU side
-	// only; 0: off), read once. A kernel without the ioctl answers QUERY with an error, "[amm-winmap] off: QUERY failed"
-	// is logged and everything maps as before. With a kernel that has the ioctl, the range gets windows at startup
-	// (EnableWindows, over the PROT_NONE placeholder: MAP_FIXED replaces it in one step). Then, inside a window:
-	//  - a view's CPU piece of an always-valid GTT block is a queued MAP (SKIP_GPU) instead of mmap+mremap+munmap; an
-	//    unmap a queued UNMAP instead of the placeholder mmap; an mprotect a queued MAP with the new protection (UNMAP for
-	//    PROT_NONE; the piece table keeps what to map back);
-	//  - a GEM_VA REPLACE of an always-valid buffer, REPLACE to PRT and CLEAR are queued MAP/UNMAP ops (SKIP_CPU), with the
-	//    same page flags; the batch takes the next point of the VA timeline, as a GEM_VA does.
-	// Queues are submitted at the end of the outermost WinScope (the mapping kernel calls and the AMM engine's group of
-	// map commands open one), when full (the kernel's max ops), before anything that issues a GEM_VA itself, before a block
-	// changes buffer, and by the fault handler for an access to a window with queued CPU ops (WinFaultRetry). Outside a
-	// scope nothing stays queued: each call submits at once. What a window cannot express falls back to today's path:
-	// GPU ops pass through to GEM_VA (counted by reason); CPU pieces make the window give its CPU side up for good
-	// (WinEjectCpuLocked: placeholder over the window, every piece mapped again with mmap), counted and logged once by
-	// reason. The page-table waits a VaSync would make inside a scope are made once at its end, with the same rules.
-	// KYTY_DMEM_WINMAP (AddDmemWindows) adds windows over direct memory below the AMM range to the same object, with the
-	// same rules; the two switches share the kernel's budget of windows per DRM file.
-	static int WinMapMode() {
-		static const int mode = [] {
-			const char* v = std::getenv("KYTY_AMM_WINMAP");
-			if (v == nullptr || v[0] == '\0') {
-				return 1; // the default: on where the kernel has the ioctl
-			}
-			if (v[0] == '0') {
-				return 0;
-			}
-			return WinMap::Mode(v);
-		}();
-		return mode;
-	}
-	// (bc250) KYTY_DMEM_WINMAP: windows over direct memory below the AMM range, read once; off by default. 1: windows at
-	// start over the explicit ranges of KYTY_DMEM_WINMAP_RANGES (Saros, Ghost of Yotei: the ranges a trace showed their
-	// direct maps in) and at sceKernelSetPrtAperture over each PRT aperture (Demon's Souls, GT7), the CPU side where the
-	// window's range is one empty host placeholder when it opens, the GPU side always; 2: GPU side only; 0 or unset: off.
-	// Windows are never closed during a run: an aperture that moves keeps its old windows (they stay valid for whatever is
-	// mapped there) and the new range gets windows only while the budget lasts. The part of a range without windows maps
-	// as before (per piece: mmap and GEM_VA).
-	static int DmemWinMapMode() {
-		static const int mode = [] {
-			const char* v = std::getenv("KYTY_DMEM_WINMAP");
-			if (v == nullptr || v[0] == '\0' || v[0] == '0') {
-				return 0;
-			}
-			return WinMap::Mode(v);
-		}();
-		return mode;
-	}
-	static bool AnyWinMapWanted() { return WinMapMode() != 0 || DmemWinMapMode() != 0; }
-	[[nodiscard]] bool WinActive() const { return Win() != nullptr; }
-	[[nodiscard]] const WinMap::Stats* WinStats() const { return Win() != nullptr ? &Win()->stats : nullptr; }
-	// Window count and budget (0 and 0 before any window opened).
-	[[nodiscard]] uint32_t WinCount() const { return Win() != nullptr ? Win()->Count() : 0; }
-	[[nodiscard]] uint32_t WinLimit() const { return Win() != nullptr ? Win()->Limit() : 0; }
-	// MapView's views so far: [0] in windows with their CPU side, [1] in windows without it (GPU side only or ejected),
-	// [2] outside every window (counted only once a window exists).
-	[[nodiscard]] uint64_t WinViews(uint32_t k) const { return k < m_win_views.size() ? m_win_views[k].load(std::memory_order_relaxed) : 0; }
-
-	// Windows over guest range [base, base + size) (the AMM range, at startup, before any other window). False (and
-	// everything as before) when KYTY_AMM_WINMAP=0, blocks are not always-valid GTT buffers, or the kernel has no
-	// windows; the reason is logged once.
-	bool EnableWindows(uint64_t base, uint64_t size) {
-		if (WinMapMode() == 0) {
-			return false;
-		}
-		std::lock_guard<std::mutex> add(m_win_add_lock);
-		if (m_win_amm) {
-			return false;
-		}
-		if (!AlwaysValidWanted() || m_kfd_memory) {
-			std::fprintf(stderr, "[amm-winmap] off: blocks are not always-valid GTT buffers here (KFD memory or always-valid off); "
-			                     "direct memory maps as before\n");
-			return false;
-		}
-		char  why[256] = {};
-		auto* w        = WinObjectAddLocked();
-		const uint32_t first = w->Count();
-		if (!w->Open(base, size, WinMapMode() == 1, m_drm_fd, why, sizeof(why))) {
-			std::fprintf(stderr, "[amm-winmap] off: %s; direct memory maps as before\n", why);
-			return false;
-		}
-		m_win_amm = true;
-		uint32_t cpu = 0;
-		uint32_t exec = 0;
-		for (uint32_t i = first; i < w->Count(); i++) {
-			cpu += w->At(i).cpu.load() ? 1u : 0u;
-			exec += w->At(i).exec ? 1u : 0u;
-		}
-		WinPublishAddLocked();
-		const auto& q = w->Query();
-		std::fprintf(stderr,
-		             "[amm-winmap] on: %u window(s) of up to %llu GiB over 0x%llx +0x%llx (the extended/AMM guest range), CPU side on %u "
-		             "(%u executable), GPU side on all; kernel: version %u, max ops %u, max pinned %llu MiB; batches %s, explicit sync %d\n",
-		             w->Count() - first, static_cast<unsigned long long>(w->Chunk() >> 30u),
-		             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size), cpu, exec, q.version, q.max_ops,
-		             static_cast<unsigned long long>(q.max_pinned >> 20u), WinScopeBatching() ? "span each mapping call" : "one per update",
-		             m_va_explicit ? 1 : 0);
-		return true;
-	}
-
-	// KYTY_DMEM_WINMAP: windows over the parts of direct-memory range [base, base + size) that have none yet, while the
-	// budget lasts (`label` names the range in the log: "range N", "aperture N"). cpu_ok decides each window's CPU side
-	// (mode 1; mode 2 opens the GPU side only). Logs one line per call that opened a window, one per window (which sides
-	// it got and why not the CPU side), the first time the budget runs out, and a failed CREATE. The number of windows
-	// opened. Called before the title runs (explicit ranges) or under the memory operation lock (apertures); not with
-	// m_lock held.
-	uint32_t AddDmemWindows(uint64_t base, uint64_t size, const char* label, const WinMap::Windows::CpuCheck& cpu_ok) {
-		if (DmemWinMapMode() == 0 || size == 0) {
-			return 0;
-		}
-		std::lock_guard<std::mutex> add(m_win_add_lock);
-		if (!AlwaysValidWanted() || m_kfd_memory) {
-			if (!m_dmem_win_told_off) {
-				m_dmem_win_told_off = true;
-				std::fprintf(stderr, "[dmem-winmap] off: blocks are not always-valid GTT buffers here (KFD memory or always-valid off); "
-				                     "direct memory maps as before\n");
-			}
-			return 0;
-		}
-		auto* w        = WinObjectAddLocked();
-		char  why[256] = {};
-		if (!w->Init(why, sizeof(why))) {
-			if (!m_dmem_win_told_off) {
-				m_dmem_win_told_off = true;
-				std::fprintf(stderr, "[dmem-winmap] off: %s; direct memory maps as before\n", why);
-			}
-			return 0;
-		}
-		WinMap::Windows::Added added;
-		w->AddRange(base, size, DmemWinMapMode() == 1 ? cpu_ok : WinMap::Windows::CpuCheck(), m_drm_fd, &added);
-		WinPublishAddLocked();
-		uint32_t cpu = 0;
-		for (uint32_t k = 0; k < added.count; k++) {
-			cpu += added.windows[k].cpu ? 1u : 0u;
-		}
-		m_dmem_win_opened += added.count;
-		if (added.count != 0 || added.error != 0) {
-			std::fprintf(stderr,
-			             "[dmem-winmap] %s 0x%llx +0x%llx: %u window(s) opened, CPU and GPU side %u, GPU side only %u; %llu MiB already in "
-			             "windows, %llu MiB left without (maps as before); windows of the DRM file %u of %u (mode %d)\n",
-			             label, static_cast<unsigned long long>(base), static_cast<unsigned long long>(size), added.count, cpu, added.count - cpu,
-			             static_cast<unsigned long long>(added.already >> 20u), static_cast<unsigned long long>(added.left_size >> 20u), w->Count(),
-			             w->Limit(), DmemWinMapMode());
-			for (uint32_t k = 0; k < added.count; k++) {
-				const auto& o = added.windows[k];
-				if (o.cpu) {
-					std::fprintf(stderr, "[dmem-winmap]   window %u 0x%llx +0x%llx: CPU and GPU side%s\n", o.id, static_cast<unsigned long long>(o.va),
-					             static_cast<unsigned long long>(o.size), o.exec ? "" : " (not executable)");
-				} else {
-					std::fprintf(stderr, "[dmem-winmap]   window %u 0x%llx +0x%llx: GPU side only (%s)\n", o.id, static_cast<unsigned long long>(o.va),
-					             static_cast<unsigned long long>(o.size), o.why);
-				}
-			}
-		}
-		if (added.error != 0) {
-			std::fprintf(stderr, "[dmem-winmap] %s: CREATE at 0x%llx failed: %s; the rest (%llu MiB) maps as before\n", label,
-			             static_cast<unsigned long long>(added.left_va), std::strerror(-added.error),
-			             static_cast<unsigned long long>(added.left_size >> 20u));
-		}
-		if (added.budget) {
-			m_dmem_win_budget_out++;
-			if (m_dmem_win_budget_out == 1) {
-				std::fprintf(stderr,
-				             "[dmem-winmap] %s: window budget used up (%u of %u windows of the DRM file): 0x%llx, %llu MiB of it maps as before "
-				             "(per piece); logged once, later ranges without budget only counted\n",
-				             label, w->Count(), w->Limit(), static_cast<unsigned long long>(added.left_va),
-				             static_cast<unsigned long long>(added.left_size >> 20u));
-			}
-		}
-		return added.count;
-	}
-	// Ranges that found the budget used up so far (0 when it never ran out).
-	[[nodiscard]] uint32_t DmemWinBudgetOut() const {
-		std::lock_guard<std::mutex> add(m_win_add_lock);
-		return m_dmem_win_budget_out;
-	}
-
-	// The per-thread scope state: depth, and the page-table wait the thread's VaSyncs left for the scope's end.
-	struct WinThreadState {
-		std::vector<std::pair<uint64_t, uint64_t>> pending;
-		uint32_t depth     = 0;
-		bool     need      = false; // a VaSync with waiting on saw queued GPU ops
-		bool     defer_all = true;  // ... and all of them allowed DeferVaPoint
-		bool     after_map = false; // BindView's KFD flush-on-map for a view in a PRT aperture
-	};
-	static WinThreadState& WinThread() {
-		thread_local WinThreadState s {};
-		return s;
-	}
-	// Ops wait in the queue until the scope ends; not with the experiments that read the VA point at each update
-	// (KYTY_NATIVE_GPU_VM_COMPLETION, _VM_UNLOCKED_WAIT, _PRT_STRICT_FENCE) or KYTY_AMM_WINMAP_BATCH=0: one batch per call.
-	static bool WinScopeBatching() {
-		static const bool on = [] {
-			const char* v = std::getenv("KYTY_AMM_WINMAP_BATCH");
-			return !(v != nullptr && v[0] == '0') && !VmCompletionWanted() && !VmUnlockedWaitWanted() && !StrictPrtFenceWanted();
-		}();
-		return on;
-	}
-	static bool WinBatchHere() { return WinThread().depth != 0 && WinScopeBatching(); }
-
-	// Around a mapping call: the window ops it queues are submitted when the outermost scope of the thread ends. A no-op
-	// without windows. Must not be opened or closed with m_lock held.
-	class WinScope {
-	public:
-		explicit WinScope(const GemBacking* g): m_gem(g != nullptr && g->Win() != nullptr ? g : nullptr) {
-			if (m_gem != nullptr) {
-				WinThread().depth++;
-			}
-		}
-		~WinScope() {
-			if (m_gem != nullptr && --WinThread().depth == 0) {
-				m_gem->WinScopeEnd();
-			}
-		}
-		WinScope(const WinScope&)            = delete;
-		WinScope& operator=(const WinScope&) = delete;
-
-	private:
-		const GemBacking* m_gem;
-	};
-
-	// UnmapRun's CPU side: 0 when [vaddr, vaddr + size) touches no window with its CPU side (the caller maps its
-	// placeholder as before), 1 done (window parts queued, other parts given their placeholder), -1 a placeholder failed.
-	int WinCpuUnmap(uint64_t vaddr, uint64_t size) const {
-		if (Win() == nullptr || !Win()->CpuTouches(vaddr, size)) {
-			return 0;
-		}
-		return WinCpuUnmapParts(vaddr, size);
-	}
-
-private:
-	int WinCpuUnmapParts(uint64_t vaddr, uint64_t size) const {
-		bool       ok = true;
-		WinCpuLock cpu(*this);
-		Win()->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t) {
-			if (i >= 0 && Win()->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
-				Win()->At(static_cast<uint32_t>(i)).pieces.Erase(va, len);
-				WinCpuEnqueueLocked(static_cast<uint32_t>(i), {va, len, 0, 0, WinMap::Uapi::kUnmap, WinMap::Uapi::kSkipGpu, 0});
-				return;
-			}
-			void* const at = reinterpret_cast<void*>(va);
-			ok = ::mmap(at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == at && ok;
-		});
-		if (!WinBatchHere()) {
-			WinFlushCpuLocked();
-		}
-		return ok ? 1 : -1;
-	}
-
-public:
-	// A protection change (mprotect, the page tracker) of mapped bytes: 0 when the range touches no window with its CPU
-	// side (the caller calls mprotect as before), 1 done, -1 an mprotect outside the windows failed. Execute-only and
-	// write-only pages map readable too (WinMap::CpuProt).
-	int WinCpuProtect(uint64_t vaddr, uint64_t size, int prot) const {
-		if (Win() == nullptr || !Win()->CpuTouches(vaddr, size)) {
-			return 0;
-		}
-		bool                              ok = true;
-		const uint32_t                    cp = WinMap::CpuProt(prot);
-		std::vector<WinMap::Uapi::Op>     ops;
-		WinCpuLock                        cpu(*this);
-		Win()->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t) {
-			if (i >= 0 && Win()->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
-				auto& w = Win()->At(static_cast<uint32_t>(i));
-				if ((cp & WinMap::Uapi::kCpuExec) == 0 || w.exec) {
-					ops.clear();
-					w.pieces.Protect(va, len, cp, [&](uint64_t start, const WinMap::Piece& p) {
-						ops.push_back(cp != 0 ? WinMap::Uapi::Op {start, p.end - start, p.inner, p.handle, WinMap::Uapi::kMap, cp | WinMap::Uapi::kSkipGpu, 0}
-						                      : WinMap::Uapi::Op {start, p.end - start, 0, 0, WinMap::Uapi::kUnmap, WinMap::Uapi::kSkipGpu, 0});
-					});
-					for (const auto& op: ops) {
-						WinCpuEnqueueLocked(static_cast<uint32_t>(i), op);
-					}
-					return;
-				}
-				WinEjectCpuLocked(static_cast<uint32_t>(i), WinMap::kEjectExec);
-			}
-			ok = ::mprotect(reinterpret_cast<void*>(va), len, prot) == 0 && ok;
-		});
-		if (!WinBatchHere()) {
-			WinFlushCpuLocked();
-		}
-		return ok ? 1 : -1;
-	}
-
-	// A private (anonymous) commit is about to go into [vaddr, vaddr + size): each window there gives its CPU side up.
-	void WinEjectRange(uint64_t vaddr, uint64_t size, uint32_t reason) const {
-		if (Win() == nullptr || !Win()->CpuTouches(vaddr, size)) {
-			return;
-		}
-		WinCpuLock cpu(*this);
-		Win()->Split(vaddr, size, [&](int i, uint64_t, uint64_t, uint64_t) {
-			if (i >= 0) {
-				WinEjectCpuLocked(static_cast<uint32_t>(i), reason);
-			}
-		});
-	}
-
-	// The fault handler (Memory::HandleGpuFault), for any access fault at `addr`: true when the access is to be retried
-	// because a window's CPU side changed under it (queued CPU ops now submitted, or the window was giving its CPU side
-	// up). An access where nothing is mapped in a window gets SEGV_MAPERR where the placeholder gave SEGV_ACCERR; Kyty's
-	// handlers do not look at si_code. One retry per address in a row, so a real fault still reaches the other handlers.
-	bool WinFaultRetry(uint64_t addr) const noexcept {
-		const WinMap::Windows* win = Win();
-		if (win == nullptr) {
-			return false;
-		}
-		const int i = win->Find(addr);
-		if (i < 0) {
-			return false;
-		}
-		static thread_local uint64_t retried = 0;
-		if (m_win_ejecting.load(std::memory_order_acquire) != 0) {
-			while (m_win_ejecting.load(std::memory_order_acquire) != 0) {
-				::sched_yield();
-			}
-			retried = addr;
-			return true;
-		}
-		const auto& w = win->At(static_cast<uint32_t>(i));
-		if (w.cpu_queued.load(std::memory_order_acquire) != 0 && m_win_cpu_owner.load(std::memory_order_relaxed) != WinTid()) {
-			{
-				WinCpuLock cpu(*this);
-				WinFlushCpuWindowLocked(static_cast<uint32_t>(i));
-			}
-			retried = addr;
-			return true;
-		}
-		if (w.ejected.load(std::memory_order_acquire) != 0 && retried != addr) {
-			retried = addr;
-			return true;
-		}
-		retried = 0;
-		return false;
-	}
-
-private:
-	// The published window object (null until it holds a window); acquire, so a reader sees the entries it publishes.
-	[[nodiscard]] WinMap::Windows* Win() const { return m_win.load(std::memory_order_acquire); }
-	// The window object, created at the first range added; not published until it holds a window. m_win_add_lock held.
-	WinMap::Windows* WinObjectAddLocked() {
-		if (m_win_own == nullptr) {
-			const int fd = m_drm_fd;
-			m_win_own    = new WinMap::Windows([fd](unsigned long request, void* arg) { return ::ioctl(fd, request, arg) == -1 ? -errno : 0; });
-		}
-		return m_win_own;
-	}
-	// Publishes the object once it holds a window (under m_lock, as the AMM windows always were); later windows publish
-	// themselves through the object's count. m_win_add_lock held.
-	void WinPublishAddLocked() {
-		if (m_win_own != nullptr && m_win_own->Count() != 0 && Win() == nullptr) {
-			GemLockSite                 gem_lock_site(__func__);
-			std::lock_guard<TimedMutex> lock(m_lock);
-			m_win.store(m_win_own, std::memory_order_release);
-		}
-	}
-	static int WinTid() {
-		static thread_local int tid = 0;
-		if (tid == 0) {
-			tid = static_cast<int>(::syscall(SYS_gettid));
-		}
-		return tid;
-	}
-	class WinCpuLock {
-	public:
-		explicit WinCpuLock(const GemBacking& g): m_g(g) {
-			m_g.m_win_cpu_lock.lock();
-			m_g.m_win_cpu_owner.store(WinTid(), std::memory_order_relaxed);
-		}
-		~WinCpuLock() {
-			m_g.m_win_cpu_owner.store(0, std::memory_order_relaxed);
-			m_g.m_win_cpu_lock.unlock();
-		}
-		WinCpuLock(const WinCpuLock&)            = delete;
-		WinCpuLock& operator=(const WinCpuLock&) = delete;
-
-	private:
-		const GemBacking& m_g;
-	};
-
-	void WinNote(uint32_t reason, const char* detail) const {
-		Win()->stats.reasons[reason].fetch_add(1, std::memory_order_relaxed);
-		static std::array<std::atomic<bool>, WinMap::kReasonCount> told {};
-		if (!told[reason].exchange(true)) {
-			std::fprintf(stderr, "[amm-winmap] first fallback, %s: %s\n", WinMap::ReasonName(reason), detail);
-		}
-	}
-
-	[[nodiscard]] bool IsAlwaysValidHandle(uint32_t handle) const {
-		std::lock_guard<std::mutex> lock(m_av_lock);
-		return m_av_handles.count(handle) != 0;
-	}
-	void NoteAlwaysValidHandle(uint32_t handle, bool add) const {
-		if (!AnyWinMapWanted()) {
-			return;
-		}
-		std::lock_guard<std::mutex> lock(m_av_lock);
-		if (add) {
-			m_av_handles.insert(handle);
-		} else {
-			m_av_handles.erase(handle);
-		}
-	}
-
-	// m_win_cpu_lock held.
-	void WinCpuEnqueueLocked(uint32_t i, const WinMap::Uapi::Op& op) const {
-		auto& w = Win()->At(i);
-		w.cpu_ops.push_back(op);
-		w.cpu_queued.store(static_cast<uint32_t>(w.cpu_ops.size()), std::memory_order_release);
-		if (w.cpu_ops.size() >= Win()->MaxOps()) {
-			WinFlushCpuWindowLocked(i);
-		}
-	}
-	void WinFlushCpuWindowLocked(uint32_t i) const {
-		auto& w = Win()->At(i);
-		if (w.cpu_ops.empty()) {
-			return;
-		}
-		uint64_t       point = 0;
-		uint32_t       done  = 0;
-		uint32_t       fail  = ~0u;
-		const uint32_t n     = static_cast<uint32_t>(w.cpu_ops.size());
-		const int      r     = Win()->Submit(i, w.cpu_ops.data(), n, 0, 0, nullptr, &point, &done, &fail, false);
-		w.cpu_ops.clear();
-		w.cpu_queued.store(0, std::memory_order_release);
-		if (r != 0) {
-			char detail[160];
-			std::snprintf(detail, sizeof(detail), "CPU batch of %u ops in window %u refused at op %u (%u applied): %s", n, w.id, fail, done,
-			              std::strerror(-r));
-			std::fprintf(stderr, "[amm-winmap] %s\n", detail);
-			WinEjectCpuLockedNoted(i, WinMap::kEjectBatch, detail);
-		}
-	}
-	void WinFlushCpuLocked() const {
-		for (uint32_t i = 0; i < Win()->Count(); i++) {
-			WinFlushCpuWindowLocked(i);
-		}
-	}
-
-	// Window `i` gives its CPU side up for good: a PROT_NONE placeholder over the whole window (a whole munmap, which the
-	// kernel allows; the GPU mappings stay), then every piece of the table mapped again as MapView maps it without
-	// windows. Accesses meanwhile wait in WinFaultRetry. m_win_cpu_lock held; the buffers of the pieces are the ones the
-	// table names (a block changes buffer only after WinSettleBackingUnlocked).
-	void WinEjectCpuLocked(uint32_t i, uint32_t reason) const {
-		char detail[96];
-		std::snprintf(detail, sizeof(detail), "window %u", Win()->At(i).id);
-		WinEjectCpuLockedNoted(i, reason, detail);
-	}
-	void WinEjectCpuLockedNoted(uint32_t i, uint32_t reason, const char* detail) const {
-		auto& w = Win()->At(i);
-		if (!w.cpu.load(std::memory_order_acquire)) {
-			return;
-		}
-		struct timespec t0 {};
-		clock_gettime(CLOCK_MONOTONIC, &t0);
-		m_win_ejecting.fetch_add(1, std::memory_order_seq_cst);
-		w.cpu_ops.clear();
-		w.cpu_queued.store(0, std::memory_order_release);
-		void* const at = reinterpret_cast<void*>(w.va);
-		if (::mmap(at, w.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != at) {
-			std::fprintf(stderr, "[amm-winmap] window %u: the placeholder over it failed: %s\n", w.id, std::strerror(errno));
-			std::abort();
-		}
-		w.cpu.store(false, std::memory_order_release);
-		uint64_t pieces = 0;
-		uint64_t failed = 0;
-		w.pieces.ForEachAll([&](uint64_t start, const WinMap::Piece& p) {
-			// Keep PROT_NONE pieces file-backed so later mprotect restores their bytes.
-			Bo bo;
-			bo.handle       = p.handle;
-			bo.mmap_offset  = p.mmap_offset;
-			bo.always_valid = true;
-			pieces++;
-			if (!MapBoPiece(bo, p.bo_size, p.inner, p.end - start, WinMap::HostProt(p.prot), reinterpret_cast<void*>(start))) {
-				failed++;
-			}
-		});
-		if (failed != 0) {
-			std::fprintf(stderr, "[amm-winmap] failed to restore %llu live CPU mapping(s)\n", static_cast<unsigned long long>(failed));
-			std::abort();
-		}
-		w.pieces.Clear();
-		w.ejected.fetch_add(1, std::memory_order_release);
-		m_win_ejecting.fetch_sub(1, std::memory_order_seq_cst);
-		struct timespec t1 {};
-		clock_gettime(CLOCK_MONOTONIC, &t1);
-		const double ms = static_cast<double>((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)) / 1e6;
-		WinNote(reason, detail);
-		std::fprintf(stderr, "[amm-winmap] window %u (0x%llx +0x%llx): CPU side given up (%s): %llu piece(s) mapped again with mmap, %llu failed, "
-		             "in %.1f ms (faulting threads waited); its GPU side stays batched\n",
-		             w.id, static_cast<unsigned long long>(w.va), static_cast<unsigned long long>(w.size), WinMap::ReasonName(reason),
-		             static_cast<unsigned long long>(pieces), static_cast<unsigned long long>(failed), ms);
-	}
-
-	// m_lock held: a buffer under backing [offset, offset + size) is about to change (promotion of a resident block,
-	// export, demotion, carve): queued GPU ops go out while their handles are open, and each window with a CPU piece of
-	// those bytes gives its CPU side up (the window cannot map the new buffer when it is not always valid, and its pieces
-	// name the old one).
-	void WinSettleBackingUnlocked(uint64_t offset, uint64_t size) const {
-		if (Win() == nullptr) {
-			return;
-		}
-		WinFlushGpuUnlocked();
-		WinCpuLock cpu(*this);
-		for (uint32_t i = 0; i < Win()->Count(); i++) {
-			auto& w = Win()->At(i);
-			if (w.cpu.load(std::memory_order_acquire) && w.pieces.RefersTo(offset, size)) {
-				WinEjectCpuLocked(i, WinMap::kEjectBacking);
-			}
-		}
-	}
-
-	// MapView's piece [dst, dst + part) of backing `backing` (m_lock held): window parts are queued, after giving the
-	// window's CPU side up if the bytes cannot go through it; the other parts are mapped as before.
-	template <typename BoT> // Bo is declared further down
-	bool WinCpuMapPieceUnlocked(const BoT& bo, uint64_t bo_size, uint64_t inner, bool resident, bool carved, uint64_t dst, uint64_t part,
-	                            uint64_t backing, int prot) const {
-		bool       ok = true;
-		WinCpuLock cpu(*this);
-		Win()->Split(dst, part, [&](int i, uint64_t va, uint64_t len, uint64_t delta) {
-			if (i >= 0 && Win()->At(static_cast<uint32_t>(i)).cpu.load(std::memory_order_acquire)) {
-				auto&          w   = Win()->At(static_cast<uint32_t>(i));
-				const uint32_t cp  = WinMap::CpuProt(prot);
-				uint32_t       why = WinMap::kReasonCount;
-				if (carved) {
-					why = WinMap::kEjectCarve;
-				} else if (!resident || !bo.always_valid || bo.dmabuf_fd >= 0) {
-					why = WinMap::kEjectNonResident;
-				} else if ((cp & WinMap::Uapi::kCpuExec) != 0 && !w.exec) {
-					why = WinMap::kEjectExec;
-				}
-				if (why == WinMap::kReasonCount) {
-					WinMap::Piece p;
-					p.backing     = backing + delta;
-					p.inner       = inner + delta;
-					p.bo_size     = bo_size;
-					p.mmap_offset = bo.mmap_offset;
-					p.handle      = bo.handle;
-					p.prot        = cp;
-					w.pieces.Set(va, len, p);
-					WinCpuEnqueueLocked(static_cast<uint32_t>(i),
-					                    cp != 0 ? WinMap::Uapi::Op {va, len, inner + delta, bo.handle, WinMap::Uapi::kMap, cp | WinMap::Uapi::kSkipGpu, 0}
-					                            : WinMap::Uapi::Op {va, len, 0, 0, WinMap::Uapi::kUnmap, WinMap::Uapi::kSkipGpu, 0});
-					return;
-				}
-				WinEjectCpuLocked(static_cast<uint32_t>(i), why);
-			}
-			void* const at     = reinterpret_cast<void*>(va);
-			const bool  mapped = resident ? MapBoPiece(bo, bo_size, inner + delta, len, prot, at)
-			                              : ::mmap(at, len, prot, MAP_SHARED | MAP_FIXED, m_mem_fd, static_cast<off_t>(backing + delta)) == at;
-			ok = mapped && ok;
-		});
-		return ok;
-	}
-
-	[[nodiscard]] bool WinGpuQueuedUnlocked() const { return m_win_gpu_queued.load(std::memory_order_acquire) != 0; }
-
-	// VaOp of an update inside the windows (m_lock held): queued as a window op and 0, or kWinPass for GEM_VA (after the
-	// queue went out, so the updates keep their order).
-	static constexpr int kWinPass = 1;
-	int WinVaOpUnlocked(uint32_t op, uint32_t handle, uint64_t vaddr, uint64_t offset_in_bo, uint64_t size, uint32_t page_flags) const {
-		if (!Win()->Overlaps(vaddr, size)) {
-			return kWinPass;
-		}
-		uint32_t reason = WinMap::kReasonCount;
-		uint32_t kind   = 0;
-		uint32_t gflags = 0;
-		if (!Win()->Covers(vaddr, size)) {
-			reason = WinMap::kPassEdge;
-		} else if (op == AMDGPU_VA_OP_REPLACE && handle != 0) {
-			if ((page_flags & ~WinMap::Uapi::kGpuMapFlags) != 0) {
-				reason = WinMap::kPassFlags;
-			} else if (!IsAlwaysValidHandle(handle)) {
-				reason = WinMap::kPassHandle;
-			} else {
-				kind   = WinMap::Uapi::kMap;
-				gflags = page_flags;
-			}
-		} else if (op == AMDGPU_VA_OP_REPLACE && handle == 0 && page_flags == AMDGPU_VM_PAGE_PRT) {
-			kind   = WinMap::Uapi::kUnmap;
-			gflags = WinMap::Uapi::kGpuPrt;
-		} else if (op == AMDGPU_VA_OP_CLEAR) {
-			kind = WinMap::Uapi::kUnmap;
-		} else {
-			reason = WinMap::kPassKind;
-		}
-		if (reason != WinMap::kReasonCount) {
-			char detail[128];
-			std::snprintf(detail, sizeof(detail), "GEM_VA op %u handle %u flags 0x%x at 0x%llx +0x%llx", op, handle, page_flags,
-			              static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size));
-			WinNote(reason, detail);
-			WinFlushGpuUnlocked();
-			return kWinPass;
-		}
-		if (m_va_trace != nullptr) {
-			m_va_trace->push_back({op, handle, vaddr, size, page_flags});
-		}
-		if (VaJournal::On()) {
-			VaJournal::Op(op, 0, handle, page_flags, vaddr, size, offset_in_bo, 0, VaChanges(), 0);
-		}
-		Win()->Split(vaddr, size, [&](int i, uint64_t va, uint64_t len, uint64_t delta) {
-			auto& w = Win()->At(static_cast<uint32_t>(i));
-			w.gpu_ops.push_back({va, len, kind == WinMap::Uapi::kMap ? offset_in_bo + delta : 0, kind == WinMap::Uapi::kMap ? handle : 0, kind,
-			                     WinMap::Uapi::kSkipCpu, gflags});
-			m_win_gpu_queued.fetch_add(1, std::memory_order_release);
-			if (w.gpu_ops.size() >= Win()->MaxOps()) {
-				WinFlushGpuWindowUnlocked(static_cast<uint32_t>(i));
-			}
-		});
-		TrackPrtPiecesUnlocked(op, handle, vaddr, size, page_flags);
-		return WinBatchHere() ? 0 : WinFlushGpuUnlocked();
-	}
-
-	int WinFlushGpuUnlocked() const {
-		if (Win() == nullptr) {
-			return 0;
-		}
-		int result = 0;
-		for (uint32_t i = 0; i < Win()->Count(); i++) {
-			const int r = WinFlushGpuWindowUnlocked(i);
-			result      = r != 0 ? r : result;
-		}
-		return result;
-	}
-	// One batch: one timeline point, as one GEM_VA. A refused batch turns window GPU ops off for good: the ops
-	// go out as GEM_VA now (logged by VaOpDirect if they fail too) and later updates pass through.
-	int WinFlushGpuWindowUnlocked(uint32_t i) const {
-		auto& w = Win()->At(i);
-		if (w.gpu_ops.empty()) {
-			return 0;
-		}
-		uint64_t       point = 0;
-		uint32_t       done  = 0;
-		uint32_t       fail  = ~0u;
-		const uint32_t n     = static_cast<uint32_t>(w.gpu_ops.size());
-		const int      r     = Win()->Submit(i, w.gpu_ops.data(), n, m_va_flag10 ? kVmExplicitSync : 0u, m_va_syncobj,
-		                                     m_va_syncobj != 0 ? &m_va_next_point : nullptr, &point, &done, &fail, true);
-		m_win_gpu_queued.fetch_sub(n, std::memory_order_release);
-		if (done != 0) {
-			m_va_issued.fetch_add(done, std::memory_order_release);
-			// A MarkVaStale while these ops waited (UnbindView, an over-PRT bind) came before their update: mark again now.
-			if (m_win_stale_pending.exchange(false, std::memory_order_acq_rel)) {
-				m_va_changes.fetch_add(1, std::memory_order_release);
-			}
-		}
-		if (point != 0) {
-			uint64_t bytes = 0;
-			for (uint32_t k = 0; k < done; k++) {
-				bytes += w.gpu_ops[k].size;
-			}
-			m_va_point                                     = point;
-			m_va_recent[m_va_point % m_va_recent.size()] = {m_va_point, AMDGPU_VA_OP_REPLACE, 1u, bytes};
-		}
-		if (r == -EIO || (r == 0 && (done != n || (m_va_syncobj != 0 && point == 0)))) {
-			std::fprintf(stderr, "[amm-winmap] indeterminate GPU completion in window %u\n", w.id);
-			std::abort();
-		}
-		if (r != 0) {
-			char detail[160];
-			std::snprintf(detail, sizeof(detail), "GPU batch of %u ops in window %u refused at op %u (%u applied): %s; replaying via GEM_VA", n,
-			              w.id, fail, done, std::strerror(-r));
-			WinNote(WinMap::kGpuOff, detail);
-			m_win_gpu_off = true;
-			// REPLACE and CLEAR are idempotent. Include the partial prefix so
-			// every update is covered by a checked fence, even inside a VA2 batch.
-			for (const auto& o: w.gpu_ops) {
-				const bool clear = o.op != WinMap::Uapi::kMap && o.gpu_flags != WinMap::Uapi::kGpuPrt;
-				const auto flags = o.op == WinMap::Uapi::kMap ? o.gpu_flags : (clear ? 0u : AMDGPU_VM_PAGE_PRT);
-				if (VaOpDirect(clear ? AMDGPU_VA_OP_CLEAR : AMDGPU_VA_OP_REPLACE, o.handle, o.va, o.offset, o.size, flags, true) != 0) {
-					std::fprintf(stderr, "[amm-winmap] GEM_VA replay failed in window %u\n", w.id);
-					std::abort();
-				}
-			}
-		}
-		w.gpu_ops.clear();
-		return 0;
-	}
-
-	// The end of a thread's outermost WinScope: both queues go out, then the page-table wait its VaSyncs left, made as
-	// VaSync::Finish makes it (deferred, the KFD flush on map, the DeferVaSync scope's point, or a wait now).
-	void WinScopeEnd() const {
-		auto&                       t = WinThread();
-		GemLockSite                 gem_lock_site(__func__);
-		std::lock_guard<TimedMutex> lock(m_lock);
-		WinFlushGpuUnlocked();
-		for (auto [begin, end]: t.pending) {
-			m_mapping_index.Submitted(begin, end, m_va_point);
-		}
-		t.pending.clear();
-		{
-			WinCpuLock cpu(*this);
-			WinFlushCpuLocked();
-		}
-		if (t.need) {
-			const uint64_t point = m_va_point;
-			const bool     later = t.defer_all && VaDeferWanted();
-			if (later) {
-				DeferVaPoint(point);
-			}
-			const bool flushed = KfdFlushOnMap() && AfterMap(point, later ? 8u : 50u);
-			if (!later && !flushed) {
-				auto& d = DeferredVa();
-				if (d.depth != 0 && d.gem == this) {
-					d.point = std::max(d.point, point);
-				} else {
-					WaitVaUpdates();
-				}
-			}
-		} else if (t.after_map && KfdFlushOnMap()) {
-			AfterMap(m_va_point);
-		}
-		t.need      = false;
-		t.defer_all = true;
-		t.after_map = false;
-		WinReportUnlocked();
-	}
-
-	// KYTY_AMM_STATS=1: one "[amm-winmap]" line per 10 s with a scope ending, the counts of the interval and the totals.
-	void WinReportUnlocked() const {
-		static const bool on = [] {
-			const char* v = std::getenv("KYTY_AMM_STATS");
-			return v != nullptr && v[0] == '1';
-		}();
-		if (!on) {
-			return;
-		}
-		struct timespec now {};
-		clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
-		if (now.tv_sec < m_win_report_at) {
-			return;
-		}
-		const bool first  = m_win_report_at == 0;
-		m_win_report_at   = now.tv_sec + 10;
-		const auto& s     = Win()->stats;
-		const std::array<uint64_t, 5> cur {s.cpu_batches.load(), s.gpu_batches.load(), s.cpu_ops.load(), s.gpu_ops.load(), s.ioctl_ns.load()};
-		std::array<uint64_t, 5>       d {};
-		for (size_t k = 0; k < cur.size(); k++) {
-			d[k] = cur[k] - m_win_last[k];
-		}
-		m_win_last = cur;
-		if (first) {
-			return;
-		}
-		uint32_t cpu_on = 0;
-		for (uint32_t i = 0; i < Win()->Count(); i++) {
-			cpu_on += Win()->At(i).cpu.load() ? 1u : 0u;
-		}
-		const uint64_t batches = d[0] + d[1];
-		const auto     r       = [&](uint32_t k) { return static_cast<unsigned long long>(s.reasons[k].load()); };
-		std::fprintf(stderr,
-		             "[amm-winmap] 10s: batches cpu %llu gpu %llu, ops cpu %llu gpu %llu, %.1f ops/batch, ioctl %.2f ms (%.1f us/batch), retries %llu | "
-		             "total: cpu pages mapped %llu unmapped %llu; gpu pass-through flags %llu handle %llu kind %llu edge %llu; "
-		             "ejects non-resident %llu carve %llu exec %llu commit %llu backing %llu cpu-batch %llu; gpu-batch-off %llu; windows with CPU side %u/%u; "
-		             "views in CPU-side windows %llu, in windows without CPU side %llu, outside %llu\n",
-		             static_cast<unsigned long long>(d[0]), static_cast<unsigned long long>(d[1]), static_cast<unsigned long long>(d[2]),
-		             static_cast<unsigned long long>(d[3]), batches != 0 ? static_cast<double>(d[2] + d[3]) / static_cast<double>(batches) : 0.0,
-		             static_cast<double>(d[4]) / 1e6, batches != 0 ? static_cast<double>(d[4]) / 1e3 / static_cast<double>(batches) : 0.0,
-		             static_cast<unsigned long long>(s.retries.load()), static_cast<unsigned long long>(s.cpu_pages_mapped.load()),
-		             static_cast<unsigned long long>(s.cpu_pages_unmapped.load()), r(WinMap::kPassFlags), r(WinMap::kPassHandle),
-		             r(WinMap::kPassKind), r(WinMap::kPassEdge), r(WinMap::kEjectNonResident), r(WinMap::kEjectCarve), r(WinMap::kEjectExec),
-		             r(WinMap::kEjectCommit), r(WinMap::kEjectBacking), r(WinMap::kEjectBatch), r(WinMap::kGpuOff), cpu_on, Win()->Count(),
-		             static_cast<unsigned long long>(WinViews(0)), static_cast<unsigned long long>(WinViews(1)), static_cast<unsigned long long>(WinViews(2)));
-	}
-
-public:
-    // Experimental: a mapping completion fence is part of the sparse-memory
-    // publication contract too. Do not silently publish an incomplete map.
-    static bool StrictPrtFenceWanted() {
-        static const bool on=[] { const char* p=std::getenv("KYTY_NATIVE_GPU_PRT_STRICT_FENCE"); return p && p[0]=='1'; }();
-        return on;
-    }
-    bool StrictPrtFence(uint64_t vaddr,uint64_t size) const {
-        return StrictPrtFenceWanted() && m_va_explicit && m_va_syncobj != 0 &&
-            (InPrtApertureUnlocked(vaddr,size) || InPrtNetUnlocked(vaddr,size));
-    }
-    bool CompletePrtFence(const char* operation,uint64_t vaddr,uint64_t size) const {
-        const bool ok=WaitVaUpdates(50);
-        static std::atomic<uint64_t> count{0};
-        const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
-        if(!ok || n==1 || n%10000==0)
-            std::fprintf(stderr,"[prt-fence] %s va=0x%llx size=0x%llx point=%llu ok=%d count=%llu\n",operation,
-                (unsigned long long)vaddr,(unsigned long long)size,(unsigned long long)m_va_point,ok,(unsigned long long)n);
-        return ok;
-    }
-    bool BindView(uint64_t vaddr, uint64_t size, uint64_t offset) {
-		VaJournal::Scope va_journal_scope(VaJournal::tBind);
+	// mapped readable, writable and executable (shaders live in guest memory). `remap`: the same bytes were mapped there
+	// with another MTYPE.
+	bool BindView(uint64_t vaddr, uint64_t size, uint64_t offset, bool remap = false) {
 		if (size == 0 || !EnsureRange(offset, size)) {
 			return false;
 		}
@@ -1855,29 +998,14 @@ public:
 			return VaReplace(resident ? bo.handle : m_dummy.handle, vaddr + done, inner, offset + done, part, true) == 0;
 		});
 		ok = batch.Flush() == 0 && ok;
-		bool replaced = over_prt;
-		if (!replaced && (KfdFlushOnMapMode() == 3 || (WinActive() && Win()->Overlaps(vaddr, size)))) {
-			ForEachViewOverlap(vaddr, size, [&](uint64_t at, auto...) {
-				const auto& view = m_views.find(at)->second;
-				replaced |= view.gpu || view.replaced_gpu;
-			});
-		}
-		if (replaced) {
-			MarkVaStale(); // cached PRT, or a previous GPU view at the same address
-		}
-		va_sync.defer = !any_carve;
-		if (strict && m_va_point != va_sync.start) {
-			va_sync.on = false;
-			if (ok) {
-				ok = CompletePrtFence("bind", vaddr, size);
+		if (over_prt || remap) {
+			// A KFD queue may hold the old translations (the PRT ones, zeros, of a hole). The flush for it must come after the
+			// update: with the wait below under m_lock it does (FlushKfdTlb takes it), with the wait deferred WaitVaUpdates marks.
+			if (va_sync.Deferred()) {
+				m_va_stale_point.store(m_va_point, std::memory_order_release);
+			} else {
+				MarkVaStale();
 			}
-		}
-		// KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP: a view inside a PRT aperture too (va_sync is off for those): queued KFD work may
-		// write the committed pages at once (SAROS: atomics, which fault on a sparse page where a plain write is dropped).
-		if (KfdFlushOnMap() && !va_sync.on && m_va_point != va_sync.start) {
-			AfterMap(m_va_point);
-		} else if (KfdFlushOnMap() && !va_sync.on && WinBatchHere() && WinGpuQueuedUnlocked()) {
-			WinThread().after_map = true; // made at the scope's end, after the batch
 		}
 		auto it = m_views.find(vaddr);
 		if (it != m_views.end() && it->second.size == size && it->second.offset == offset) {
@@ -1887,41 +1015,24 @@ public:
 			EraseViewsUnlocked(vaddr, size);
 			SetViewUnlocked(vaddr, View {size, offset, ok});
 		}
-		// Publish only after the existing page-table wait. Unrelated lookups can proceed while
-		// it waits; a pending/replaced range is not advertised as ready for GPU writes.
-        if (VmUnlockedWaitWanted() && m_va_syncobj && va_sync.on && m_va_point!=va_sync.start) {
-            const uint64_t point=m_va_point;
-            va_sync.on=false; // destructor does not read shared state after unlock
-            if(ok) m_mapping_index.Replace(GpuMappingIndex::Kind::Direct,{vaddr,vaddr+size,true,point,offset});
-            lock.unlock();
-            WaitVaPointUnlocked(point,vaddr,size);
-            return ok;
-        }
-		// Track the bind fence for direct command reads even when the scope or KFD
-		// submission owns the wait. Keep the existing VM completion recovery path.
-		const bool track = va_sync.on && m_va_syncobj != 0;
-		const bool settled = va_sync.Finish(true);
-		if (!settled && !VmCompletionWanted()) ok = false;
+		// Publish only after the existing page-table wait (in a DeferVaSync scope: see there). Unrelated lookups can proceed
+		// while it waits; a pending/replaced range is not advertised as ready for GPU writes.
+		va_sync.Finish();
 		if (ok) {
-			auto point = track && m_va_point != va_sync.start ? m_va_point : 0;
-			if (WinBatchHere() && WinGpuQueuedUnlocked()) {
-				WinThread().pending.emplace_back(vaddr, vaddr + size);
-				point = GpuMappingIndex::kQueued;
-			}
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true, point, offset});
+			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true, offset});
 		}
 		return ok;
 	}
 
 	// The guest memory type of backing bytes [offset, offset + size), as direct memory is allocated.
-	// The PS5 kernel maps the title's shared memory (type 12, SCE_KERNEL_MTYPE_C_SHARED: ASTRO BOT and My
-	// First Gran Turismo keep there the labels the CPU reads and writes) with MTYPE C_RW_S, and its
+	// The PS5 kernel maps the title's shared memory (type 12, SCE_KERNEL_MTYPE_C_SHARED: titles
+	// keep there the labels the CPU reads and writes) with MTYPE C_RW_S, and its
 	// GPU-only memory (11, SCE_KERNEL_MTYPE_C) with C_RW_US, amdgpu's NC. Views of a coherent type map
 	// with CoherentMtype(), the others with the default (NC). On by default for type 12 where amdgpu has
 	// C_RW_S (the patched one), as on the PS5: the GPU then reads the title's CPU stores without stale
 	// GL2 lines, and KFD queues need no GL2 write-back and invalidate before each IB (KfdQueue::Submit).
-	// Gran Turismo 7 race: frames over 20 ms 1.7% instead of 3.9%, 58 fps instead of 54. The stock
-	// amdgpu would map it CC, which cost GT7 its GPU time (median 15.2 ms instead of 13.3, 90th
+	// In a race: frames over 20 ms 1.7% instead of 3.9%, 58 fps instead of 54. The stock
+	// amdgpu would map it CC, which cost GPU time (median 15.2 ms instead of 13.3, 90th
 	// percentile 25 ms, 50 fps): there it stays NC with the invalidates unless asked for.
 	// KYTY_NATIVE_GPU_COHERENT_TYPES: comma-separated types (12 as the PS5); "none" maps everything NC.
 	// A map with a type and mtypeprotect re-type the bytes they cover (the PS5 keeps the type with the direct memory
@@ -1987,8 +1098,7 @@ public:
 			}
 		}
 		if (gpu) {
-			BindView(vaddr, size, offset);
-			MarkVaStale(); // KFD queues may hold the old translations
+			BindView(vaddr, size, offset, true);
 		}
 	}
 
@@ -2207,7 +1317,7 @@ public:
 	}
 	// sceKernelSetPrtAperture (index 0-2): on PS5 the GPU reads zeros from, and drops writes to, the
 	// pages of a PRT aperture that nothing is mapped at. Titles map sparse resources into one piece by
-	// piece and clear them whole (My First Gran Turismo's track load), which here faulted and hung the
+	// piece and clear them whole (while a level loads), which here faulted and hung the
 	// gfx ring. The holes get PRT mappings, which behave the same; guest mappings replace them
 	// (REPLACE), and unbinding one gives the hole back. Inside the PRT net the holes are PRT with or
 	// without an aperture: an aperture's removal leaves them so, and a new one there has nothing to map.
@@ -2267,9 +1377,22 @@ public:
 		uint64_t len;
 	};
 	bool DmabufPieces(uint64_t vaddr, uint64_t size, std::vector<DmabufPiece>& out) const {
-		GemLockSite gem_lock_site(__func__);
-		std::lock_guard<TimedMutex> lock(m_lock);
+		// Every flip asks for its display buffer, and a mapping call holds m_lock through its ioctls: the last answers are
+		// kept by backing range. An exported buffer stays where it is, until a carve takes its place.
+		GpuMappingIndex::Range r {};
+		const bool             one_range = size != 0 && m_mapping_index.LookupDirect(vaddr, &r) && size <= r.end - vaddr;
+		const uint64_t         start     = r.backing + (vaddr - r.begin);
+		if (one_range) {
+			std::lock_guard<std::mutex> known(m_dmabuf_known_mutex);
+			for (const auto& k: m_dmabuf_known) {
+				if (k.start == start && k.size == size) {
+					out = k.pieces;
+					return true;
+				}
+			}
+		}
 		out.clear();
+		std::lock_guard<std::mutex> lock(m_lock);
 		uint64_t covered = 0;
 		uint64_t next    = vaddr;
 		bool     ok      = true;
@@ -2292,7 +1415,17 @@ public:
 				return true;
 			});
 		});
-		return ok && covered == size;
+		if (!ok || covered != size) {
+			return false;
+		}
+		if (uint64_t b = 0; one_range && ResolveContiguousUnlocked(vaddr, size, &b) && b == start) {
+			std::lock_guard<std::mutex> known(m_dmabuf_known_mutex);
+			if (m_dmabuf_known.size() >= 16) {
+				m_dmabuf_known.erase(m_dmabuf_known.begin());
+			}
+			m_dmabuf_known.push_back({start, size, out});
+		}
+		return true;
 	}
 
 	// Makes the blocks behind guest addresses [vaddr, vaddr + size) resident, through whichever views
@@ -2575,34 +1708,40 @@ public:
 	// the alias, which is always readable whatever the guest's own protection. Returns the bytes
 	// copied, 0 when `vaddr` is not backed.
 	uint64_t ReadGuest(uint64_t vaddr, void* dst, uint64_t size) const {
-		GemLockSite gem_lock_site(__func__);
-		std::lock_guard<TimedMutex> lock(m_lock);
-		auto it = FindViewUnlocked(vaddr);
-		if (it == m_views.end()) {
+		uint64_t       lo = 0, hi = 0;
+		const uint8_t* base = GuestViewRange(vaddr, &lo, &hi);
+		if (base == nullptr) {
 			return 0;
 		}
-		const uint64_t skip = vaddr - it->first;
-		const uint64_t n    = std::min(size, it->second.size - skip);
-		std::memcpy(dst, m_alias + it->second.offset + skip, n);
+		const uint64_t n = std::min(size, hi - vaddr);
+		std::memcpy(dst, base + (vaddr - lo), n);
 		return n;
 	}
 
-	// ReadGuest without waiting: 0 when the lock is held elsewhere. For the PM4 translator, which must never wait on
-	// this lock (its holder may be waiting on GPU work the translator still owes). Returns the bytes copied.
-	uint64_t TryReadGuest(uint64_t vaddr, void* dst, uint64_t size) const {
-		GemLockSite gem_lock_site(__func__);
-		std::unique_lock<TimedMutex> lock(m_lock, std::try_to_lock);
-		if (!lock.owns_lock()) {
-			return 0;
+	// Guest memory [vaddr, vaddr + size) in place through the alias when one view holds all of it, else nullptr. The alias
+	// stays mapped at the same address for the backing's life; what it shows is the guest's memory as it is now.
+	[[nodiscard]] const uint8_t* GuestView(uint64_t vaddr, uint64_t size) const {
+		uint64_t lo = 0, hi = 0;
+		const uint8_t* base = GuestViewRange(vaddr, &lo, &hi);
+		return base != nullptr && size <= hi - vaddr ? base + (vaddr - lo) : nullptr;
+	}
+	// The view holding `vaddr`: its guest range [*lo, *hi) and where its first byte is in the alias; nullptr when none.
+	// Without m_lock where it can: mapping memory holds that one through its ioctls, and command preparation must not wait
+	// for them. A range being replaced is not in the index, and is looked up behind its writer.
+	[[nodiscard]] const uint8_t* GuestViewRange(uint64_t vaddr, uint64_t* lo, uint64_t* hi) const {
+		if (GpuMappingIndex::Range r {}; m_mapping_index.LookupDirect(vaddr, &r)) {
+			*lo = r.begin;
+			*hi = r.end;
+			return m_alias + r.backing;
 		}
+		std::lock_guard<std::mutex> lock(m_lock);
 		auto it = FindViewUnlocked(vaddr);
 		if (it == m_views.end()) {
-			return 0;
+			return nullptr;
 		}
-		const uint64_t skip = vaddr - it->first;
-		const uint64_t n    = std::min(size, it->second.size - skip);
-		std::memcpy(dst, m_alias + it->second.offset + skip, n);
-		return n;
+		*lo = it->first;
+		*hi = it->first + it->second.size;
+		return m_alias + it->second.offset;
 	}
 
 	// Copies `size` bytes to guest memory at `vaddr` (clipped to the view holding it) through the
@@ -2772,7 +1911,7 @@ public:
 		// userptr cannot fault in an unreadable page, which fails the whole submission, so register one
 		// buffer per readable slice and skip the holes.
 		// Executable slices are CPU instructions; shaders live in data. Each registered byte costs every
-		// submission a page walk (ASTRO BOT's program text is most of its 267 MiB of userptr), so
+		// submission a page walk (program text is most of one title's 267 MiB of userptr), so
 		// they are left out unless KYTY_NATIVE_GPU_BIND_CODE=1.
 		static const bool bind_code = [] {
 			const char* v = std::getenv("KYTY_NATIVE_GPU_BIND_CODE");
@@ -3141,7 +2280,7 @@ public:
         return VmCompletionWanted() && m_vm_completion.HasDelayed();
     }
 
-	// A buffer whose GPU mappings moved elsewhere is freed only once KFD queues no longer translate to it. A CS job
+	// A buffer whose GPU mappings moved elsewhere is freed only once KFD queues no longer forward to it. A CS job
 	// can not reach it (freeing an always-valid buffer syncs to every submission of the VM), but a KFD queue keeps its
 	// TLB entries until the next KFD TLB flush (FlushKfdTlb, the submitter's flush before a KFD submission), and with
 	// explicit-sync page-table updates nothing else delays the free: an ACB still running could write through them
@@ -3288,11 +2427,17 @@ public:
 	// userptrs (handle == 0) are excluded because CreatedHandles() omits them.
 	[[nodiscard]] uint64_t ListedHandlesGen() const { return m_listed_handles_gen.load(std::memory_order_acquire); }
 	[[nodiscard]] std::vector<uint32_t> CreatedHandles() const {
-		const bool cache = HandlesCacheOn();
-		if (cache) {
-			const uint64_t gen = m_handles_gen.load(std::memory_order_acquire);
+		const uint64_t gen = m_handles_gen.load(std::memory_order_acquire);
+		{
 			std::lock_guard<std::mutex> last(m_handles_mutex);
 			if (m_last_handles_gen == gen) {
+				return m_last_handles;
+			}
+		}
+		std::unique_lock<std::mutex> lock(m_lock, std::try_to_lock);
+		if (!lock.owns_lock()) {
+			std::lock_guard<std::mutex> last(m_handles_mutex);
+			if (m_last_handles_gen != 0) {
 				return m_last_handles;
 			}
 		}
@@ -3563,21 +2708,13 @@ public:
 			}
 		}
 		MarkVaStale(); // KFD queues may hold translations to the block buffers: flushed before the next KFD submission
-		// Every CPU and GPU mapping of the replaced carves' bytes now maps the new carve (they lie inside it).
-		for (const uint64_t at: replaced) {
-			auto it = m_carves.find(at);
-			std::fprintf(stderr, "GemBacking: display buffer 0x%llx replaces the carve of a display buffer no longer registered "
-			                     "(backing 0x%llx +0x%llx, %s BO %u)\n",
-			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(at),
-			             static_cast<unsigned long long>(it->second.size), it->second.gtt ? "GTT" : "VRAM", it->second.bo.handle);
-			(it->second.gtt ? m_carved_gtt_bytes : m_carved_bytes) -= it->second.size;
-			RetireBoUnlocked(it->second.bo);
-			m_carves.erase(it);
+		m_carves[b] = Carve {bo, size, true};
+		{
+			std::lock_guard<std::mutex> known(m_dmabuf_known_mutex);
+			m_dmabuf_known.clear();
 		}
-		m_carves[b] = Carve {bo, size, true, gtt};
 		m_handles_gen.fetch_add(1, std::memory_order_release);
-		m_listed_handles_gen.fetch_add(1, std::memory_order_release);
-		(gtt ? m_carved_gtt_bytes : m_carved_bytes) += size;
+		m_carved_bytes += size;
 		uint64_t usable = 0;
 		uint64_t used   = 0;
 		VramHeapUnlocked(&usable, &used);
@@ -3928,7 +3065,7 @@ private:
 	}
 
 	// GEM_VA's page-table update runs on the SDMA after the ioctl returns. A CS job waits for it, a KFD queue does not:
-	// GT7 mapped new blocks while loading a race and its compute waves read them before their entries were written
+	// A title mapped new blocks while loading and its compute waves read them before their entries were written
 	// (SQC and TCP faults in VMID 8, the gfx ring hung behind them). Each VaOp puts its update's fence on a timeline
 	// syncobj, and a mapping call returns once the last one signaled (VaSync), as the PS5 writes the GPU page tables
 	// at map time. Bounded at 50 ms: an update may wait for GPU work, which may wait for the caller.
@@ -3986,7 +3123,7 @@ private:
 	// Every GEM_VA carries AMDGPU_VM_EXPLICIT_SYNC (KYTY_NATIVE_GPU_VA_EXPLICIT=0: none), as the PS5 kernel writes page
 	// tables without waiting for the GPU. Without it an unmap or a REPLACE (a promotion off the dummy, a view
 	// rebound) waits in the kernel for every CS job of this VM (EQ_OWNER), and the one SDMA entity runs page-table
-	// updates in order, so every update behind it waits too (50 ms and more under GT7's loads). The kernel honours
+	// updates in order, so every update behind it waits too (50 ms and more under a title's loads). The kernel honours
 	// it for a freed mapping only when its buffer is always valid or the mapping is PRT (amdgpu_vm.c,
 	// amdgpu_vm_update_ctx_add_freed_mapping): the blocks and the dummy are, external ranges stay implicit. Unmaps
 	// then leave PRT behind (UnbindView). Needs map residency (always-valid blocks); probed with a CLEAR.
@@ -4116,13 +3253,12 @@ public:
 			             static_cast<unsigned long long>(m_net_presplits.load()), static_cast<unsigned long long>(m_net_presplits_skipped.load()));
 		}
 	}
-private:
-	// Waits for the page-table update of the last VaOp, or of timeline point `at` when not 0 (DeferVaSync: the highest
-	// point its scope's calls left), up to `timeout_ms`. False on a timeout or an error. `at` != 0 is called from
-	// outside m_lock (a DeferVaSync scope's end): the call counter and the recent ops, which only m_lock guards, are
-	// left alone.
+
+public:
+	// Waits for the page-table update of the last VaOp, or of timeline point `at` when not 0 (taken under m_lock by a
+	// caller that no longer holds it), up to `timeout_ms`. False on a timeout or an error.
 	bool WaitVaUpdates(int timeout_ms = 50, uint64_t at = 0) const {
-		if (m_va_syncobj == 0) {
+		if (m_va_syncobj == 0 || (at != 0 && VaLanded(at))) {
 			return true;
 		}
 		const uint32_t handle = m_va_syncobj;
@@ -4181,29 +3317,28 @@ private:
 				             static_cast<unsigned long long>(m_va_waits), ops.c_str());
 			}
 		}
-        if (r==0) ObserveVaCompletion(point);
-        else if(VmCompletionWanted()) {
-            if(m_vm_completion.Delay(point)) MarkVaStale();
-            std::fprintf(stderr,"VM_COMPLETION deferred=%llu\n",(unsigned long long)point);
-        }
-        return r == 0;
-    }
-    // In a mapping call, after its lock: on leaving, waits for the page-table updates its VaOps started (and every
-	// one before them, which run in order): views, promotions (the dummy's garbage read as descriptors sent GT7's
+		uint64_t landed = m_va_landed.load(std::memory_order_acquire);
+		if (m_va_stale_point.load(std::memory_order_acquire) > landed) {
+			MarkVaStale(); // BindView in a DeferVaSync scope: before anyone takes the point for landed
+		}
+		while (r == 0 && landed < point && !m_va_landed.compare_exchange_weak(landed, point, std::memory_order_acq_rel)) {
+		}
+		return r == 0;
+	}
+	// Whether a wait has seen the page-table updates up to timeline point `point` done.
+	[[nodiscard]] bool VaLanded(uint64_t point) const { return point <= m_va_landed.load(std::memory_order_acquire); }
+
+private:
+	// In a mapping call, after its lock: on leaving, waits for the page-table updates its VaOps started (and every
+	// one before them, which run in order): views, promotions (the dummy's garbage read as descriptors sent a title's
 	// waves to random addresses), external ranges, an aperture change. Not a view inside a PRT aperture, whose holes
-	// read zeros until the update lands (Demon's Souls maps sparse textures there constantly: 2 ms a frame waiting),
+	// read zeros until the update lands (a title may map sparse textures there constantly: 2 ms a frame waiting),
 	// and not unmapping. The PRT net does not widen that exception: a view the title maps must be in the page tables
 	// when the call returns, as on the PS5, whether zeros or nothing were there before.
-	// `defer` (KYTY_NATIVE_GPU_VA_DEFER, the title's own mapping calls): the call returns without the wait, and the
-	// next KFD submission waits for the update instead (WaitVaDeferred). The kernel runs this VM's CS jobs only after
-	// its page-table updates (amdgpu_cs_vm_handling syncs to vm->last_update and the PRT mapping), so gfx and kernel
-	// compute rings see the mapping as the PS5's do; KFD user queues bypass that ordering, hence their wait. Without
-	// AMDGPU_VM_EXPLICIT_SYNC an update itself waits for every CS job of the VM, so the call waited for the GPU's
-	// frame (2-27 ms, hundreds of times a second while the open-world title streams) on the title's thread, under the backing lock.
-	// Inside a DeferVaSync scope (KYTY_AMM_VA_BATCH=1, from #61; off by default) the calls only note their last point and whether all of them
-	// may defer; the scope's end settles them once (SettleVa), after the backing lock: one wait, or one flush after
-	// mapping changes, for a whole batch of AMM mappings. An explicit Finish() mid-call, before more work under the lock
-	// (publishing a range as ready), still settles at once.
+	// At the end of the call the wait comes after the call's lock is released: the point waited for is taken under the
+	// lock, so the call still returns once its own updates (and the ones before them) are in the page tables, while
+	// other mapping calls and the submission path, which take m_lock too, need not stand behind the GPU's update. An
+	// explicit Finish() mid-call, before more work under the lock, still waits holding it, unless the wait is deferred.
 	struct DeferredVaState {
 		const GemBacking* gem       = nullptr;
 		uint64_t          point     = 0;
@@ -4235,23 +3370,22 @@ private:
 		bool              defer = false;
 		explicit VaSync(const GemBacking& b, bool wait = true): g(b), start(b.m_va_point), on(wait) {}
 		~VaSync() { Finish(true); }
-		bool Finish(bool at_end = false) {
-			bool ok = true;
-			if (on && g.Win() != nullptr && g.WinGpuQueuedUnlocked()) {
-				if (WinBatchHere()) {
-					auto& t     = WinThread();
-					t.need      = true;
-					t.defer_all = t.defer_all && defer;
-				} else {
-					g.WinFlushGpuUnlocked();
-				}
-			}
+		[[nodiscard]] bool Deferred() const { return on && DeferredVa().depth != 0 && DeferredVa().gem == &g; }
+		void Finish(bool release = false) {
 			if (on && g.m_va_point != start) {
 				const uint64_t point = g.m_va_point;
-				auto&          d     = DeferredVa();
-				if (at_end && d.depth != 0 && d.gem == &g) {
-					d.point     = std::max(d.point, point);
-					d.defer_all = d.defer_all && defer;
+				if (Deferred()) {
+					auto& d = DeferredVa();
+					d.point = std::max(d.point, point);
+					if (release && lock != nullptr && lock->owns_lock()) {
+						lock->unlock();
+					}
+					on = false;
+					return;
+				}
+				if (release && lock != nullptr && lock->owns_lock()) {
+					lock->unlock();
+					g.WaitVaUpdates(50, point);
 				} else {
 					ok = g.SettleVa(point, defer, true);
 				}
@@ -4867,7 +4001,7 @@ private:
 	}
 
 	// KYTY_DIRECT_PRESENT_VRAM_MIB (default 160): what the carves may take of VRAM together. Measured with
-	// ASTRO BOT running, 512 MiB of CPU-visible VRAM had 473 MiB in use, ~364 MiB of it Kyty's own Vulkan
+	// a title running, 512 MiB of CPU-visible VRAM had 473 MiB in use, ~364 MiB of it Kyty's own Vulkan
 	// allocations and ~160 MiB Xwayland's, none pinned (TTM moves them to GTT when VRAM runs short), so the
 	// rule is this cap alone. A refusal leaves the buffer in GTT, presented through Vulkan.
 	static uint64_t CarveBudget() {
@@ -4900,24 +4034,25 @@ private:
 
 	// Maps bytes [inner, inner + len) of `bo` (of `bo_size` bytes) at exactly `dst` with `prot`,
 	// replacing whatever was there. A dma-buf maps from any page offset; an always-valid buffer is
-	// mapped whole elsewhere, the piece moved to `dst` (one mremap, atomic for other threads) and the
-	// rest unmapped. Safe on the mover thread.
+	// mapped up to the piece's end elsewhere (DRM maps a buffer only from its start), the piece moved to `dst` (one
+	// mremap, atomic for other threads) and the bytes before it unmapped. Safe on the mover thread.
 	bool MapBoPiece(const Bo& bo, uint64_t bo_size, uint64_t inner, uint64_t len, int prot, void* dst) const {
 		if (bo.dmabuf_fd >= 0) {
 			return ::mmap(dst, len, prot, MAP_SHARED | MAP_FIXED, bo.dmabuf_fd, static_cast<off_t>(inner)) == dst;
 		}
+		if (inner + len > bo_size) {
+			return false;
+		}
+		if (inner == 0) {
+			return TimedMmap(dst, len, prot, MAP_SHARED | MAP_FIXED, m_drm_fd, static_cast<off_t>(bo.mmap_offset)) == dst;
+		}
 		auto* whole =
-		    static_cast<uint8_t*>(::mmap(nullptr, bo_size, prot, MAP_SHARED, m_drm_fd, static_cast<off_t>(bo.mmap_offset)));
+		    static_cast<uint8_t*>(TimedMmap(nullptr, inner + len, prot, MAP_SHARED, m_drm_fd, static_cast<off_t>(bo.mmap_offset)));
 		if (whole == MAP_FAILED) {
 			return false;
 		}
-		const bool moved = ::mremap(whole + inner, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, dst) == dst;
-		if (inner != 0) {
-			::munmap(whole, inner);
-		}
-		if (inner + len < bo_size) {
-			::munmap(whole + inner + len, bo_size - inner - len);
-		}
+		const bool moved = TimedMremap(whole + inner, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, dst) == dst;
+		TimedMunmap(whole, inner);
 		if (!moved) {
 			::munmap(whole + inner, len);
 		}
@@ -5141,7 +4276,7 @@ private:
 	}
 
 	// The host mappings (/proc/self/maps) at one moment, sorted, for asking about many ranges: a
-	// title maps guest memory in many pieces (My First Gran Turismo: 17,000 mappings), and reading the
+	// title maps guest memory in many pieces (17,000 mappings), and reading the
 	// file once per guest view made promoting a block take a second or more.
 	class HostMaps {
 	public:
@@ -5152,7 +4287,7 @@ private:
 			}
 			// Read straight into the string: this runs on guest threads too, whose stacks are guest memory
 			// and small. A 64 KiB buffer here ran past a job thread's stack and wrote the maps text over the
-			// title's memory (Demon's Souls: __stack_chk_fail, pointers holding "7fd5c..." text).
+			// title's memory (__stack_chk_fail, pointers holding "7fd5c..." text).
 			std::string text;
 			for (;;) {
 				const size_t used = text.size();
@@ -5346,9 +4481,9 @@ private:
 	// True when `bytes` more of resident memory still leave MapReserve() of MemAvailable plus SwapFree. On the PS5 a game's
 	// memory is its own and always resident; here the system shares the RAM, and its own pages (Steam's helpers,
 	// gamescope, the desktop) can go to swap where the game's cannot, so free swap counts as room: a game falls back to
-	// per-reference residency (the translator's per-draw references, for the rest of the game) only when RAM and swap
-	// together run out, or when amdgpu refuses the buffer (the GTT limit). With MemAvailable alone, Demon's Souls stopped
-	// at 12320 of 12688 MiB on 3.11 and ran on references, 28% of its frames over 20 ms while moving.
+	// per-reference residency (the forwarder's per-draw references, for the rest of the game) only when RAM and swap
+	// together run out, or when amdgpu refuses the buffer (the GTT limit). With MemAvailable alone, a title stopped
+	// at 12320 of 12688 MiB and ran on references, 28% of its frames over 20 ms while moving.
 	static bool MapBudgetAllows(uint64_t bytes) {
 		FILE* f = std::fopen("/proc/meminfo", "re");
 		if (f == nullptr) {
@@ -5479,10 +4614,7 @@ private:
 			RetireBoUnlocked(block.bo);
 			block.bo = bo;
 			m_handles_gen.fetch_add(1, std::memory_order_release);
-			if (old_listed || !bo.always_valid) {
-				m_listed_handles_gen.fetch_add(1, std::memory_order_release);
-			}
-			if (!Common::QuietPlay()) std::fprintf(stderr, "GemBacking: block %llu moved to an exportable buffer\n", static_cast<unsigned long long>(index));
+			std::fprintf(stderr, "GemBacking: block %llu moved to an exportable buffer\n", static_cast<unsigned long long>(index));
 			return true;
 		}
 		::fallocate(m_mem_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(start),
@@ -5490,9 +4622,6 @@ private:
 		block.bo       = bo;
 		block.resident = true;
 		m_handles_gen.fetch_add(1, std::memory_order_release);
-		if (!bo.always_valid) {
-			m_listed_handles_gen.fetch_add(1, std::memory_order_release);
-		}
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(1, std::memory_order_release);
 		}
@@ -5607,7 +4736,6 @@ private:
 			}
 			m_external.emplace(vaddr, External {vaddr + size, 0, gpu_write, a.handle});
 			m_handles_gen.fetch_add(1, std::memory_order_release);
-			m_va_issued.fetch_add(1, std::memory_order_release);
 			pending.push_back({vaddr, vaddr + size, gpu_write});
 			return true;
 		}
@@ -5639,8 +4767,7 @@ private:
 		}
 		m_external.emplace(vaddr, External {vaddr + size, u.handle, gpu_write});
 		m_handles_gen.fetch_add(1, std::memory_order_release);
-		m_listed_handles_gen.fetch_add(1, std::memory_order_release);
-		pending.push_back({vaddr, vaddr + size, gpu_write, VmCompletionWanted() && m_va_syncobj ? m_va_point : 0});
+		pending.push_back({vaddr, vaddr + size, gpu_write});
 		return true;
 	}
 
@@ -6002,9 +5129,6 @@ private:
 				overlapping.emplace_back(it->first, it->second);
 				it = m_external.erase(it);
 				m_handles_gen.fetch_add(1, std::memory_order_release);
-				if (was_listed) {
-					m_listed_handles_gen.fetch_add(1, std::memory_order_release);
-				}
 			} else {
 				++it;
 			}
@@ -6076,35 +5200,11 @@ private:
 
 	int                           m_drm_fd = -1;
 	uint32_t                      m_va_syncobj = 0;       // GEM_VA update fences (InitVaTimeline), 0 without
-    mutable uint64_t m_va_point=0; // latest accepted VaOp, under backing lock
-    mutable uint64_t m_va_next_point=0; // unique request sequence (including failures)
-	mutable std::atomic<uint64_t> m_va_issued {0}; // VaIssued: m_va_point for readers without the backing lock
-	// (bc250) Live VM flush (LiveVmFlush): -1 the kernel has none, 0 not tried, 1 it answered; and its statistics.
-	mutable std::atomic<int>      m_live_flush {0};
-	mutable std::atomic<uint64_t> m_lf_calls {0}, m_lf_waited {0}, m_lf_credited {0}, m_lf_timeouts {0}, m_lf_failed {0};
-	mutable std::atomic<uint64_t> m_lf_ns {0}, m_lf_max_ns {0}, m_lf_vmids {0}, m_lf_errors_logged {0};
-	// The successful calls' time split by whether the kernel waited for page-table updates still in flight.
-	mutable std::atomic<uint64_t> m_lf_ns_waited {0}, m_lf_max_waited_ns {0}, m_lf_ns_immediate {0}, m_lf_max_immediate_ns {0};
-	// (bc250) Deferred TLB flushes (VaOp, EndVaBatch): 0 unknown, 1 the kernel takes the flag, -1 it does not.
-	mutable std::atomic<int> m_defer_support {0};
-	struct DeferredOp {
-		uint32_t op = 0, handle = 0, page_flags = 0;
-		uint64_t vaddr = 0, offset = 0, size = 0;
-	};
-	mutable bool       m_defer_owed = false; // under m_lock: a deferred update's flush is still owed
-	mutable DeferredOp m_defer_last {};      // under m_lock: the last deferred update, repeated to pay it
-	mutable uint64_t   m_defer_ops = 0, m_defer_closes = 0;
-    mutable VmCompletionTracker m_vm_completion;
-    mutable std::atomic<uint64_t> m_unlocked_waits{0};
-	mutable uint64_t              m_va_waits   = 0;       // WaitVaUpdates calls
-	// Page-table update accounting (ReportVaStats every 10 s) and KYTY_NATIVE_GPU_VA_DEFER's points.
-	mutable std::atomic<uint64_t> m_va_wait_ns {0}, m_va_wait_n {0}, m_va_wait_slow {0}, m_va_wait_max_us {0};
-	mutable std::atomic<uint64_t> m_va_deferred_n {0}, m_va_kfd_wait_ns {0}, m_va_kfd_wait_n {0}, m_va_kfd_wait_slow {0};
-	mutable std::atomic<uint64_t> m_va_kfd_timeouts {0};
-	mutable std::atomic<uint64_t> m_va_deferred {0}; // the latest point a mapping call left for the GPU's next KFD submission
-	mutable std::atomic<uint64_t> m_va_landed {0};   // the latest point known to be in the page tables
-	mutable std::atomic<int64_t>  m_va_stats_ns {0};
-	mutable uint32_t              m_va_slow    = 0;       // slow or failed ones logged
+	mutable uint64_t              m_va_point   = 0;       // the last VaOp's timeline point
+	mutable std::atomic<uint64_t> m_va_landed {0};        // the updates up to this point are done (WaitVaUpdates)
+	mutable std::atomic<uint64_t> m_va_stale_point {0};   // the last deferred view over PRT: MarkVaStale once it landed
+	mutable std::atomic<uint64_t> m_va_waits {0};         // WaitVaUpdates calls
+	mutable std::atomic<uint32_t> m_va_slow {0};          // slow or failed ones logged
 	struct VaRecent {
 		uint64_t point;
 		uint32_t op;     // the last op at this point
@@ -6130,11 +5230,8 @@ private:
 	Bo                            m_tlb_bo;              // FlushKfdTlb's buffer
 	mutable std::mutex            m_handles_mutex;       // m_last_handles
 	mutable std::vector<uint32_t> m_last_handles;        // CreatedHandles' last list
-	mutable std::atomic<bool>     m_flush_owed {false};          // AfterMap left the flush to the next KFD submission
-	mutable std::atomic<uint64_t> m_kfd_flushed_changes {0};     // KfdFlushedChanges
-	mutable std::atomic<uint64_t> m_handles_gen {1};     // bumped on any resident/carve/external change (CreatedHandles)
-	mutable std::atomic<uint64_t> m_listed_handles_gen {0}; // bumped only when CreatedHandles() output set changes
-	mutable uint64_t              m_last_handles_gen = 0; // under m_handles_mutex: m_handles_gen of m_last_handles
+	mutable std::atomic<uint64_t> m_handles_gen {1};     // bumped on any resident/carve/external change
+	mutable uint64_t              m_last_handles_gen = 0;
 	mutable std::atomic<uint64_t> m_va_changes {0};      // VaOp calls (FlushKfdTlb)
 	std::vector<std::pair<uint64_t, Bo>> m_retired;         // (VaChanges when moved off, buffer): ReleaseRetired
 	struct RetiredGrace {
@@ -6188,31 +5285,15 @@ private:
 	std::atomic<bool>             m_map_overflow {false}; // a block with GPU access stayed out of map-time residency
 	std::atomic<bool>             m_alloc_failed {false}; // PromoteBackingAtAlloc ran out of RAM: not the PS5 mode
 	std::map<uint64_t, Carve>     m_carves;             // backing start -> display buffer carve; disjoint (CarveGuestRange)
-	uint64_t                      m_carved_bytes = 0;   // their sizes summed (CarveBudget), VRAM carves
-	uint64_t                      m_carved_gtt_bytes = 0; // the same for GTT carves (KYTY_PRESENT_IMPORT_GTT), same cap
-	mutable TimedMutex            m_lock;     // guards blocks, views, m_external, the carves and the dummy (build L: timed)
-	// KYTY_AMM_WINMAP (EnableWindows): the windows, null when off. Their GPU queues are under m_lock; their CPU queues
-	// and piece tables under m_win_cpu_lock, taken after m_lock and by the fault handler (WinFaultRetry).
-	// KYTY_DMEM_WINMAP adds windows to the same object later (AddDmemWindows), so the pointer is published with release
-	// when the object gets its first window, and read with acquire (Win()) by the lock-free paths.
-	std::atomic<WinMap::Windows*>        m_win {nullptr};
-	WinMap::Windows*                     m_win_own      = nullptr; // the object, created at the first range (m_win_add_lock)
-	mutable std::mutex                   m_win_add_lock;         // serialises adding windows (EnableWindows, AddDmemWindows)
-	mutable std::array<std::atomic<uint64_t>, 3> m_win_views {}; // MapView: in CPU-side windows, in windows without, outside
-	bool                                 m_win_amm            = false; // EnableWindows opened the AMM windows (m_win_add_lock)
-	bool                                 m_dmem_win_told_off  = false; // "[dmem-winmap] off" logged (m_win_add_lock)
-	uint32_t                             m_dmem_win_opened    = 0;     // KYTY_DMEM_WINMAP windows opened (m_win_add_lock)
-	uint32_t                             m_dmem_win_budget_out = 0;    // ranges that found the budget used up (m_win_add_lock)
-	mutable bool                         m_win_gpu_off  = false; // a GPU batch was refused: updates go to GEM_VA (m_lock)
-	mutable std::atomic<uint64_t>        m_win_gpu_queued {0};   // GPU ops waiting in the window queues
-	mutable std::atomic<bool>            m_win_stale_pending {false}; // MarkVaStale while GPU ops waited
-	mutable std::mutex                   m_win_cpu_lock;
-	mutable std::atomic<int>             m_win_cpu_owner {0};    // thread id holding m_win_cpu_lock, 0 if none
-	mutable std::atomic<int>             m_win_ejecting {0};     // a window is giving its CPU side up
-	mutable std::mutex                   m_av_lock;
-	mutable std::unordered_set<uint32_t> m_av_handles;           // always-valid buffers (with KYTY_AMM_WINMAP only)
-	mutable int64_t                      m_win_report_at = 0;    // next "[amm-winmap]" line (m_lock)
-	mutable std::array<uint64_t, 5>      m_win_last {};          // counters at the last line
+	struct DmabufKnown {
+		uint64_t                 start; // in the backing
+		uint64_t                 size;
+		std::vector<DmabufPiece> pieces;
+	};
+	mutable std::mutex               m_dmabuf_known_mutex; // after m_lock; short, never across a GPU operation
+	mutable std::vector<DmabufKnown> m_dmabuf_known;       // DmabufPieces' last answers, written under m_lock
+	uint64_t                      m_carved_bytes = 0;   // their sizes summed (CarveBudget)
+	mutable std::mutex            m_lock;     // guards blocks, views, m_external, the carves and the dummy
 };
 
 } // namespace Libs::Graphics::NativeGpu

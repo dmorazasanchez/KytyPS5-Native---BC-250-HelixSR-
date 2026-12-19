@@ -1219,6 +1219,11 @@ bool GameController::SetTriggerEffect(const PadTriggerEffectParam& param) {
 		if ((param.trigger_mask & (1u << i)) != 0) {
 			m_trigger_effect.trigger_mask |= static_cast<uint8_t>(1u << i);
 			m_trigger_effect.command[i] = param.command[i];
+			char data[2 * sizeof(param.command[i].data) + 1];
+			for (size_t b = 0; b < sizeof(param.command[i].data); b++) {
+				std::snprintf(data + 2 * b, 3, "%02x", static_cast<unsigned>(param.command[i].data[b]));
+			}
+			PadRecord(m_player, "E %d %u %s", i, param.command[i].mode, data);
 		}
 	}
 	UpdateTriggerEffectState();

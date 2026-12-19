@@ -941,16 +941,23 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 
 	// Read-only mounts never write, so only writable ones need the private copy.
 	const bool writable    = create || create2 || (mount->mount_mode & 2u) != 0;
-	const bool transaction = writable && g_transaction_resources.contains(mount->resource) &&
+	bool       transaction = writable && g_transaction_resources.contains(mount->resource) &&
 	                         !is_memory_dir_name(dir_name);
 	auto       target      = mount_dir;
 	if (transaction) {
 		target = transaction_stage(mount_dir, mount->resource);
 		std::error_code error;
 		std::filesystem::remove_all(target, error);
-		if (exists && copy_directory(mount_dir, target) != OK) {
+		error.clear();
+		const bool staged = exists ? copy_directory(mount_dir, target) == OK
+		                           : (std::filesystem::create_directories(target, error), !error);
+		if (!staged) {
+			// No private copy: the save is written in place, outside the transaction, never refused.
 			remove_transaction_stage(target);
-			return SAVE_DATA_ERROR_INTERNAL;
+			std::fprintf(stderr, "SaveData: no private copy of %s; it is written in place, outside the transaction\n",
+			             mount_dir.string().c_str());
+			transaction = false;
+			target      = mount_dir;
 		}
 	}
 	const auto discard = [&] {

@@ -1000,6 +1000,15 @@ static void AddFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start, u
 	ranges.emplace(start, end - start);
 }
 
+// KYTY_LOG_DIRECT_MEMORY=1 prints what a title does with its direct memory. Read once: the maps of a stream ask too.
+static bool DirectMemoryLogged() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LOG_DIRECT_MEMORY");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
 class PhysicalMemory {
 public:
 	enum class AllocationKind { Direct, Pooled, Automatic };
@@ -1072,13 +1081,22 @@ private:
 	void                                  NoteAutomaticFreeChanged(uint64_t start, uint64_t size);
 	void                                  ClearEmptyBlockMarks(uint64_t start, uint64_t size);
 	void                                  ReclaimAutomatic(uint64_t start, uint64_t size);
+	void                                  AddAutomaticFree(uint64_t start, uint64_t size);
+	void                                  RemoveAutomaticFree(uint64_t start, uint64_t size);
+	void                                  ForgetBlockFreeRuns(uint64_t start, uint64_t size);
+	bool                                  FindInResidentBlock(uint64_t size, uint64_t block_size, uint64_t* at);
 	std::map<uint64_t, Mapping>::iterator SplitMapping(uint64_t vaddr);
 	std::map<uint64_t, uint32_t>::iterator SplitMappedRefs(uint64_t phys_addr);
 	void                                  AddMappedRefs(uint64_t phys_addr, uint64_t size, int delta);
 
 	std::map<uint64_t, AllocatedBlock> m_physical;
 	std::map<uint64_t, uint64_t>       m_free;
-	std::map<uint64_t, uint64_t>       m_automatic_free;
+	std::map<uint64_t, uint64_t>       m_automatic_free; // changed only by AddAutomaticFree and RemoveAutomaticFree
+	// The longest free run inside each block, so a search passes the blocks that cannot hold a map without walking
+	// the free list: streaming leaves it thousands of small holes long. kFreeRunUnknown: the block changed since.
+	static constexpr uint64_t kFreeRunUnknown = UINT64_MAX;
+	std::vector<uint64_t>     m_block_free_run;
+	uint64_t                  m_block_free_run_block = 0; // the block size it is for
 	// Per-block timestamp (monotonic ms) when a whole GEM block first became 100% free in m_automatic_free.
 	std::vector<uint64_t>              m_empty_block_since_ms;
 	uint64_t                           m_empty_block_size = 0;
@@ -1223,6 +1241,21 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return TryReadBacking(vaddr, data, size);
 }
 
+void* BeginDeviceWrite(uint64_t vaddr, uint64_t size, uint64_t* length) {
+	auto* at = g_guest_address_space != nullptr ? g_guest_address_space->AliasRun(vaddr, size, length) : nullptr;
+	if (at != nullptr && g_gpu_resources != nullptr && g_gpu_resources->IsWatched(vaddr, *length)) {
+		return nullptr;
+	}
+	return at;
+}
+
+void EndDeviceWrite(uint64_t vaddr, uint64_t size) {
+	// A copy made while the write ran may hold the bytes from before it.
+	if (g_gpu_resources != nullptr && g_gpu_resources->IsWatched(vaddr, size)) {
+		InvalidateMemory(vaddr, size);
+	}
+}
+
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.
@@ -1331,7 +1364,7 @@ void GpuVaBatchEnd() {
 // With the GEM backing, runtime memory (not code or stacks) lives in a region of the backing past
 // the physical memory, mapped like direct memory. The GPU then reaches them through ordinary
 // blocks: as anonymous pages they needed userptr buffers, whose pages every submission revalidates
-// (ASTRO BOT: 92 buffers, 268 MiB, about a quarter of a millisecond per CS).
+// (92 buffers, 268 MiB, about a quarter of a millisecond per CS).
 class ProgramBacking {
 public:
 	static constexpr uint64_t kSize = 1024ull * 1024 * 1024;
@@ -1495,7 +1528,7 @@ static void NativeGpuBindGpuRange(uint64_t vaddr, uint64_t size) {
 		}
 		gpu_write = (range.protection & PROT_GPU_WRITE) != 0;
 	}
-	if (const char* v = std::getenv("KYTY_LOG_DIRECT_MEMORY"); v != nullptr && v[0] == '1') {
+	if (DirectMemoryLogged()) {
 		std::fprintf(stderr, "external range: 0x%llx +0x%llx (%llu KiB), type %d, %s, gpu %s\n", static_cast<unsigned long long>(vaddr),
 		             static_cast<unsigned long long>(size), static_cast<unsigned long long>(size >> 10u), static_cast<int>(range.type),
 		             range.name, gpu_write ? "rw" : "ro");
@@ -1779,8 +1812,7 @@ bool PhysicalMemory::Alloc(uint64_t search_start, uint64_t search_end, size_t le
 		RemoveFreeRange(m_free, free_pos, len);
 		EXIT_IF(!m_physical.emplace(b.start_addr, b).second);
 		if (kind == AllocationKind::Automatic) {
-			AddFreeRange(m_automatic_free, free_pos, len);
-			NoteAutomaticFreeChanged(free_pos, len);
+			AddAutomaticFree(free_pos, len);
 		}
 
 		*phys_addr_out = free_pos;
@@ -1920,12 +1952,58 @@ void PhysicalMemory::ClearEmptyBlockMarks(uint64_t start, uint64_t size) {
 	}
 }
 
-// Live (common/liveFlags.h): KYTY_AMM_RESIDENT_PACK switches the resident packing for the next placements while a game
-// runs. Off by default (best fit inside one block); =1 opts in until it is measured on the box. Both readers below ask
-// it, so a change takes effect on the next map whichever way KYTY_AMM_FAST_RESERVE sends it.
-static bool AutomaticResidentPackOn() {
-	static const Common::Live::Int flag("KYTY_AMM_RESIDENT_PACK", 0);
-	return flag.Get() != 0;
+void PhysicalMemory::AddAutomaticFree(uint64_t start, uint64_t size) {
+	AddFreeRange(m_automatic_free, start, size);
+	ForgetBlockFreeRuns(start, size);
+}
+
+void PhysicalMemory::RemoveAutomaticFree(uint64_t start, uint64_t size) {
+	RemoveFreeRange(m_automatic_free, start, size);
+	ForgetBlockFreeRuns(start, size);
+}
+
+void PhysicalMemory::ForgetBlockFreeRuns(uint64_t start, uint64_t size) {
+	if (size == 0 || m_block_free_run.empty()) {
+		return;
+	}
+	const uint64_t last = (start + size - 1) / m_block_free_run_block;
+	for (uint64_t b = start / m_block_free_run_block; b <= last && b < m_block_free_run.size(); ++b) {
+		m_block_free_run[b] = kFreeRunUnknown;
+	}
+}
+
+// The lowest free address where `size` bytes fit inside one resident block.
+bool PhysicalMemory::FindInResidentBlock(uint64_t size, uint64_t block_size, uint64_t* at) {
+	if (m_block_free_run_block != block_size) {
+		m_block_free_run_block = block_size;
+		m_block_free_run.assign(static_cast<size_t>((Size() + block_size - 1) / block_size), kFreeRunUnknown);
+	}
+	for (uint64_t b = 0; b < m_block_free_run.size(); ++b) {
+		if (m_block_free_run[b] < size || !IsAutomaticBlockResident(b)) {
+			continue;
+		}
+		const uint64_t begin = b * block_size;
+		const uint64_t end   = begin + block_size;
+		auto           range = m_automatic_free.upper_bound(begin);
+		if (range != m_automatic_free.begin()) {
+			--range;
+		}
+		uint64_t longest = 0;
+		for (; range != m_automatic_free.end() && range->first < end; ++range) {
+			const uint64_t lo = std::max(range->first, begin);
+			const uint64_t hi = std::min(range->first + range->second, end);
+			if (hi <= lo) {
+				continue;
+			}
+			if (hi - lo >= size) {
+				*at = lo;
+				return true;
+			}
+			longest = std::max(longest, hi - lo);
+		}
+		m_block_free_run[b] = longest;
+	}
+	return false;
 }
 
 // The pool's pages for one AMM map, in as few contiguous pieces as the free list allows: each piece is a host mapping
@@ -1962,7 +2040,7 @@ bool PhysicalMemory::ReserveAutomaticLegacy(uint64_t size, PhysicalRanges* range
 	}();
 	auto take = [&] {
 		for (const auto& [offset, length]: *ranges) {
-			RemoveFreeRange(m_automatic_free, offset, length);
+			RemoveAutomaticFree(offset, length);
 			ClearEmptyBlockMarks(offset, length);
 		}
 		return true;
@@ -1981,6 +2059,11 @@ bool PhysicalMemory::ReserveAutomaticLegacy(uint64_t size, PhysicalRanges* range
 	}
 	const uint64_t kBlock = AutomaticBlockSize();
 	if (resident_pack && AutomaticHasResidencyTracking()) {
+		// Pass 1: lowest-address contiguous placement inside ONE already-resident block.
+		if (uint64_t at = 0; size <= kBlock && FindInResidentBlock(size, kBlock, &at)) {
+			ranges->emplace_back(at, size);
+			return take();
+		}
 		uint64_t       total         = 0;
 		uint64_t       resident_sum  = 0;
 		uint64_t       pass2_at      = UINT64_MAX;
@@ -2016,19 +2099,6 @@ bool PhysicalMemory::ReserveAutomaticLegacy(uint64_t size, PhysicalRanges* range
 				}
 				if (res) {
 					const uint64_t run_len = run_end - cur;
-					// Pass 1: lowest-address contiguous placement inside ONE already-resident block.
-					if (size <= kBlock) {
-						const uint64_t first_block_end = std::min(run_end, (cur / kBlock + 1) * kBlock);
-						if (first_block_end - cur >= size) {
-							ranges->emplace_back(cur, size);
-							return take();
-						}
-						const uint64_t next_block_start = (cur / kBlock + 1) * kBlock;
-						if (next_block_start < run_end && run_end - next_block_start >= size) {
-							ranges->emplace_back(next_block_start, size);
-							return take();
-						}
-					}
 					// Pass 2: lowest-address contiguous placement spanning 2+ already-resident blocks.
 					if (pass2_at == UINT64_MAX && run_len >= size) {
 						pass2_at = cur;
@@ -2531,8 +2601,7 @@ void PhysicalMemory::CollectDemotableAutomaticBlocks(uint64_t block_size,
 
 void PhysicalMemory::RestoreAutomatic(const PhysicalRanges& ranges) {
 	for (const auto& [start, size]: ranges) {
-		AddFreeRange(m_automatic_free, start, size);
-		NoteAutomaticFreeChanged(start, size);
+		AddAutomaticFree(start, size);
 	}
 }
 
@@ -2550,8 +2619,7 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 		}
 		const auto first = std::max(start, block.start_addr);
 		const auto last  = std::min(end, block.start_addr + block.size);
-		AddFreeRange(m_automatic_free, first, last - first);
-		NoteAutomaticFreeChanged(first, last - first);
+		AddAutomaticFree(first, last - first);
 		automatic = true;
 	}
 	if (automatic) {
@@ -2563,8 +2631,7 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 			const auto first = std::max(start, segment->first);
 			const auto last  = std::min(end, next != m_mapped_refs.end() ? next->first : end);
 			if (segment->second != 0 && first < last) {
-				RemoveFreeRange(m_automatic_free, first, last - first);
-				NoteAutomaticFreeChanged(first, last - first);
+				RemoveAutomaticFree(first, last - first);
 			}
 		}
 	}
@@ -2613,7 +2680,7 @@ bool PhysicalMemory::Release(uint64_t start, size_t len) {
 	}
 
 	if (block.kind == AllocationKind::Automatic) {
-		RemoveFreeRange(m_automatic_free, start, len);
+		RemoveAutomaticFree(start, len);
 		ClearEmptyBlockMarks(start, len);
 		NoteAutomaticFreeChanged(start, len);
 	}
@@ -2645,7 +2712,7 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len) {
 
 	m_mappings.emplace_hint(next, vaddr, Mapping {phys_addr, len});
 	AddMappedRefs(phys_addr, len, 1);
-	RemoveFreeRange(m_automatic_free, phys_addr, len);
+	RemoveAutomaticFree(phys_addr, len);
 	ClearEmptyBlockMarks(phys_addr, len);
 	NoteAutomaticFreeChanged(phys_addr, len);
 	return true;
@@ -3698,13 +3765,9 @@ int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info,
 // KYTY_LOG_DIRECT_MEMORY=1: every direct-memory allocation and release with the running total, to
 // size what a title really takes (the native backend gives each allocation its own GPU memory).
 static void LogDirectMemory(const char* what, uint64_t addr, uint64_t len, int memory_type, int64_t delta) {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_LOG_DIRECT_MEMORY");
-		return v != nullptr && v[0] == '1';
-	}();
 	static std::atomic<int64_t> total {0};
 	const int64_t now = total.fetch_add(delta) + delta;
-	if (on) {
+	if (DirectMemoryLogged()) {
 		std::fprintf(stderr, "direct memory: %s 0x%llx +0x%llx (%llu MiB, type %d), %lld MiB allocated\n", what,
 		             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(len),
 		             static_cast<unsigned long long>(len >> 20u), memory_type, static_cast<long long>(now >> 20));
@@ -3993,7 +4056,7 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 	}
 #endif
 	if (memory_type != mapped_block.memory_type) {
-		if (const char* v = std::getenv("KYTY_LOG_DIRECT_MEMORY"); v != nullptr && v[0] == '1') {
+		if (DirectMemoryLogged()) {
 			std::fprintf(stderr, "direct memory: map 0x%llx +0x%llx dmem 0x%llx as type %d, allocated as %d\n",
 			             static_cast<unsigned long long>(reinterpret_cast<uint64_t>(*addr)), static_cast<unsigned long long>(len),
 			             static_cast<unsigned long long>(direct_memory_start), memory_type, mapped_block.memory_type);
@@ -5123,7 +5186,7 @@ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int
 	PRINT_NAME();
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 	LOGF("\t type = %d\n", type);
-	if (const char* v = std::getenv("KYTY_LOG_DIRECT_MEMORY"); v != nullptr && v[0] == '1') {
+	if (DirectMemoryLogged()) {
 		const auto                        vaddr = reinterpret_cast<uint64_t>(addr);
 		std::vector<VirtualRanges::Range> ranges;
 		g_virtual_ranges->QueryFragments(vaddr & ~uint64_t {0x3fff}, (len + (vaddr & 0x3fffu) + 0x3fffu) & ~size_t {0x3fff}, &ranges);

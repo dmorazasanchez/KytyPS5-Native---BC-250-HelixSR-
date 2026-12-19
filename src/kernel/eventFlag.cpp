@@ -84,8 +84,8 @@ private:
 		return value;
 	}
 
-	void ReleaseMet(uint64_t set_bits, WaitWakes& wakes);
-	void ReleaseAll(Result result, WaitWakes& wakes);
+	void ReleaseMet(uint64_t set_bits, WaitWakes* wakes);
+	void ReleaseAll(Result result, WaitWakes* wakes);
 	void RemoveWaiter(Waiter* waiter);
 
 	// m_bits changes only in single atomic steps, each the whole of one call's effect, so that a Set that found no
@@ -135,7 +135,7 @@ bool DecodeEventFlagWaitMode(uint32_t wait_mode, EventFlagWaitMode* mode) {
 
 // Under m_mutex: Set's `set_bits` (none for a holder that only settles a Set made without the lock) and the waiters
 // they release, in order, each one's clear mode applied before the next is looked at, stored in one step.
-void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits, WaitWakes& wakes) {
+void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits, WaitWakes* wakes) {
 	uint64_t old = m_bits.load();
 	for (;;) {
 		uint64_t value = old | set_bits;
@@ -170,13 +170,13 @@ void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits, WaitWakes& wakes) {
 	m_num_waiters.fetch_sub(static_cast<int>(m_releasing.size()));
 	for (auto* w: m_releasing) {
 		w->result = Result::Ok;
-		wakes.Release(w->slot);
+		wakes->Release(&w->slot);
 	}
 	m_releasing.clear();
 }
 
 // Under m_mutex: every waiter leaves with `result` and the bits (a cancel, a delete).
-void KernelEventFlagPrivate::ReleaseAll(Result result, WaitWakes& wakes) {
+void KernelEventFlagPrivate::ReleaseAll(Result result, WaitWakes* wakes) {
 	const uint64_t bits = m_bits.load();
 	auto           waiters = std::move(m_waiters);
 	m_waiters.clear();
@@ -184,7 +184,7 @@ void KernelEventFlagPrivate::ReleaseAll(Result result, WaitWakes& wakes) {
 	for (auto* w: waiters) {
 		w->result      = result;
 		w->result_bits = bits;
-		wakes.Release(w->slot);
+		wakes->Release(&w->slot);
 	}
 }
 
@@ -195,10 +195,10 @@ void KernelEventFlagPrivate::RemoveWaiter(Waiter* waiter) {
 
 KernelEventFlagPrivate::~KernelEventFlagPrivate() {
 	{
-		WaitWakes wakes(WakeUnlocked());
+		WaitWakes       wakes;
 		std::lock_guard lock(m_mutex);
-		ReleaseMet(0, wakes);
-		ReleaseAll(Result::Deleted, wakes);
+		ReleaseMet(0, &wakes);
+		ReleaseAll(Result::Deleted, &wakes);
 	}
 	while (m_inside.load(std::memory_order_acquire) > 0) {
 		Common::Thread::SleepMicro(10);
@@ -251,7 +251,7 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 	Waiter waiter {bits, wait_mode, clear_mode};
 
 	{
-		WaitWakes wakes(WakeUnlocked());
+		WaitWakes       wakes;
 		std::lock_guard lock(m_mutex);
 
 		if (m_single_thread && !m_waiters.empty()) {
@@ -259,7 +259,7 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		}
 
 		m_num_waiters.fetch_add(1);
-		ReleaseMet(0, wakes);
+		ReleaseMet(0, &wakes);
 
 		// Met already: the bits are taken with the clear mode applied, in one step.
 		uint64_t value = m_bits.load();
@@ -287,10 +287,10 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 	}
 
 	if (!WaitForRelease(&waiter.slot, infinitely, micros, start)) {
-		WaitWakes wakes(WakeUnlocked());
+		WaitWakes       wakes;
 		std::lock_guard lock(m_mutex);
 		// A Set may have released it since, or stored bits that do.
-		ReleaseMet(0, wakes);
+		ReleaseMet(0, &wakes);
 		if (!waiter.slot.Released()) {
 			RemoveWaiter(&waiter);
 			waiter.result      = Result::TimedOut;
@@ -321,29 +321,29 @@ void KernelEventFlagPrivate::Set(uint64_t bits) {
 		bits = 0;
 	}
 
-	WaitWakes wakes(WakeUnlocked());
+	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);
-	ReleaseMet(bits, wakes);
+	ReleaseMet(bits, &wakes);
 }
 
 void KernelEventFlagPrivate::Clear(uint64_t bits) {
-	WaitWakes wakes(WakeUnlocked());
+	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);
-	ReleaseMet(0, wakes);
+	ReleaseMet(0, &wakes);
 	m_bits.fetch_and(bits);
 }
 
 void KernelEventFlagPrivate::Cancel(uint64_t bits, int* num_waiting_threads) {
-	WaitWakes wakes(WakeUnlocked());
+	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);
-	ReleaseMet(0, wakes);
+	ReleaseMet(0, &wakes);
 
 	if (num_waiting_threads != nullptr) {
 		*num_waiting_threads = static_cast<int>(m_waiters.size());
 	}
 
 	m_bits.store(bits);
-	ReleaseAll(Result::Canceled, wakes);
+	ReleaseAll(Result::Canceled, &wakes);
 }
 
 int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr,

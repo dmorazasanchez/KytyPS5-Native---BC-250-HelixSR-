@@ -355,6 +355,25 @@ void TestGlobalControllerLevels() {
 	Config::Load(Config::ConfigOptions {});
 }
 
+// While a Steam Controller's grips play haptics its rumble changes are held, but a running rumble is stopped (#23).
+void TestGripsBusyStopsRumble() {
+	Controller controller;
+	SetRumble(200, 100);
+	Check(rumble.back().large != 0, "rumble did not start");
+	grip_busy = true;
+	now += 100;
+	SetRumble(150, 100);
+	Check(rumble.back().large == 0 && rumble.back().small == 0, "busy grips did not stop the running rumble");
+	const auto calls = rumble.size();
+	SetRumble(0, 0);
+	SetRumble(120, 0);
+	Check(rumble.size() == calls, "busy grips let a rumble change through");
+	grip_busy = false;
+	now += 100;
+	SetRumble(0, 0);
+	Check(rumble.back().large == 0 && rumble.back().small == 0, "a stop did not reach idle grips' motors");
+}
+
 void TestVibrationLifetime() {
 	Controller controller;
 	SetRumble(255, 1);
@@ -1173,6 +1192,7 @@ int main() {
 	TestGlobalControllerLevels();
 	// Each following test initializes another controller and requires strong defaults.
 	TestVibrationLifetime();
+	TestGripsBusyStopsRumble();
 	TestMaskedTriggersAndValidation();
 	TestIndependentOutputsAndPadSwitch();
 	TestMonoLedPadGetsNoLightBar();

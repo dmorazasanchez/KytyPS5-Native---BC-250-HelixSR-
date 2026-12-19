@@ -43,21 +43,20 @@ int main() {
   Check(!index.Lookup(180).mapped && index.Lookup(179).backed,
         "independent mapping kinds");
 
-  GpuMappingIndex direct;
-  GpuMappingIndex::Range r{};
-  direct.Replace(Kind::Direct, {100, 200, true, 17, 0x3000});
-  direct.Replace(Kind::Direct, {120, 160, true, 21, 0x9000});
-  direct.Erase(Kind::Direct, 170, 180);
-  Check(direct.TryLookupDirect(110, &r) && r.backing == 0x3000 &&
-        r.end == 120 && r.wait_point == 17, "left tail retains origin and fence");
-  Check(direct.TryLookupDirect(150, &r) && r.backing == 0x9000 &&
-        r.wait_point == 21, "replacement has independent backing and fence");
-  Check(!direct.TryLookupDirect(175, &r) &&
-        direct.TryLookupDirect(181, &r) && r.backing == 0x3050 &&
-        r.wait_point == 17 && !direct.Lookup(181).ready, "split right tail and hole");
-  direct.Confirm(17);
-  Check(direct.Lookup(181).ready && !direct.Lookup(150).ready,
-        "earlier confirmation does not publish replacement");
+  GpuMappingIndex backed;
+  GpuMappingIndex::Range range{};
+  backed.Replace(Kind::Direct, {0x1000, 0x5000, true, 0x90000});
+  backed.Replace(Kind::External, {0x8000, 0x9000, true});
+  backed.Erase(Kind::Direct, 0x2000, 0x3000);
+  Check(backed.LookupDirect(0x1fff, &range) && range.begin == 0x1000 &&
+            range.end == 0x2000 && range.backing == 0x90000,
+        "head of a split keeps its backing");
+  Check(backed.LookupDirect(0x3000, &range) && range.begin == 0x3000 &&
+            range.end == 0x5000 && range.backing == 0x92000,
+        "tail of a split moves its backing");
+  Check(!backed.LookupDirect(0x2000, &range) &&
+            !backed.LookupDirect(0x8000, &range),
+        "holes and external ranges have no backing");
 
   // Differential coverage against byte-addressed state exercises overlapping
   // replacements, holes, boundary queries and split tails without duplicating

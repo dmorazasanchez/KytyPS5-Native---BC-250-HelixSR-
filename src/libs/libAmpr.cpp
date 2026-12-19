@@ -1490,71 +1490,58 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	return OK;
 }
 
-// Sectors read by the whole disks (nvmeXnY, sdX, vdX) since boot, from /proc/diskstats.
-static uint64_t DiskReadBytes() {
-	FILE* f = std::fopen("/proc/diskstats", "r");
-	if (f == nullptr) {
-		return 0;
-	}
-	char               line[256];
-	unsigned long long total = 0;
-	while (std::fgets(line, sizeof(line), f) != nullptr) {
-		unsigned           major = 0, minor = 0;
-		char               name[64] {};
-		unsigned long long reads = 0, merged = 0, sectors = 0;
-		if (std::sscanf(line, "%u %u %63s %llu %llu %llu", &major, &minor, name, &reads, &merged, &sectors) != 6) {
-			continue;
-		}
-		const std::string n = name;
-		const bool nvme = n.rfind("nvme", 0) == 0 && n.find('p') == std::string::npos;
-		const bool sd   = (n.rfind("sd", 0) == 0 || n.rfind("vd", 0) == 0) && n.size() == 3;
-		if (nvme || sd) {
-			total += sectors * 512ull;
-		}
-	}
-	std::fclose(f);
-	return total;
+struct Submission {
+	std::vector<CommandBufferState::Command> commands;
+	size_t                                   cursor    = 0; // the next command not yet issued (a read) or run
+	void*                                    result    = nullptr;
+	uint32_t                                 id        = 0;
+	double                                   submitted = 0;
+	uint32_t                                 priority  = 0;
+
+	// Reads issued ahead of the cursor's position and not yet done, by command index.
+	struct ReadState {
+		const AprShared::HostFile* host_file   = nullptr;
+		uint32_t                   pieces_left = 0;
+		int                        result      = OK;
+		uint64_t                   bytes_read  = 0;
+	};
+	std::vector<ReadState> reads;         // sized to commands on the first read
+	std::vector<size_t>    in_flight;     // indices of the reads not done
+	uint64_t               pending_bytes = 0;
+	size_t                 error_index   = std::numeric_limits<size_t>::max(); // the first command that failed
+	int                    error         = 0;
+	bool                   busy          = false; // a worker runs the command at the cursor
+	uint64_t               seq           = 0;     // the submit order across the AMM and APR queues
+	double                 held          = 0;     // when the order between the queues first held the command at the cursor
+	bool                   warned        = false;
+	bool                   landed        = false; // at its end: the maps made by then are in the GPU's page tables
+};
+
+// The mapper's page-table updates land some 100 us after the call that made them. The mapper does not stand behind each:
+// it goes on with its next command, and what may follow a map waits for the maps made by then: a read, before its bytes
+// go into the pages, and whatever the title can see (an address or an event written, the end of a submission).
+static std::atomic<uint64_t> g_maps_made {0}; // GemBacking's timeline point, written by the mapper's one worker
+
+static bool MapsLanded(uint64_t maps) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	const auto* gem = maps != 0 ? LibKernel::Memory::GetGemBacking() : nullptr;
+	return gem == nullptr || gem->VaLanded(maps);
+#else
+	(void)maps;
+	return true;
+#endif
 }
 
-// KYTY_APR_VIA_ALIAS (PreadToGuest): buffered reads only; a direct read (KYTY_APR_DIRECT) goes to the guest's own mapping.
-static std::atomic<uint64_t> g_alias_reads {0}, g_alias_bytes {0}, g_alias_no_view {0}, g_alias_efault {0};
-static const Common::Live::Int g_apr_via_alias("KYTY_APR_VIA_ALIAS", 0);
-// KYTY_APR_DIRECT (AprHostFd)
-static const Common::Live::Int g_apr_direct("KYTY_APR_DIRECT", 0);
-[[gnu::format(printf, 1, 2)]] static void StreamLog(const char* format, ...);
-
-// "[streaming-io]" every 5 s (KYTY_LOG_STREAMING_TIMING=1): what the disk delivered, what the archive reader produced,
-// and where a read's time went (the reader: pread + decompress; the copy into guest memory, with its page faults).
-static void ReportStreamingIo(double now) {
-	static std::mutex m;
-	static double     last_t = 0;
-	static uint64_t   last_disk = 0, last_io[4] {};
-	std::scoped_lock  lock(m);
-	if (last_t != 0 && now - last_t < 5.0) {
-		return;
+static void WaitMapsLanded(uint64_t maps) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	if (const auto* gem = maps != 0 ? LibKernel::Memory::GetGemBacking() : nullptr; gem != nullptr) {
+		(void)gem->WaitVaUpdates(50, maps);
 	}
-	uint64_t io[4];
-	Common::ArchiveIoStats(io);
-	const uint64_t disk = DiskReadBytes();
-	if (last_t != 0) {
-		const double   secs  = now - last_t;
-		const uint64_t calls = io[2] - last_io[2];
-		const double   rd_ms = static_cast<double>(io[0] - last_io[0]) / 1e6;
-		const double   cp_ms = static_cast<double>(io[1] - last_io[1]) / 1e6;
-		StreamLog(
-		             "[streaming-io] %llu ms window=%.2fs disk=%.0fMB/s archive_out=%.0fMB/s calls=%llu read_avg=%.3fms copy_avg=%.3fms "
-		             "copy_share=%.0f%% reader_busy=%.2f threads\n",
-		             static_cast<unsigned long long>(Loader::Timer::GetTimeMs()), secs, static_cast<double>(disk - last_disk) / secs / 1e6,
-		             static_cast<double>(io[3] - last_io[3]) / secs / 1e6, static_cast<unsigned long long>(calls),
-		             calls != 0 ? rd_ms / static_cast<double>(calls) : 0.0, calls != 0 ? cp_ms / static_cast<double>(calls) : 0.0,
-		             rd_ms + cp_ms > 0 ? 100.0 * cp_ms / (rd_ms + cp_ms) : 0.0, (rd_ms + cp_ms) / 1e3 / secs);
-	}
-	last_t    = now;
-	last_disk = disk;
-	std::memcpy(last_io, io, sizeof(io));
+#else
+	(void)maps;
+#endif
 }
 
-// Superkeka c78e0e8d (ported onto the lookahead engine).
 // The AMM and APR queues as one consumer in submit order: a submit takes a number from one sequence for both.
 // - A read of an APR stream is not issued while a mapper submit numbered below the stream still has a record to run
 //   that changes the mapping or protection of the read's destination: the read lands where the map submitted first put
@@ -1928,43 +1915,34 @@ public:
 			}
 		}
 		m_queues[priority].push_back(std::move(submission));
-		Wake();
+		m_events.fetch_add(1, std::memory_order_release);
+		m_cv.notify_one();
+	}
+
+	// Something this engine may wait on moved in the other one: a counter written, a read done, a map run, a submit
+	// complete. Lock-free (the other engine calls it under its own mutex): the event count makes a worker that is about to
+	// sleep see it. Nobody is woken when nothing here waits: the pokes come with every read and every map.
+	void Poke() {
+		m_events.fetch_add(1);
+		if (m_watchers.load() != 0) {
+			m_cv.notify_one();
+		}
 	}
 
 private:
 	static constexpr size_t kNone = std::numeric_limits<size_t>::max();
+
+	inline static CommandEngine* s_engines[2] = {}; // APR, AMM
+	std::atomic<uint64_t>        m_events {0};      // submits and the other engine's pokes, for sleeping workers
+	std::atomic<uint32_t>        m_watchers {0};    // workers asleep with a timer because a submission waits
+	bool                         m_polling = false; // under m_mutex: one of them polls an address
 
 	struct Piece {
 		Submission* s;
 		size_t      read; // command index
 		uint64_t    offset;
 		uint64_t    size;
-		double      queued;
-	};
-
-	struct Timing {
-		uint64_t count = 0;
-		uint64_t over_8ms = 0;
-		double   max_ms = 0;
-		double   sum_ms = 0;
-
-		void Add(double seconds) {
-			const double ms = seconds * 1000.0;
-			sum_ms += ms;
-			count++;
-			over_8ms += ms > 8.0;
-			max_ms = std::max(max_ms, ms);
-		}
-	};
-
-	struct PriorityTiming {
-		Timing   queue;
-		Timing   host_read;
-		Timing   map;
-		Timing   submission;
-		uint64_t bytes = 0;
-		uint64_t short_reads = 0;
-		uint64_t errors = 0;
+		uint64_t    maps; // g_maps_made as the read was issued
 	};
 
 	// Called under m_mutex. Aggregate over five seconds to avoid a log write per read piece.
@@ -2114,6 +2092,9 @@ private:
 		}
 	}
 
+	// Nothing left to issue or run: the last command is past, or one failed.
+	static bool Ended(const Submission& s) { return s.error_index != kNone || s.cursor == s.commands.size(); }
+
 	static void Fail(Submission& s, size_t index, int result) {
 		if (index < s.error_index) {
 			s.error_index = index;
@@ -2162,10 +2143,10 @@ private:
 				s.cursor++;
 				continue;
 			}
-			const double queued = !LogStreamingTiming() ? 0.0 : NowSeconds();
+			const uint64_t maps = g_maps_made.load(std::memory_order_acquire);
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
-				pieces.push_back({&s, s.cursor, at, next - at, queued});
+				pieces.push_back({&s, s.cursor, at, next - at, maps});
 				state.pieces_left++;
 				at = next;
 			}
@@ -2177,17 +2158,9 @@ private:
 	}
 
 	// Under m_mutex: moves the priority's submissions on as far as they go without a worker; returns the submission
-	// whose command at the cursor (not a read) is ready to run, or nullptr. Sets `waiting` when one waits on a value
-	// (CPU and GPU fence writes do not notify the engine).
-	Submission* Advance(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
-		if (m_engine == Engine::Apr && AprLookahead() != 0) {
-			const auto queued = pieces.size();
-			auto* barrier = AdvanceAhead(q, pieces, waiting);
-			if (pieces.size() > queued) {
-				Wake(); // An inline wait may have made new reads ready for sleeping workers.
-			}
-			return barrier;
-		}
+	// whose command at the cursor (not a read) is ready to run, or whose end waits for maps to land (Ended), or nullptr.
+	// Sets `waiting` when one waits on a value (CPU and GPU fence writes do not notify the engine).
+	Submission* Advance(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting, bool* poll) {
 		while (!q.empty()) {
 			Submission& s = q.front();
             DiagStage(s, s.busy ? 3 : 0);
@@ -2200,6 +2173,10 @@ private:
 			if (!s.in_flight.empty()) {
                 DiagStage(s, 2);
 				return nullptr; // a barrier, the end or a failure waits for the reads before it
+			}
+			if (Ended(s) && !s.landed && !MapsLanded(g_maps_made.load(std::memory_order_acquire))) {
+				s.busy = true;
+				return &s; // Run waits for them without the lock
 			}
 			if (s.error_index != kNone) {
 				Complete(s, s.error, static_cast<uint32_t>(s.commands[s.error_index].record_offset));
@@ -2476,6 +2453,25 @@ private:
 		state.host_file = nullptr;
 	}
 
+	// The other engine, poked when this one moves on something it may wait for.
+	void PokeOther() const {
+		if (CommandEngine* other = s_engines[m_mapper ? 0 : 1]; other != nullptr) {
+			other->Poke();
+		}
+	}
+
+	// Under m_mutex: the caller is about to leave it for a while; with pieces queued the next worker wakes.
+	void WakeForPieces() {
+		if (std::any_of(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); })) {
+			m_events.fetch_add(1, std::memory_order_release); // a sleeper's predicate sees work
+			m_cv.notify_one();
+		}
+	}
+
+	// Workers wake one at a time: the one that finishes a piece or a command goes on itself, and one that takes a piece
+	// with more queued wakes the next. A submission waiting on a counter or on the other queue sleeps until the other
+	// engine pokes; only a wait on an address (written by the CPU or the GPU) is polled, every 100 us. One sleeper
+	// watches for that, and without a poll still looks every 2 ms; the others sleep until there is work.
 	void Run(const std::stop_token& stop) {
         // Only the APR engine's ordinary host-stack workers can use the direct archive route.
         const char* direct = std::getenv("KYTY_APR_HOST_ARCHIVE");
@@ -2513,14 +2509,16 @@ private:
 			}
 #endif
 			if (barrier != nullptr) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
-				// KYTY_AMM_VA_BATCH (dev c955d5b0; its default: GemBacking::VaBatchSyncWanted): up to 64 consecutive map commands of the submission
-				// run in one go under one GemBacking::DeferVaSync, so the page-table waits they still make become one wait at
-				// the end. The (bc250) VA batch and the timing of the one-command path below apply as there.
-				// KYTY_AMM_WINMAP: the group also runs under one GemBacking::WinScope, so its window ops go to the kernel
-				// as one batch per window and side, before the submission can complete or a read be issued.
-				if (Mapper() && (Libs::Graphics::NativeGpu::GemBacking::VaBatchSyncWanted() || AmmWinMapActive()) &&
-				    std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data)) {
+				if (Ended(*barrier)) {
+					WakeForPieces();
+					lock.unlock();
+					WaitMapsLanded(g_maps_made.load(std::memory_order_acquire));
+					lock.lock();
+					barrier->busy   = false;
+					barrier->landed = true;
+					continue;
+				}
+				if (m_mapper && std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data)) {
 					constexpr size_t kMaxAmmBatch = 64;
 					const size_t     start        = barrier->cursor;
 					size_t           end          = start + 1;
@@ -2560,13 +2558,11 @@ private:
 								break;
 							}
 						}
-						const size_t next = start + ran;
-						const bool   more = failed_at == kNone && next < barrier->commands.size() &&
-						                  std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[next].data);
-						if (!more) {
-							LibKernel::Memory::GpuVaBatchEnd();
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+						if (const uint64_t maps = defer_va.Take(); maps != 0) {
+							g_maps_made.store(maps, std::memory_order_release);
 						}
-						va_batch_open = more && LibKernel::Memory::GpuVaBatchOpen();
+#endif
 					}
 					lock.lock();
 					if (profile_map) {
@@ -2597,25 +2593,16 @@ private:
 				}
 #endif
 				const auto& command = barrier->commands[barrier->cursor];
-				const bool profile_map = LogStreamingTiming() && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
-				// (bc250) A submission's consecutive map commands share one GPU TLB flush (KYTY_NATIVE_GPU_VA_BATCH=1): the
-				// batch closes after the last of them, before the submission can complete or anything else runs.
-				const bool va_batch = m_engine == Engine::Amm && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
-				const bool va_batch_more =
-				    va_batch && barrier->cursor + 1 < barrier->commands.size() &&
-				    std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor + 1].data);
-				HandPoll();
+				const bool  counter = std::holds_alternative<CommandBufferState::WriteCounterCommand>(command.data);
+				const bool  seen    = std::holds_alternative<CommandBufferState::WriteAddressCommand>(command.data) ||
+				                  std::holds_alternative<CommandBufferState::KernelEventCommand>(command.data);
+				if (seen) {
+					WakeForPieces();
+				}
 				lock.unlock();
-				const double started = profile_map ? NowSeconds() : 0.0;
-				if (va_batch) {
-					LibKernel::Memory::GpuVaBatchBegin();
+				if (seen) {
+					WaitMapsLanded(g_maps_made.load(std::memory_order_acquire));
 				}
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
-				if (va_batch && !m_va_defer) {
-					m_va_defer.emplace(LibKernel::Memory::GetGemBacking());
-					m_va_defer_n = 0;
-				}
-#endif
 				const int result = ExecuteCommand(command);
 				if (va_batch && (!va_batch_more || result != OK)) {
 					LibKernel::Memory::GpuVaBatchEnd();
@@ -2665,24 +2652,13 @@ private:
 			}
 			auto queue = std::find_if(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); });
 			if (queue == m_pieces.end()) {
-				const auto moved = [&] { return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen; };
-				// One waiting worker polls (100 us) for a wait to be met (superkeka #68, txjc); the other waiting workers sleep
-				// until an event, or until the poller leaves for work or stops waiting and hands the polling on (HandPoll).
-				// Off by default (erewego: opt-in until it has more game tests); KYTY_APR_ONE_POLLER=1 (live) turns it on.
-				// Off: every waiting worker polls, as before.
-				// KYTY_AMPR_SINGLE_POLLER=1 is the same switch under etisare/dev's name (read once there, live here).
-				static const Common::Live::Int one_poller("KYTY_APR_ONE_POLLER", 0);
-				static const Common::Live::Int single_poller("KYTY_AMPR_SINGLE_POLLER", 0);
-				if (waiting && one_poller.Get() == 0 && single_poller.Get() == 0) {
-					m_cv.wait_for(lock, std::chrono::microseconds(100), moved);
-				} else if (waiting && !m_polling) {
-					m_polling = true;
-					m_cv.wait_for(lock, std::chrono::microseconds(100), moved);
-					m_polling = false;
-				} else if (waiting) {
-					m_poll_sleepers++;
-					m_poll_cv.wait(lock, [&] { return moved() || !m_polling; });
-					m_poll_sleepers--;
+				const auto moved = [&] { return stop.stop_requested() || m_events.load() != seen; };
+				if (waiting && (m_watchers.load() == 0 || (poll && !m_polling))) {
+					m_watchers.fetch_add(1);
+					m_polling = m_polling || poll;
+					m_cv.wait_for(lock, poll ? std::chrono::microseconds(100) : std::chrono::microseconds(2000), moved);
+					m_polling = m_polling && !poll;
+					m_watchers.fetch_sub(1);
 				} else {
 					HandPoll();
 					m_cv.wait(lock);
@@ -2691,12 +2667,18 @@ private:
 			}
 			const Piece piece = queue->front();
 			queue->pop_front();
-			const auto& r = Read(*piece.s, piece.read);
+			if (poll && !m_polling) { // an address nobody watches meanwhile
+				m_events.fetch_add(1, std::memory_order_release); // a sleeper's predicate sees work
+				m_cv.notify_one();
+			} else {
+				WakeForPieces(); // more to read
+			}
+			const auto& r         = Read(*piece.s, piece.read);
 			const auto* host_file = piece.s->reads[piece.read].host_file;
 			const bool profile_read = LogStreamingTiming();
 			HandPoll();
 			lock.unlock();
-			const double started = profile_read ? NowSeconds() : 0.0;
+			WaitMapsLanded(piece.maps);
 			uint64_t  bytes_read = 0;
 			const int result     = host_file != nullptr
 			                           ? ReadHostFileToGuest(r.file_id, host_file->path, r.file_offset + piece.offset,
@@ -2915,12 +2897,18 @@ static AprFile AprHostFd(uint32_t file_id, const std::filesystem::path& host_pat
 	static std::mutex                            mutex;
 	static std::unordered_map<uint32_t, AprFile> fds;
 	std::scoped_lock                             lock(mutex);
-	auto                                         it = fds.find(file_id);
-	if (it == fds.end()) {
-		if (fds.size() >= 512 || Common::IsArchivePath(host_path)) {
-			return {};
-		}
-		AprFile f;
+	if (auto it = fds.find(file_id); it != fds.end()) {
+		return it->second;
+	}
+	if (fds.size() >= 512 || Common::IsArchivePath(host_path)) {
+		return {};
+	}
+	AprFile f;
+	if (AprDirect()) {
+		f.fd     = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+		f.direct = f.fd >= 0;
+	}
+	if (f.fd < 0) {
 		f.fd = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
 		if (f.fd < 0) {
 			return {};
@@ -2998,6 +2986,19 @@ static bool PreadViaAlias(int fd, uint64_t file_offset, uint64_t destination, ui
 	return true;
 }
 
+// KYTY_APR_ALIAS=0: reads go to the title's own CPU mapping. By default they go to the backing's permanent alias: the
+// title's mapping of a streamed range lives for one read, and filling it cost a page fault for every few pages. Only with
+// the order between the AMM and APR queues (QueueOrder), which keeps the range mapped until its reads are done.
+static bool AprAlias() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_APR_ALIAS");
+		return (v == nullptr || v[0] != '0') && QueueOrderOn();
+	}();
+	return on;
+}
+
+// Reads into guest memory; a destination the kernel cannot write (EFAULT: a page Kyty keeps protected) goes
+// through a buffer, so the copy takes the fault the way a CPU store does.
 static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uint64_t size, uint64_t* bytes_read) {
 	static thread_local std::vector<uint8_t> buffer;
 	if (g_apr_via_alias.Get() != 0 && PreadViaAlias(fd, file_offset, destination, size, bytes_read)) {
@@ -3006,8 +3007,14 @@ static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uin
 	while (*bytes_read < size) {
 		const uint64_t left = size - *bytes_read;
 		const auto     at   = static_cast<off_t>(file_offset + *bytes_read);
-		ssize_t        n    = ::pread(fd, reinterpret_cast<void*>(destination + *bytes_read),
-		                              static_cast<size_t>(std::min<uint64_t>(left, 1ull << 30u)), at);
+		const uint64_t to   = destination + *bytes_read;
+		uint64_t       run  = 0;
+		void*          host = AprAlias() ? LibKernel::Memory::BeginDeviceWrite(to, left, &run) : nullptr;
+		ssize_t        n    = ::pread(fd, host != nullptr ? host : reinterpret_cast<void*>(to),
+		                              static_cast<size_t>(std::min<uint64_t>(host != nullptr ? run : left, 1ull << 30u)), at);
+		if (n > 0 && host != nullptr) {
+			LibKernel::Memory::EndDeviceWrite(to, static_cast<uint64_t>(n));
+		}
 		if (n < 0 && errno == EINTR) {
 			continue;
 		}
@@ -3018,7 +3025,7 @@ static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uin
 			}
 			n = ::pread(fd, buffer.data(), request, at);
 			if (n > 0) {
-				std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), static_cast<size_t>(n));
+				std::memcpy(reinterpret_cast<void*>(to), buffer.data(), static_cast<size_t>(n));
 			}
 		}
 		if (n <= 0) {

@@ -447,9 +447,8 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		return 0;
 	}
 	// A Steam Controller (2026) (KYTY_STEAM_GRIP_HAPTICS=1, guarded by its USB ids): the haptics play on its grips.
-	// With the grip speaker on (pad menu or KYTY_STEAM_GRIP_SPEAKER=1) the pad speaker port does too, mixed in (else it
-	// plays on the main output).
-	if ((!stream->speaker || SteamGrip::SpeakerEnabled(controller)) && !is_dualsense && SteamGrip::Claims(controller)) {
+	// With KYTY_STEAM_GRIP_SPEAKER=1 the pad speaker port does too, mixed in (else it plays on the main output).
+	if ((!stream->speaker || SteamGrip::SpeakerEnabled()) && !is_dualsense && SteamGrip::Claims(controller)) {
 		CloseDevice(stream);
 		stream->next_check = 0;
 		stream->buffer.assign(static_cast<size_t>(frames) * 2, 0.0f);

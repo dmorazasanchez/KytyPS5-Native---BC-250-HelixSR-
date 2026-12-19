@@ -2,6 +2,7 @@
 // with DRM ioctls replaced at link time. No render node, GPU submission or
 // kernel settings are used.
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeKfd.h"
 
 #include <cerrno>
 #include <cstdlib>
@@ -14,16 +15,19 @@
 
 using namespace std::chrono_literals;
 using Libs::Graphics::NativeGpu::GemBacking;
+using Libs::Graphics::NativeGpu::KfdEopEvent;
+using Libs::Graphics::NativeGpu::KfdEopLog;
 
 static std::promise<void> fence_entered, release_fence;
 static auto fence_release = release_fence.get_future();
 static std::atomic<bool> block_fence{false};
 static std::atomic<unsigned> fence_calls{0};
-static std::atomic<uint64_t> fence_point{0}; // the point the last wait asked for
-static std::atomic<int> vm_flush_errno{0};
-static std::atomic<unsigned> vm_flush_calls{0};
-static std::mutex bo_sizes_mutex;
-static std::unordered_map<uint32_t, uint64_t> bo_sizes;
+static std::atomic<uint64_t> last_kfd_alloc_va{0};
+static std::atomic<uint64_t> last_kfd_alloc_size{0};
+static std::atomic<uint64_t> last_kfd_create_page_offset{0};
+static std::atomic<unsigned> kfd_free_calls{0};
+static std::atomic<unsigned> kfd_destroy_calls{0};
+static std::atomic<bool> fail_kfd_create_event{false};
 
 extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
   va_list args;
@@ -39,62 +43,28 @@ extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
       fence_release.wait();
     }
   } else if (request == DRM_IOCTL_AMDGPU_GEM_USERPTR) {
-    static std::atomic<uint32_t> handle{100};
-    static_cast<drm_amdgpu_gem_userptr *>(argument)->handle =
-        handle.fetch_add(1, std::memory_order_relaxed);
-  } else if (request == DRM_IOCTL_AMDGPU_GEM_CREATE) {
-    auto *c = static_cast<union drm_amdgpu_gem_create *>(argument);
-    const uint64_t bo_size = c->in.bo_size;
-    static std::atomic<uint32_t> gem_handle{1000};
-    const uint32_t h = gem_handle.fetch_add(1, std::memory_order_relaxed);
-    {
-      std::lock_guard<std::mutex> lk(bo_sizes_mutex);
-      bo_sizes[h] = bo_size;
-    }
-    c->out.handle = h;
-  } else if (request == DRM_IOCTL_AMDGPU_GEM_MMAP) {
-    static_cast<union drm_amdgpu_gem_mmap *>(argument)->out.addr_ptr = 0;
-  } else if (request == DRM_IOCTL_AMDGPU_GEM_OP) {
-    auto *op = static_cast<struct drm_amdgpu_gem_op *>(argument);
-    if (op->op == AMDGPU_GEM_OP_GET_GEM_CREATE_INFO) {
-      auto *info = reinterpret_cast<struct drm_amdgpu_gem_create_in *>(
-          static_cast<uintptr_t>(op->value));
-      info->domains = AMDGPU_GEM_DOMAIN_VRAM;
-      info->domain_flags = AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
-    }
-  } else if (request == DRM_IOCTL_PRIME_HANDLE_TO_FD) {
-    auto *p = static_cast<struct drm_prime_handle *>(argument);
-    uint64_t bo_size = GemBacking::BlockSize();
-    {
-      std::lock_guard<std::mutex> lk(bo_sizes_mutex);
-      if (const auto it = bo_sizes.find(p->handle); it != bo_sizes.end()) {
-        bo_size = it->second;
-      }
-    }
-    const int fd = ::memfd_create("mock-prime-bo", MFD_CLOEXEC);
-    if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(bo_size)) != 0) {
-      if (fd >= 0) {
-        ::close(fd);
-      }
+    static uint32_t handle = 100;
+    static_cast<drm_amdgpu_gem_userptr *>(argument)->handle = handle++;
+  } else if (request == AMDKFD_IOC_ALLOC_MEMORY_OF_GPU) {
+    auto *a = static_cast<kfd_ioctl_alloc_memory_of_gpu_args *>(argument);
+    last_kfd_alloc_va = a->va_addr;
+    last_kfd_alloc_size = a->size;
+    a->handle = (static_cast<uint64_t>(a->gpu_id) << 32u) | 7ull;
+    a->mmap_offset = 0;
+  } else if (request == AMDKFD_IOC_FREE_MEMORY_OF_GPU) {
+    ++kfd_free_calls;
+  } else if (request == AMDKFD_IOC_CREATE_EVENT) {
+    auto *a = static_cast<kfd_ioctl_create_event_args *>(argument);
+    last_kfd_create_page_offset = a->event_page_offset;
+    if (fail_kfd_create_event.load()) {
       errno = ENOMEM;
       return -1;
     }
-    p->fd = fd;
-  } else if (request == DRM_IOCTL_GEM_CLOSE) {
-    const auto *c = static_cast<struct drm_gem_close *>(argument);
-    std::lock_guard<std::mutex> lk(bo_sizes_mutex);
-    bo_sizes.erase(c->handle);
-  } else if (request == DRM_IOCTL_AMDGPU_VM) {
-    auto *vm = static_cast<union drm_amdgpu_vm *>(argument);
-    if (vm->in.op == GemBacking::kVmOpBc250Flush) {
-      ++vm_flush_calls;
-      const int err = vm_flush_errno.load(std::memory_order_relaxed);
-      if (err != 0) {
-        errno = err;
-        return -1;
-      }
-      vm->out.flags = 0;
-    }
+    a->event_id = 3;
+    a->event_slot_index = 3;
+    a->event_page_offset = 0x8000000000000000ull;
+  } else if (request == AMDKFD_IOC_DESTROY_EVENT) {
+    ++kfd_destroy_calls;
   }
   return 0;
 }
@@ -146,6 +116,9 @@ struct GemBackingMappingTest {
     g->m_block_resident[0].store(0, std::memory_order_relaxed);
     g->m_va_syncobj = 1; // all DRM calls are intercepted by __wrap_ioctl
     return g;
+  }
+  static void SetNet(GemBacking &g, uint64_t start, uint64_t size) {
+    g.m_net[0] = {start, size};
   }
 };
 } // namespace Libs::Graphics::NativeGpu
@@ -213,231 +186,91 @@ int main() {
         "external protection replacement");
   Check(gem->IsGpuMapped(base + 0x2000) && !gem->IsGpuWritable(base + 0x2000),
         "external read-only protection");
-
-  // (#61's KYTY_AMM_VA_BATCH) Mapping calls inside a DeferVaSync scope leave
-  // the wait they make when they leave to the scope's end: one wait, for the
-  // last update, once the calls have released the backing lock; a call after
-  // the scope waits on its own again. On this line a call that finishes its
-  // VaSync before publishing the range to the mapping index (BindExternal,
-  // BindView, BindOwnBuffer) still waits at once inside a scope, so the index
-  // never shows a range as ready before its update landed.
+  // KfdEopEvent Linux 7.3+ user-allocated 32 KiB signal page ABI (mock KFD + memfd).
   {
-    using Libs::Graphics::NativeGpu::GemBackingMappingTest;
-    unsigned before = fence_calls;
-    GemBackingMappingTest::CallSettlingAtEnd(*gem);
-    Check(fence_calls == before + 1, "a mapping call waits on its own");
-    before = fence_calls;
-    uint64_t last = 0;
+    const int fake_drm = ::memfd_create("kfd-signal-test", MFD_CLOEXEC);
+    Check(fake_drm >= 0 && ::ftruncate(fake_drm, 4096 * 8) == 0, "fake drm memfd");
+    constexpr uint32_t kGpuId = 12792;
+    constexpr uint64_t kVa = 0x6e0200000000ull;
+    kfd_free_calls = 0;
+    kfd_destroy_calls = 0;
+    fail_kfd_create_event = false;
     {
-      GemBacking::DeferVaSync batch(gem.get());
-      GemBackingMappingTest::CallSettlingAtEnd(*gem);
-      last = GemBackingMappingTest::CallSettlingAtEnd(*gem);
-      Check(fence_calls == before, "no wait inside the scope");
-      {
-        GemBacking::DeferVaSync nested(gem.get());
-        last = GemBackingMappingTest::CallSettlingAtEnd(*gem);
-      }
-      Check(fence_calls == before, "a nested scope does not settle");
-      Check(gem->BindExternal(base + 0x7000, 0x1000, true), "bind inside the scope");
-      Check(fence_calls == before + 1 && fence_point == GemBackingMappingTest::VaPoint(*gem),
-            "a bind publishing its range waits inside a scope too");
-      before = fence_calls;
-      last = GemBackingMappingTest::CallSettlingAtEnd(*gem);
-      Check(fence_calls == before, "no wait inside the scope after the bind");
+      KfdEopEvent ev;
+      const uint32_t id = ev.Stock(99, kGpuId, fake_drm, kVa);
+      Check(id == 3, "KfdEopEvent::Stock returns created event id");
+      Check(last_kfd_alloc_va.load() == kVa && last_kfd_alloc_size.load() == 4096 * 8,
+            "KfdEopEvent allocates 32 KiB at signal_va");
+      Check(last_kfd_create_page_offset.load() == ((static_cast<uint64_t>(kGpuId) << 32u) | 7ull),
+            "KfdEopEvent passes BO handle in event_page_offset");
+      Check(ev.SignalPage() != nullptr && ev.SignalPage()[3] == 1,
+            "KfdEopEvent mmaps signal page via drm_fd and arms slot");
+      KfdEopLog log;
+      Check(log.Open(99, ev.SignalPage()), "KfdEopLog reuses shared signal page");
     }
-    Check(fence_calls == before + 1 && fence_point == last,
-          "one wait at the scope's end, for its last update");
-    before = fence_calls;
-    GemBackingMappingTest::CallSettlingAtEnd(*gem);
-    Check(fence_calls == before + 1, "the scope's state is reset after it");
+    Check(kfd_destroy_calls.load() == 1, "KfdEopEvent destroys event on teardown");
+    Check(kfd_free_calls.load() == 0, "KfdEopEvent does not free bound signal page BO");
+
+    // Failed CREATE_EVENT must free the unused KFD signal BO.
+    kfd_free_calls = 0;
+    fail_kfd_create_event = true;
+    {
+      KfdEopEvent ev;
+      Check(ev.Stock(99, kGpuId, fake_drm, kVa) == 0, "failed CREATE_EVENT returns 0");
+    }
+    Check(kfd_free_calls.load() == 1, "unused signal BO freed on CREATE_EVENT failure");
+    fail_kfd_create_event = false;
+    ::close(fake_drm);
   }
+
   gem.reset();
+
+  // In a DeferVaSync scope the binds do not wait, under the lock or after it;
+  // who takes the point waits once, and only then are the old translations
+  // marked stale, before anybody sees the point as landed.
+  {
+    auto g = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
+    Libs::Graphics::NativeGpu::GemBackingMappingTest::SetNet(
+        *g, base, 0x8000);
+    auto map = [&](uint64_t at) {
+      return g->MapView(base + at, 0x2000, at, PROT_READ | PROT_WRITE) &&
+             g->BindView(base + at, 0x2000, at);
+    };
+    fence_calls = 0;
+    const auto changes = g->VaChanges();
+    uint64_t point = 0;
+    {
+      GemBacking::DeferVaSync defer(g.get());
+      Check(map(0) && map(0x4000), "binds in a deferred scope");
+      {
+        GemBacking::DeferVaSync nested(g.get());
+        Check(map(0x2000) && nested.Take() == 0, "a nested scope keeps it");
+      }
+      point = defer.Take();
+    }
+    Check(point != 0 && fence_calls == 0, "no fence wait in the scope");
+    Check(g->IsGpuWritable(base + 0x4000), "published as bound");
+    Check(g->VaChanges() == changes && !g->VaLanded(point),
+          "not stale and not landed before the wait");
+    Check(g->WaitVaUpdates(50, point - 1) && fence_calls == 1 &&
+              !g->VaLanded(point),
+          "a wait for an earlier point");
+    const auto early = g->VaChanges();
+    Check(g->WaitVaUpdates(50, point) && fence_calls == 2 &&
+              g->VaLanded(point) && g->VaChanges() > early,
+          "one wait lands them all and marks the translations stale");
+    Check(g->WaitVaUpdates(50, point) && fence_calls == 2,
+          "a landed point needs no ioctl");
+    {
+      GemBacking::DeferVaSync defer(g.get());
+      Check(g->UnbindView(base, 0x2000) && map(0), "bind again");
+    }
+    Check(fence_calls == 3, "a scope left without Take waits once");
+    const auto before = g->VaChanges();
+    Check(g->UnbindView(base, 0x2000) && map(0) && fence_calls == 4 &&
+              g->VaChanges() > before,
+          "outside a scope each bind waits");
+  }
   ::munmap(reservation, 0x8000);
-
-  // ListedHandlesGen() tracks mutations to the BO set returned by CreatedHandles()
-  // lock-free: external DRM userptrs, non-always_valid blocks, and carves bump it
-  // (including across count-preserving partial unbinds / replacements), while
-  // always_valid block promotions and demotions do not.
-  {
-    using Libs::Graphics::NativeGpu::GemBackingMappingTest;
-    auto gem_handles = GemBackingMappingTest::Make();
-    void *ext_res = ::mmap(nullptr, 0x6000, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Check(ext_res != MAP_FAILED, "reserve external test range");
-    const auto ext_base = reinterpret_cast<uint64_t>(ext_res);
-
-    uint64_t listed_gen = gem_handles->ListedHandlesGen();
-    const size_t base_count = gem_handles->CreatedHandles().size();
-    Check(gem_handles->BindExternal(ext_base, 0x4000, true),
-          "BindExternal DRM userptr");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "BindExternal increments ListedHandlesGen");
-    Check(gem_handles->CreatedHandles().size() == base_count + 1,
-          "BindExternal adds one listed handle");
-
-    // Partial tail unbind closes the old handle and re-registers a single tail
-    // handle, keeping CreatedHandles().size() equal (ABA) while changing the handle.
-    listed_gen = gem_handles->ListedHandlesGen();
-    const size_t count_before_aba = gem_handles->CreatedHandles().size();
-    Check(gem_handles->UnbindExternal(ext_base, 0x1000),
-          "partial UnbindExternal leaving one tail");
-    Check(gem_handles->CreatedHandles().size() == count_before_aba,
-          "partial UnbindExternal keeps handle count unchanged (ABA)");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "partial UnbindExternal increments ListedHandlesGen despite equal count");
-
-    // Full replacement of the surviving range also preserves handle count (ABA).
-    listed_gen = gem_handles->ListedHandlesGen();
-    Check(gem_handles->BindExternal(ext_base + 0x1000, 0x3000, false),
-          "replacement BindExternal over surviving range");
-    Check(gem_handles->CreatedHandles().size() == count_before_aba,
-          "replacement BindExternal keeps handle count unchanged (ABA)");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "replacement BindExternal increments ListedHandlesGen despite equal count");
-
-    // Middle partial unbind splits into two tails.
-    listed_gen = gem_handles->ListedHandlesGen();
-    Check(gem_handles->UnbindExternal(ext_base + 0x2000, 0x1000),
-          "middle partial UnbindExternal");
-    Check(gem_handles->CreatedHandles().size() == count_before_aba + 1,
-          "middle UnbindExternal splits into two listed handles");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "middle UnbindExternal increments ListedHandlesGen");
-
-    listed_gen = gem_handles->ListedHandlesGen();
-    Check(gem_handles->UnbindExternal(ext_base, 0x6000),
-          "cleanup UnbindExternal");
-    Check(gem_handles->CreatedHandles().size() == base_count,
-          "cleanup UnbindExternal restores handle count");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "cleanup UnbindExternal increments ListedHandlesGen");
-
-    // Always-valid block toggle (promotion + DemoteBlockIfUnused + DemoteBlockUnlocked)
-    // must NOT bump ListedHandlesGen(); non-always-valid block and carve MUST.
-    Check(GemBacking::AlwaysValidWanted(), "AlwaysValidWanted must be enabled");
-    listed_gen = gem_handles->ListedHandlesGen();
-    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, false),
-          "promote always_valid block");
-    Check(gem_handles->IsBlockResident(0), "block 0 resident after promotion");
-    Check(gem_handles->ListedHandlesGen() == listed_gen,
-          "always_valid promotion must not bump ListedHandlesGen");
-    Check(gem_handles->DemoteBlockIfUnused(0),
-          "DemoteBlockIfUnused on always_valid block");
-    Check(!gem_handles->IsBlockResident(0), "block 0 demoted");
-    Check(gem_handles->ListedHandlesGen() == listed_gen,
-          "DemoteBlockIfUnused must not bump ListedHandlesGen");
-
-    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, false),
-          "re-promote always_valid block");
-    Check(gem_handles->ListedHandlesGen() == listed_gen,
-          "re-promotion of always_valid block leaves ListedHandlesGen unchanged");
-    Check(GemBackingMappingTest::DemoteBlock(*gem_handles, 0),
-          "DemoteBlockUnlocked on always_valid block");
-    Check(gem_handles->ListedHandlesGen() == listed_gen,
-          "DemoteBlockUnlocked of always_valid block leaves ListedHandlesGen unchanged");
-
-    // Fresh non-always_valid promotion and demotion bump ListedHandlesGen.
-    listed_gen = gem_handles->ListedHandlesGen();
-    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, true),
-          "promote non-always_valid block");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "non-always_valid promotion bumps ListedHandlesGen");
-    listed_gen = gem_handles->ListedHandlesGen();
-    Check(GemBackingMappingTest::DemoteBlock(*gem_handles, 0),
-          "demote non-always_valid block");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "non-always_valid demotion bumps ListedHandlesGen");
-
-    // Exportable move of a resident always_valid block bumps ListedHandlesGen.
-    listed_gen = gem_handles->ListedHandlesGen();
-    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, false),
-          "promote always_valid block before export move");
-    Check(gem_handles->ListedHandlesGen() == listed_gen,
-          "always_valid promotion leaves ListedHandlesGen unchanged");
-    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, true),
-          "move always_valid block to exportable");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "exportable move of always_valid block bumps ListedHandlesGen");
-    listed_gen = gem_handles->ListedHandlesGen();
-    Check(GemBackingMappingTest::DemoteBlock(*gem_handles, 0),
-          "demote exported block before carve");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "demote exported block bumps ListedHandlesGen");
-
-    // CarveGuestRange bumps ListedHandlesGen.
-    Check(gem_handles->MapView(ext_base, 0x2000, 0, PROT_READ | PROT_WRITE),
-          "MapView for CarveGuestRange");
-    Check(GemBackingMappingTest::PromoteBlock(*gem_handles, 0, false),
-          "promote block before carve");
-    listed_gen = gem_handles->ListedHandlesGen();
-    GemBacking::CarveInfo carve{};
-    Check(gem_handles->CarveGuestRange(ext_base, 0x2000, &carve),
-          "CarveGuestRange");
-    Check(gem_handles->ListedHandlesGen() > listed_gen,
-          "CarveGuestRange bumps ListedHandlesGen");
-
-    gem_handles.reset();
-    ::munmap(ext_res, 0x6000);
-  }
-
-  // LiveVmFlush() permanently latches off on -EOPNOTSUPP while leaving
-  // transient -ETIMEDOUT retries unlatched.
-  {
-    using Libs::Graphics::NativeGpu::GemBackingMappingTest;
-
-    auto gem_eopnot = GemBackingMappingTest::Make();
-    vm_flush_calls = 0;
-    vm_flush_errno = EOPNOTSUPP;
-    Check(gem_eopnot->LiveVmFlush(8) == -EOPNOTSUPP,
-          "LiveVmFlush returns -EOPNOTSUPP");
-    Check(vm_flush_calls == 1, "first EOPNOTSUPP invokes ioctl once");
-    Check(gem_eopnot->LiveVmFlushState() == -1,
-          "EOPNOTSUPP sets LiveVmFlushState to -1");
-    Check(gem_eopnot->LiveVmFlush(8) == -EOPNOTSUPP,
-          "second LiveVmFlush returns latched -EOPNOTSUPP");
-    Check(vm_flush_calls == 1,
-          "latched LiveVmFlush does not invoke ioctl again");
-
-    auto gem_timeout = GemBackingMappingTest::Make();
-    vm_flush_calls = 0;
-    vm_flush_errno = ETIMEDOUT;
-    Check(gem_timeout->LiveVmFlush(8) == -ETIMEDOUT,
-          "LiveVmFlush returns -ETIMEDOUT");
-    Check(vm_flush_calls == 1, "first ETIMEDOUT invokes ioctl");
-    Check(gem_timeout->LiveVmFlushState() == 0,
-          "ETIMEDOUT keeps LiveVmFlushState at 0");
-    Check(gem_timeout->LiveVmFlush(8) == -ETIMEDOUT,
-          "second LiveVmFlush returns -ETIMEDOUT");
-    Check(vm_flush_calls == 2,
-          "second LiveVmFlush after ETIMEDOUT still invokes ioctl");
-    Check(gem_timeout->LiveVmFlushState() == 0,
-          "second ETIMEDOUT keeps LiveVmFlushState at 0");
-
-    // After a successful probe (state == 1), transient -EINVAL stays unlatched
-    // while -EOPNOTSUPP permanently latches off.
-    vm_flush_errno = 0;
-    Check(gem_timeout->LiveVmFlush(8) == 0, "LiveVmFlush succeeds");
-    Check(gem_timeout->LiveVmFlushState() == 1,
-          "successful LiveVmFlush sets state to 1");
-    Check(vm_flush_calls == 3, "successful LiveVmFlush incremented calls");
-    vm_flush_errno = EINVAL;
-    Check(gem_timeout->LiveVmFlush(8) == -EINVAL,
-          "EINVAL after state==1 returns -EINVAL");
-    Check(gem_timeout->LiveVmFlushState() == 1,
-          "EINVAL after state==1 keeps state at 1");
-    Check(vm_flush_calls == 4, "EINVAL after state==1 invoked ioctl");
-    vm_flush_errno = EOPNOTSUPP;
-    Check(gem_timeout->LiveVmFlush(8) == -EOPNOTSUPP,
-          "EOPNOTSUPP after state==1 returns -EOPNOTSUPP");
-    Check(gem_timeout->LiveVmFlushState() == -1,
-          "EOPNOTSUPP after state==1 latches state to -1");
-    Check(vm_flush_calls == 5, "EOPNOTSUPP after state==1 invoked ioctl once");
-    Check(gem_timeout->LiveVmFlush(8) == -EOPNOTSUPP,
-          "latched LiveVmFlush after state==1 returns -EOPNOTSUPP");
-    Check(vm_flush_calls == 5,
-          "latched LiveVmFlush after state==1 skips ioctl");
-    vm_flush_errno = 0;
-  }
-
-  std::puts("NativeGpuMappingSyncTests: passed (mock DRM; no GPU used)");
+  std::puts("NativeGpuMappingSyncTests: passed (mock DRM/KFD; no GPU used)");
 }
