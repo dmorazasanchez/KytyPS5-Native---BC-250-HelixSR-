@@ -1254,6 +1254,21 @@ if [[ "$content_title" == PPSA38500 && -n "$archive_game" && ( "$selected" == "$
     printf '[PPSA38500] VRR pacing=%s tiled=%s DCC=%s FG reconstruction=%s\n' \
         "${KYTY_VRR:-auto}" "${KYTY_PRESENT_TILED_IMPORT:-0}" "${KYTY_PRESENT_DCC_IMPORT:-0}" "${KYTY_FRAMEGEN_RECONSTRUCT:-0}" >&2
 fi
+# KYTYPS5_MASTAG_FLAGS=1 (opt-in, PPSA38500 on the native GTA core): run MastaG's own GTA VI tuning. His
+# title-defaults env (beta/title-defaults/PPSA38500.json, env + env_16cpu) is already exported above; this also drops
+# the extra memory, PM4, audio and archive switches our launcher adds, so they fall back to the core's defaults as
+# under his kytyps5-run (his Decky flag catalog lists AMM_DEMOTE, AMM_RESIDENT_PACK, AMM_VA_BATCH, ACM_ASYNC,
+# PACK_RESTORE and REGISTER_ONCE as Off). Unsetting KYTY_NATIVE_GPU_KERNEL_PRT_REMAINDER lets the core use the
+# kernel's clipped PRT remainders (bc250_prt_remainder) instead of PRT pre-splits, as his launcher does. Presenter,
+# frame generation, PSSR and Helix settings stay ours.
+if [[ "${KYTYPS5_MASTAG_FLAGS:-0}" == 1 && "$content_title" == PPSA38500 && "$selected" == "$gta_binary" ]]; then
+    unset KYTY_AMM_DEMOTE KYTY_AMM_RESIDENT_PACK KYTY_AMM_VA_BATCH KYTY_AMM_UNBIND_BATCH KYTY_AMM_APR_ORDER \
+          KYTY_ACM_ASYNC KYTY_ACM_TWO_LEVEL KYTY_ACM_STATS \
+          KYTY_NATIVE_GPU_PACK_RESTORE KYTY_NATIVE_GPU_REGISTER_ONCE KYTY_NATIVE_GPU_KERNEL_PRT_REMAINDER \
+          KYTY_NATIVE_GPU_GARLIC KYTY_PM4_FLAT_REUSE \
+          KYTY_ZAR_FADVISE KYTY_ZAR_DONTNEED KYTY_APR_ARCHIVE_COPY_ONCE KYTY_APR_LOOKAHEAD
+    echo "[Kyty launcher] MastaG flags: his PPSA38500 tuning only (our extra AMM/PM4/ACM/ZAR switches dropped, kernel PRT remainder $(cat /sys/module/amdgpu/parameters/bc250_prt_remainder 2>/dev/null || echo n/a))" >&2
+fi
 # Report the delivered settings for launcher diagnostics. Driver activation is logged by the core.
 while IFS= read -r name; do
     case "$name" in
