@@ -1,4 +1,5 @@
 #include "common/abi.h"
+#include "common/aprArchiveCache.h"
 #include "common/archive.h"
 #include "common/assert.h"
 #include "common/file.h"
@@ -1723,7 +1724,10 @@ private:
 
 	// Under m_mutex: issues the reads at the cursor that may go, as pieces. False when the read at the cursor waits
 	// (the pending limits, an overlap) or failed.
-	bool IssueReads(Submission& s, std::deque<Piece>& pieces, bool* waiting) {
+	// Only read-only tails or terminal counter/event completions may be passed; address writes, waits, maps and
+	// failures remain barriers. Aggregate pending work is bounded across lookahead submissions.
+	bool IssueReads(Submission& s, std::deque<Piece>& pieces, bool* waiting,
+	                const std::deque<Submission>* q = nullptr, size_t before = 0) {
 		while (s.cursor < s.commands.size() && IsRead(s, s.cursor)) {
 			const auto& r = Read(s, s.cursor);
 			if (s.in_flight.size() >= kMaxPendingReads || (s.pending_bytes != 0 && s.pending_bytes + r.size > kMaxPendingBytes)) {
@@ -1734,9 +1738,31 @@ private:
 				*waiting = true;
 				return false;
 			}
-			for (size_t k: s.in_flight) {
-				const auto& o = Read(s, k);
-				if (r.size != 0 && o.size != 0 && r.destination < o.destination + o.size && o.destination < r.destination + r.size) {
+			const auto overlaps = [&](const Submission& other) {
+				for (size_t k: other.in_flight) {
+					const auto& o = Read(other, k);
+					if (r.size != 0 && o.size != 0 && r.destination < o.destination + o.size &&
+					    o.destination < r.destination + r.size) {
+						return true;
+					}
+				}
+				return false;
+			};
+			if (overlaps(s)) {
+				return false;
+			}
+			if (q != nullptr) {
+				size_t   total_reads = s.in_flight.size();
+				uint64_t total_bytes = s.pending_bytes;
+				for (size_t j = 0; j < before; ++j) {
+					if (overlaps((*q)[j])) {
+						return false;
+					}
+					total_reads += (*q)[j].in_flight.size();
+					total_bytes += (*q)[j].pending_bytes;
+				}
+				if (total_reads >= 128 ||
+				    (total_bytes != 0 && (r.size > (128ull << 20u) || total_bytes > (128ull << 20u) - r.size))) {
 					return false;
 				}
 			}
@@ -1770,10 +1796,81 @@ private:
 				at = next;
 			}
 			s.in_flight.push_back(s.cursor);
+			if (q != nullptr) {
+				static std::atomic<uint64_t> issued {0};
+				static const bool            profile = [] {
+					const char* v = std::getenv("KYTY_LOG_APR_IO");
+					return v != nullptr && v[0] == '1';
+				}();
+				if (profile) {
+					const auto n = issued.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (n == 1 || n % 1024 == 0) {
+						std::fprintf(stderr, "APR lookahead: %llu reads issued ahead\n",
+						             static_cast<unsigned long long>(n));
+					}
+				}
+			}
 			s.pending_bytes += r.size;
 			s.cursor++;
 		}
 		return true;
+	}
+
+	// KYTY_APR_LOOKAHEAD: 0 = off; 2 (default) = conservative cross-submission lookahead across up to
+	// 4 following submissions past counter/event tails; 3 = also look past already-satisfied waits.
+	static int LookaheadMode() {
+		static const int mode = [] {
+			const char* v = std::getenv("KYTY_APR_LOOKAHEAD");
+			int         m = 2; // conservative mode 2 default on
+			if (v != nullptr && v[0] != '\0') {
+				if (std::strcmp(v, "0") == 0) {
+					m = 0;
+				} else if (std::strcmp(v, "3") == 0) {
+					m = 3;
+				} else if (std::strcmp(v, "2") == 0) {
+					m = 2;
+				} else if (std::strcmp(v, "1") == 0) {
+					m = 0;
+				}
+			}
+			std::fprintf(stderr, "APR lookahead: mode=%d (%s)\n", m,
+			             m == 0 ? "disabled" : (m == 3 ? "cross-submission + satisfied waits" : "conservative cross-submission"));
+			return m;
+		}();
+		return mode;
+	}
+
+	static bool SafeTail(const Submission& s, int mode) {
+		if (s.busy || s.error_index != kNone) {
+			return false;
+		}
+		for (size_t i = s.cursor; i < s.commands.size(); ++i) {
+			const auto& d = s.commands[i].data;
+			if (std::holds_alternative<CommandBufferState::WriteCounterCommand>(d) ||
+			    std::holds_alternative<CommandBufferState::KernelEventCommand>(d)) {
+				continue;
+			}
+			if (mode >= 3) {
+				if (const auto* w = std::get_if<CommandBufferState::WaitCommand>(&d); w != nullptr && IsWaitSatisfied(*w)) {
+					continue;
+				}
+			}
+			return false;
+		}
+		return true;
+	}
+
+	void IssueAhead(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
+		const int mode = LookaheadMode();
+		if (mode < 2) {
+			return;
+		}
+		for (size_t k = 1; k < q.size() && k <= 4; ++k) {
+			if (!SafeTail(q[k - 1], mode) || q[k].busy || q[k].error_index != kNone) {
+				return;
+			}
+			IssueReads(q[k], pieces, waiting, &q, k);
+		}
 	}
 
 	// Under m_mutex: moves the priority's submissions on as far as they go without a worker; returns the submission
@@ -1789,6 +1886,9 @@ private:
 				IssueReads(s, pieces, waiting);
 			}
 			if (!s.in_flight.empty()) {
+				if (!m_mapper && s.error_index == kNone) {
+					IssueAhead(q, pieces, waiting);
+				}
 				return nullptr; // a barrier, the end or a failure waits for the reads before it
 			}
 			if (Ended(s) && !s.landed && !MapsLanded(g_maps_made.load(std::memory_order_acquire))) {
@@ -2346,45 +2446,93 @@ static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& ho
 	(void)file_id;
 #endif
 
-	Common::File file;
-	if (!file.Open(host_path, Common::File::Mode::Read)) {
+	const bool archive = Common::IsArchivePath(host_path);
+	// Worker-local archive handle cache keeps immutable ZArchiveReader instances and their 4 MiB
+	// block caches alive across APR pieces without sharing file cursors between workers.
+	static const bool cache_on = [] {
+		const char* v = std::getenv("KYTY_APR_ARCHIVE_CACHE");
+		return v == nullptr || v[0] != '0';
+	}();
+	static const bool copy_once = [] {
+		const char* v = std::getenv("KYTY_APR_ARCHIVE_COPY_ONCE");
+		return v == nullptr || v[0] != '0';
+	}();
+	Common::File  owned_file;
+	Common::File* file = nullptr;
+	if (archive && cache_on) {
+		static thread_local Common::AprArchiveCache archive_cache;
+		file = archive_cache.Get(file_id, host_path);
+	} else if (owned_file.Open(host_path, Common::File::Mode::Read)) {
+		file = &owned_file;
+	}
+	if (file == nullptr) {
 		LOGF("\tAPR read missing host file: %s\n", Common::PathToString(host_path).c_str());
 		return LibKernel::KERNEL_ERROR_ENOENT;
 	}
-	const auto file_size = file.Size();
+	struct CloseOwned {
+		Common::File* f = nullptr;
+		~CloseOwned() {
+			if (f != nullptr) {
+				f->Close();
+			}
+		}
+	} close_owned {file == &owned_file ? &owned_file : nullptr};
+
+	const auto file_size = file->Size();
 	if (file_offset >= file_size) {
-		file.Close();
 		return OK;
 	}
-	if (!file.Seek(file_offset)) {
-		file.Close();
+	if (!file->Seek(file_offset)) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
 	const auto readable = std::min<uint64_t>(size, file_size - file_offset);
 	if (readable == 0) {
-		file.Close();
 		return OK;
 	}
 
+	// ArchiveFile::Read already decompresses into its host TLS buffer before copying to the target,
+	// so passing the target (or its permanent backing alias) directly eliminates the redundant outer copy.
+	const bool single_copy = archive && copy_once;
 	static thread_local std::vector<uint8_t> buffer;
 	const auto buffer_size = static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));
-	if (buffer.size() < buffer_size) {
+	if (!single_copy && buffer.size() < buffer_size) {
 		buffer.resize(buffer_size);
 	}
 	while (*bytes_read < readable) {
-		const auto request =
-		    static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), readable - *bytes_read));
+		const uint64_t to   = destination + *bytes_read;
+		const uint64_t left = readable - *bytes_read;
+		uint64_t       run  = 0;
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+		void* host = AprAlias() ? LibKernel::Memory::BeginDeviceWrite(to, left, &run) : nullptr;
+#else
+		void* host = nullptr;
+		(void)run;
+#endif
+		const uint64_t max_chunk =
+		    host != nullptr ? std::min<uint64_t>(run, APR_HOST_READ_CHUNK_SIZE) : APR_HOST_READ_CHUNK_SIZE;
+		const auto request = static_cast<uint32_t>(
+		    std::min<uint64_t>(single_copy ? max_chunk : std::min<uint64_t>(buffer.size(), max_chunk), left));
 		uint32_t read = 0;
-		file.Read(buffer.data(), request, &read);
+		if (single_copy) {
+			file->Read(host != nullptr ? host : reinterpret_cast<void*>(to), request, &read);
+		} else {
+			file->Read(buffer.data(), request, &read);
+			if (read > 0) {
+				std::memcpy(host != nullptr ? host : reinterpret_cast<void*>(to), buffer.data(), read);
+			}
+		}
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+		if (read > 0 && host != nullptr) {
+			LibKernel::Memory::EndDeviceWrite(to, read);
+		}
+#endif
 		if (read == 0) {
 			break;
 		}
-		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), read);
 		*bytes_read += read;
 	}
 
-	file.Close();
 	return OK;
 }
 

@@ -10627,6 +10627,20 @@ bool TiledImportCarveWanted() {
 	return on;
 }
 
+// KYTY_PRESENT_IMPORT_GTT=1 (read once; off by default; exactly "1"): the carves made for the presenter's imports
+// (KYTY_PRESENT_TILED_IMPORT, KYTY_PRESENT_DCC_IMPORT / _COMPARE) are GTT buffers instead of VRAM ones.
+static bool ImportCarveGtt() {
+	static const bool on = [] {
+		const char* v  = std::getenv("KYTY_PRESENT_IMPORT_GTT");
+		const bool  ok = v != nullptr && v[0] == '1' && v[1] == '\0';
+		if (ok) {
+			std::fprintf(stderr, "presenter: KYTY_PRESENT_IMPORT_GTT=1: import carves are made in GTT\n");
+		}
+		return ok;
+	}();
+	return on;
+}
+
 // A display buffer that direct presentation did not carve, carved for the presenter's tiled import: the same VRAM
 // buffer of its own as a scan-out carve (GemBacking::CarveGuestRange), whose dma-buf ShadowDmabufPieces then gives
 // as one piece. Called at registration, before the title first renders to it. Idempotent.
@@ -10640,7 +10654,7 @@ bool ShadowCarveForTiledImport(uint64_t addr, uint64_t size) {
 		return false;
 	}
 	GemBacking::CarveInfo info;
-	return gem->CarveGuestRange(addr, size, &info);
+	return gem->CarveGuestRange(addr, size, &info, ImportCarveGtt());
 #else
 	(void)addr;
 	(void)size;

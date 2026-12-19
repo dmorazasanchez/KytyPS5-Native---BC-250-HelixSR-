@@ -92,12 +92,45 @@ public:
 	// Allocates a context and the IB buffer on `drm_fd`. Returns nullptr on failure. With `gem` and
 	// KYTY_NATIVE_GPU_KFD_QUEUES=1 the IB buffer is a KFD buffer, so KFD queues can run IBs from it too.
 	static NativeSubmitter* Create(int drm_fd, GemBacking* gem = nullptr) {
+		// KYTY_NATIVE_GPU_CTX_PRIORITY=low (superkeka #62, txjc): the title's submissions at the DRM scheduler's low
+		// priority, so a Vulkan present copy or the compositor's frame (normal, high) queued on the same gfx ring goes
+		// first at every job boundary (7.3's drm_sched weighs a low entity's GPU time 8x a normal one's). The hardware
+		// queue stays the normal one (amdgpu_ctx_get_hw_prio), and with it linux-cachyos-bc250 0023's second gfx ring.
+		// =very_low or normal; preserve our previous low default.
+		int32_t     prio      = AMDGPU_CTX_PRIORITY_LOW;
+		const char* prio_name = "low";
+		if (const char* v = std::getenv("KYTY_NATIVE_GPU_CTX_PRIORITY"); v != nullptr) {
+			if (std::strcmp(v, "low") == 0) {
+				prio      = AMDGPU_CTX_PRIORITY_LOW;
+				prio_name = "low";
+			} else if (std::strcmp(v, "very_low") == 0) {
+				prio      = AMDGPU_CTX_PRIORITY_VERY_LOW;
+				prio_name = "very_low";
+			} else {
+				prio      = AMDGPU_CTX_PRIORITY_NORMAL;
+				prio_name = "normal";
+			}
+		}
 		union drm_amdgpu_ctx ctx;
 		std::memset(&ctx, 0, sizeof(ctx));
-		ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
-		if (Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx) != 0) {
-			std::fprintf(stderr, "NativeSubmitter: context alloc failed: %s\n", std::strerror(errno));
+		ctx.in.op       = AMDGPU_CTX_OP_ALLOC_CTX;
+		ctx.in.priority = prio;
+		int r           = Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx);
+		if (r != 0 && prio != AMDGPU_CTX_PRIORITY_NORMAL) {
+			std::fprintf(stderr, "NativeSubmitter: %s context priority refused (%s), normal instead\n", prio_name,
+			             std::strerror(-r));
+			std::memset(&ctx, 0, sizeof(ctx));
+			ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
+			prio_name = "normal";
+			r         = Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx);
+		}
+		if (r != 0) {
+			std::fprintf(stderr, "NativeSubmitter: context alloc failed: %s\n", std::strerror(-r));
 			return nullptr;
+		}
+		if (std::strcmp(prio_name, "normal") != 0) {
+			std::fprintf(stderr, "NativeSubmitter: the title's GPU context at %s priority (KYTY_NATIVE_GPU_CTX_PRIORITY)\n",
+			             prio_name);
 		}
 
 		auto* self     = new NativeSubmitter();
