@@ -298,7 +298,7 @@ static int RunVulkan(int conn, const Layout& lay, const std::string& vk_dll_path
 	VkImageCreateInfo     img_cis[kRegions] {};
 	NVSDK_NGX_Resource_VK ngx_res[kRegions] {};
 	int                   fds[kRegions] {-1, -1, -1, -1, -1, -1};
-	LayoutReply           rep {kLayoutMagic, 0, {}};
+	LayoutReply           rep {kLayoutMagic, 0, {}, kRunsMagic, kRunsVulkan, {}};
 	for (uint32_t i = 0; i < kRegions; i++) {
 		const VkFormat vf = Gfx10ToVk(lay.r[i].format);
 		if (vf == VK_FORMAT_UNDEFINED) return 8;

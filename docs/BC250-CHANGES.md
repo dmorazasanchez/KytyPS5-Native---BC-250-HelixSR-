@@ -55,6 +55,7 @@ Switches are environment variables (env file `~/.config/KytyPS5-Native/env/<titl
 | Frame generation: a shadow that stays on screen over moving ground (the player's or a vehicle's own) is no longer dragged with the ground's vectors: where the sources disagree and the unmoved pixel agrees better, the current frame | `KYTY_FRAMEGEN_LOCAL=0` turns it off; `strength,lo,hi` tunes it (default `1,0.10,0.30`) |
 | Frame generation: the edge of something that stays on screen in front of fast ground (the player on a motorbike) is no longer dragged along as a copy | `KYTY_FRAMEGEN_PG=0` turns it off |
 | Frame generation: a steadier shadow mask for the fix above, so fine detail (skyscraper windows) flickers less and shadows get no bright specks | `KYTY_FRAMEGEN_STEADY=0` turns it off |
+| Frame generation (FSR 3, fixed 2x): optical flow can read the frame itself at its half-size grid (bilinear, as the copy's blit) instead of a half-size copy made every frame; the FidelityFX Vulkan backend batches its barriers, drops end-of-frame transitions and discards it did not need, and keeps the views of Kyty's depth, motion and HUD-less images (David, a49d9386c and 57616c144) | `KYTY_FRAMEGEN_FLOW_DIRECT=0` turns the first off (on by default); the backend part has no switch |
 
 ## Patches and menus
 

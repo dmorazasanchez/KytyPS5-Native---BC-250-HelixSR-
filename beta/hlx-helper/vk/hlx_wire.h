@@ -44,11 +44,16 @@ struct Layout {
 	WireRegion r[kRegions];
 	uint32_t   flags, pad;
 };
+// Ends with what serves the frames (Kyty's hlxWire.h WireLayoutReply, gaps.md G50).
+constexpr uint32_t kRunsMagic = 0x3152484bu, kRunsVulkan = 2;
 struct LayoutReply {
 	uint32_t magic;
 	int32_t  status;
 	uint64_t size[kRegions];
+	uint32_t runs_magic, runs;
+	char     why[96];
 };
+static_assert(sizeof(LayoutReply) == 160, "Kyty's WireLayoutReply");
 struct Frame {
 	uint32_t magic, reset;
 	uint64_t id;

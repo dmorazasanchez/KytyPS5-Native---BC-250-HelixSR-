@@ -1,5 +1,8 @@
 {
-  "env": {
-    "KYTY_NATIVE_GPU_DISPLAY_COPY": "1"
+  "resolution": {
+    "output_game": [
+      2160,
+      1080
+    ]
   }
 }

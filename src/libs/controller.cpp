@@ -19,6 +19,7 @@
 #include "libs/padData.h"
 #include "libs/padProfiles.h"
 #include "libs/padPorts.h"
+#include "loader/padGlyphs.h"
 
 #include <algorithm>
 #include <array>
@@ -1622,10 +1623,32 @@ int GetActiveControllerIdForUser(int user_id) {
 // its USB or dongle ids: SteamGrip::Supported) keeps both: its grips play the vibration port's haptics and,
 // with the grip speaker on, the pad speaker port, so answering the main output there would leave them silent.
 // Caller holds g_router_mutex.
+// KYTY_PAD_GLYPHS (loader/padGlyphs.h): the icon set a pad calls for. Valve's own pads show the Steam Controller set;
+// Steam's virtual gamepad (28de:11ff) stands for another pad and goes by its type. Any pad not PlayStation or Nintendo
+// shows the Xbox set (the layout of nearly every PC pad).
+static Loader::PadGlyphs::Pad GlyphsFor(uint16_t vendor, uint16_t product, SDL_GamepadType type) {
+	using P = Loader::PadGlyphs::Pad;
+	if (vendor == 0x28de && product != 0x11ff) {
+		return P::Steam;
+	}
+	switch (type) {
+		case SDL_GAMEPAD_TYPE_PS3:
+		case SDL_GAMEPAD_TYPE_PS4:
+		case SDL_GAMEPAD_TYPE_PS5: return P::Ps;
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return P::Switch;
+		default: return P::Xbox;
+	}
+}
+
 static void PublishPadPorts() {
 	const int id        = g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
 	bool      speaker   = false;
 	bool      vibration = false;
+	bool      glyphs    = false;
+	auto      glyph_pad = Loader::PadGlyphs::Pad::Ps;
 	if (id >= 0 && id != HOST_INPUT_CONTROLLER_ID) {
 		SDL_LockJoysticks();
 		auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
@@ -1634,8 +1657,13 @@ static void PublishPadPorts() {
 			// A DualShock 4 is the pad whose Bluetooth input stopped when a title fed both ports.
 			vibration = type != SDL_GAMEPAD_TYPE_PS4;
 			speaker   = type == SDL_GAMEPAD_TYPE_PS5;
+			glyph_pad = GlyphsFor(SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad), type);
+			glyphs    = true;
 		}
 		SDL_UnlockJoysticks();
+		if (glyphs) {
+			Loader::PadGlyphs::ActivePad(glyph_pad); // keyboard: the set stays
+		}
 		// Asked outside the joystick lock: SDL_GetGamepad*ForID takes it itself.
 		if (SteamGrip::Supported(id)) {
 			speaker   = true;

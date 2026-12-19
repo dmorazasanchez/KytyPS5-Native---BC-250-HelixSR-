@@ -166,6 +166,11 @@ double GetTimeMs() {
 }
 } // namespace Loader::Timer
 
+// No controller-glyph switch here (padGlyphsRuntime.cpp is not linked); the pad change is only noted.
+namespace Loader::PadGlyphs {
+void ActivePad(Pad) {}
+} // namespace Loader::PadGlyphs
+
 namespace {
 using namespace Libs::Controller;
 

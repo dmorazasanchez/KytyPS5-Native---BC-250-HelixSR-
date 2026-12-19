@@ -4539,6 +4539,28 @@ int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outp
 	return OK;
 }
 
+uint64_t ReleaseUnusedDirectBacking(uint64_t offset, uint64_t len) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	auto* gem = GetGemBacking();
+	if (gem == nullptr || len == 0) {
+		return 0;
+	}
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	const uint64_t                        bs       = Libs::Graphics::NativeGpu::GemBacking::BlockSize();
+	uint64_t                              released = 0;
+	for (uint64_t i = (offset + bs - 1) / bs; (i + 1) * bs <= offset + len; ++i) {
+		if (gem->IsBlockResident(i) && gem->DemoteBlockIfUnused(i)) {
+			released += bs;
+		}
+	}
+	return released;
+#else
+	(void)offset;
+	(void)len;
+	return 0;
+#endif
+}
+
 DebugStats GetDebugStats() {
 	DebugStats stats;
 	stats.direct_total       = PhysicalMemory::Size();

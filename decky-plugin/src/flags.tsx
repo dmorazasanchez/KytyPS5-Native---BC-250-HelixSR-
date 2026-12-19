@@ -3,13 +3,31 @@
 // (env/<title id>); a value for every game to env-default. When a game has none, what it starts with
 // is its title defaults' value, else the one for every game, else Kyty's own: the first entry of each
 // list says which.
+//
+// A game's page names no other game (gaps.md G43): rows and values that act only on some titles carry a title gate
+// (main.py FLAG_TITLES, in "supports") and show only on those titles' pages; the page for every game shows them with
+// "Applies to: <titles>" in the description. The value that is the game's title default says so.
 import { ButtonItem, DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field, Tabs, useParams } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { Flags, getFlags, getGame, hlxSkipClear, setFlag, toast } from "./api";
 import { FLAG_TABS, Flag, Opt } from "./flagcatalog";
+import catalog from "./imageOptions.json"; // (its "titles": the names of the titles a gate lists)
 import { Screen, Scroll } from "./page";
 
 const labelOf = (flag: Flag, value: string) => flag.opts.find(([v]) => v === value)?.[1] ?? value;
+const supported = (flags: Flags, needs?: string) => !needs || flags.supports?.[needs] === true;
+// The page for every game: the titles a gate acts on, by name ("" for no gate).
+const titlesOf = (flags: Flags, needs?: string): string => {
+  const ids = (needs && flags.flag_titles?.[needs]) || [];
+  const names = ids.map((id) => catalog.titles.find((t) => t.title === id)?.name || id);
+  return names.filter((n, i) => names.indexOf(n) === i).join(", ");
+};
+function appliesTo(flag: Flag, flags: Flags): string {
+  const row = titlesOf(flags, flag.needs);
+  if (row) return ` Applies to: ${row}.`;
+  const values = flag.opts.filter(([, , needs]) => titlesOf(flags, needs)).map(([, label, needs]) => `${label}: ${titlesOf(flags, needs)}`);
+  return values.length ? ` Applies to: ${values.join("; ")}.` : "";
+}
 
 function inherited(flag: Flag, flags: Flags, game: boolean): string {
   const td = flags.title_defaults?.[flag.name];
@@ -35,7 +53,7 @@ function HlxSkipRows(props: { skip: NonNullable<Flags["hlx_skip"]>; reload: () =
       <Field
         label={skip.tiers.length ? `Shader sets left out: tier ${list(skip.tiers)}` : "Skip list without tier lines"}
         description={
-          "HLX FSR 4 leaves a shader set out once a game ended while it was being built, and runs a slower one (PPSA38500: tier 1 " +
+          "HLX FSR 4 leaves a shader set out once a game ended while it was being built, and runs a slower one (measured: tier 1 " +
           "takes 10.4 ms a frame, tier 0 5.0). For every game" +
           (skip.stale.length ? `. Tier ${list(skip.stale)} written under another vkd3d-proton than the one in use` : "")
         }
@@ -51,13 +69,19 @@ function Row(props: { flag: Flag; flags: Flags; titleId: string; disabled: boole
   const { flag, flags, titleId } = props;
   const game = !!titleId;
   const value = (game ? flags.game?.[flag.name] : flags.global[flag.name]) ?? "";
-  // A value set by hand in the file that is not offered here still shows.
-  const opts: Opt[] = value && !flag.opts.some(([v]) => v === value) ? [...flag.opts, [value, `${value} (set by hand)`]] : flag.opts;
+  // The values offered here (a title gate's only on its titles); one set by hand in the file that is not offered here
+  // still shows.
+  const offered = flag.opts.filter(([, , needs]) => supported(flags, needs));
+  const opts: Opt[] = value && !offered.some(([v]) => v === value) ? [...offered, [value, labelOf(flag, value) === value ? `${value} (set by hand)` : labelOf(flag, value)]] : offered;
+  const td = game ? flags.title_defaults?.[flag.name] : undefined;
   return (
     <DropdownItem
       label={flag.label}
-      description={`${flag.desc}. ${flag.name}`}
-      rgOptions={[{ data: "", label: inherited(flag, flags, game) }, ...opts.map(([data, label]) => ({ data, label }))]}
+      description={`${flag.desc}.${game ? "" : appliesTo(flag, flags)} ${flag.name}`}
+      rgOptions={[
+        { data: "", label: inherited(flag, flags, game) },
+        ...opts.map(([data, label]) => ({ data, label: data === td ? `${label} (this game's default)` : label })),
+      ]}
       selectedOption={value}
       disabled={props.disabled}
       onChange={(o) => props.change(flag.name, o.data || null)}
@@ -89,7 +113,9 @@ export function FlagsPage() {
   const game = !!titleId;
   const mine = game ? flags.game ?? {} : flags.global;
   const disabled = !game && !flags.global_supported;
-  const shown = (x: Flag) => !x.needs || flags.supports?.[x.needs] === true;
+  // A row whose values are all title-gated shows only where one of them is offered (or the file sets one).
+  const shown = (x: Flag) =>
+    supported(flags, x.needs) && (!x.opts.length || x.opts.some(([, , needs]) => supported(flags, needs)) || mine[x.name] !== undefined);
   const change = async (key: string, value: string | null) => {
     setFlags((f) => {
       if (!f) return f;

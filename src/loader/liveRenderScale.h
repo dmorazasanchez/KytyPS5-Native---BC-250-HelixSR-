@@ -18,6 +18,8 @@ float                         Scale();      // the last one asked for
 bool                          Busy();       // a reset asked for and not done yet
 std::pair<uint32_t, uint32_t> RenderSize(); // the title's render size now ({0, 0} when inactive)
 void                          Request(float scale); // [0.2, 1]; applied through the title's reset by Kyty's thread
+bool                          Pssr();               // on the base-console PSSR path (KYTY_PSSR_LIVE, on): the scale is
+                                                    // PssrUnlock's, the PSSR render method's load, 720p..1440p
 
 } // namespace Loader::LiveRenderScale
 

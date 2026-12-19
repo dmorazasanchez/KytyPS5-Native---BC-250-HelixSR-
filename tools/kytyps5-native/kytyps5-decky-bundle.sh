@@ -43,7 +43,7 @@ tmp=$(mktemp -d "$out/.bundle.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 b=$tmp/KytyPS5-Native
 mkdir -p "$b/dist"
-cp "$p/plugin.json" "$p/package.json" "$p/main.py" "$src/LICENSE" "$helper" "$b/"
+cp "$p/plugin.json" "$p/package.json" "$p/main.py" "$p/kytyps5_mako.py" "$src/LICENSE" "$helper" "$b/"
 cp "$p/dist/index.js" "$b/dist/"
 # The plugin compares RELEASE with GitHub's releases to offer its own update (main.py, _plugin_release).
 printf '%s\n' "$release" > "$b/RELEASE"

@@ -10,7 +10,6 @@ type Row = { key: string; label: string; desc: string; lo: number; hi: number; s
 
 const pct = (v: number) => `${v}%`;
 const ROWS: Row[] = [
-  { key: "KYTY_POSTFX_SHARPEN", label: "Sharpening (CAS)", desc: "AMD FidelityFX CAS sharpness", lo: 0, hi: 100, step: 10, neutral: 0, name: (v) => (v === 0 ? "Off" : pct(v)) },
   { key: "KYTY_POSTFX_DEBAND", label: "Debanding", desc: "Smooths colour bands in gradients", lo: 0, hi: 3, step: 1, neutral: 0, name: (v) => ["Off", "Low", "Medium", "High"][v] ?? String(v) },
   { key: "KYTY_POSTFX_SATURATION", label: "Saturation", desc: "100% leaves colours as they are", lo: 0, hi: 200, step: 10, neutral: 100, name: pct },
   { key: "KYTY_POSTFX_VIBRANCE", label: "Vibrance", desc: "Saturates the dull colours more than the strong ones; 0 leaves them", lo: -100, hi: 100, step: 10, neutral: 0, name: (v) => (v > 0 ? `+${v}` : String(v)) },

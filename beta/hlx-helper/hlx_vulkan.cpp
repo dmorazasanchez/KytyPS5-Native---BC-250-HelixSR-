@@ -53,6 +53,9 @@ namespace hlxvk {
 #include "vk/hlx_run_vulkan.inc"
 } // namespace hlxvk
 
+// Why the Vulkan route asked for was not taken: sent to Kyty in the layout reply (hlx_server.cpp, gaps.md G50).
+char g_hlx_vk_why[96] = "";
+
 // Returns -1 when the Vulkan route is not taken (the caller continues on D3D12), else the helper's exit code.
 int HlxVulkanTry(int conn, const void* layout, size_t layout_size, const char* dlss_path, const char* dlss_appdata) {
 	const char* backend = getenv("KYTYPS5_HLX_BACKEND"); // survives a launcher's KYTY_* scrub
@@ -61,19 +64,24 @@ int HlxVulkanTry(int conn, const void* layout, size_t layout_size, const char* d
 	const char* upscaler = getenv("KYTY_UPSCALER");
 	if (upscaler == nullptr || strcmp(upscaler, "hlx_dlss_e") != 0) {
 		printf("HLX_SERVER backend=vulkan is for HLX DLSS only (KYTY_UPSCALER=%s): D3D12\n", upscaler ? upscaler : "");
+		snprintf(g_hlx_vk_why, sizeof(g_hlx_vk_why), "the Vulkan route is for HLX DLSS only");
 		return -1;
 	}
 	if (layout_size != sizeof(hlxvk::Layout) || dlss_path == nullptr) {
 		printf("HLX_SERVER backend=vulkan: %s: D3D12\n", dlss_path == nullptr ? "no helixsr.dll" : "layout size differs");
+		snprintf(g_hlx_vk_why, sizeof(g_hlx_vk_why), "%s", dlss_path == nullptr ? "no helixsr.dll" : "Kyty's layout differs from the helper's");
 		return -1;
 	}
 	HMODULE dll = LoadLibraryA(dlss_path);
 	if (dll == nullptr) {
-		printf("HLX_SERVER backend=vulkan: LoadLibrary(%s) err=%lu: D3D12\n", dlss_path, GetLastError());
+		const unsigned long err = GetLastError();
+		printf("HLX_SERVER backend=vulkan: LoadLibrary(%s) err=%lu: D3D12\n", dlss_path, err);
+		snprintf(g_hlx_vk_why, sizeof(g_hlx_vk_why), "helixsr.dll did not load (error %lu)", err);
 		return -1;
 	}
 	if (!hlxvk::HlxDlssVk::ProbeVulkanReady(dll)) {
 		printf("HLX_SERVER backend=vulkan: helixsr.dll has no Vulkan kernels: D3D12\n");
+		snprintf(g_hlx_vk_why, sizeof(g_hlx_vk_why), "this helixsr.dll has no Vulkan kernels");
 		return -1;
 	}
 	// The helper's own Vulkan instance must not load gamescope's WSI layer (as in the fork's main()).

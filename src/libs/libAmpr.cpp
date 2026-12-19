@@ -8,6 +8,7 @@
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
+#include "loader/padGlyphs.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
@@ -198,6 +199,7 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 		}
 
 		bool log_missing = false;
+		bool added       = false;
 		{
 			std::scoped_lock lock(g_mutex);
 			auto [it, inserted] = g_resolved_paths.emplace(path, info);
@@ -207,9 +209,13 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 				const bool is_dlc_pak = info.host_path.filename() == "re_dlc_000.pak";
 				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size, is_dlc_pak});
 				info.file_id = it->second.file_id = static_cast<uint32_t>(g_files.size());
+				added = !info.is_dir;
 			} else if (info.result == LibKernel::KERNEL_ERROR_ENOENT) {
 				log_missing = true;
 			}
+		}
+		if (added) {
+			Loader::PadGlyphs::NoteAprFile(info.file_id, Common::PathToString(info.host_path)); // (KYTY_PAD_GLYPHS: Settings picture)
 		}
 		if (!log_missing && info.result == OK && path.starts_with("/addcont")) {
 			LOGF("\tAPR resolve: %s -> %s (%" PRIu64 " bytes)\n", guest_path,
@@ -2404,8 +2410,8 @@ static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uin
 }
 #endif
 
-static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& host_path, uint64_t file_offset,
-                               uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+static int ReadHostFileToGuestHost(uint32_t file_id, const std::filesystem::path& host_path, uint64_t file_offset,
+                                   uint64_t destination, uint64_t size, uint64_t* bytes_read) {
 	if (bytes_read == nullptr) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
@@ -2534,6 +2540,16 @@ static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& ho
 	}
 
 	return OK;
+}
+
+// KYTY_PAD_GLYPHS (loader/padGlyphs.h): a read of the Settings picture's file gets the picture of the set shown.
+static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& host_path, uint64_t file_offset,
+                               uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+	const int result = ReadHostFileToGuestHost(file_id, host_path, file_offset, destination, size, bytes_read);
+	if (result == OK && bytes_read != nullptr && *bytes_read != 0) {
+		Loader::PadGlyphs::PatchAprRead(file_id, file_offset, destination, *bytes_read);
+	}
+	return result;
 }
 
 static int KYTY_SYSV_ABI CommandBufferConstructor(void* command_buffer) {

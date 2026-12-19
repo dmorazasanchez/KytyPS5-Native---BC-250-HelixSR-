@@ -216,6 +216,7 @@ class Decky:
                 # Decky keeps the answer to an id until it hears it was received, over connections too: ids that
                 # were not used before, so that a connection lost half way does not answer for the next one.
                 self.next_id = time.time_ns() // 1000
+                self.events = []
                 return self
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as e:
                 last = e
@@ -253,7 +254,12 @@ class Decky:
         async def answers():
             while waiting:
                 data = await self.ws.receive_json()
-                # Events Decky emits on its own (plugin loaded, disabled...) are not an answer.
+                # Events Decky emits on its own (plugin loaded, disabled...) are not an answer; they are kept for
+                # wait_event (a few per call, read only by install).
+                if isinstance(data, dict) and data.get("type") == EVENT:
+                    self.events.append(data)
+                    del self.events[:-64]
+                    continue
                 if not isinstance(data, dict) or data.get("id") not in waiting or \
                         data.get("type") not in (REPLY, DISCARD, ERROR):
                     continue
@@ -263,6 +269,27 @@ class Decky:
                 else:
                     finish(index, data.get("result"))
                 await self.ws.send_json({"type": RECEIVED, "id": data["id"]})
+
+        try:
+            await asyncio.wait_for(answers(), timeout)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as e:
+            for index in waiting.values():
+                finish(index, ConnectionError(str(e) or "Decky did not answer in time"))
+        return results
+
+    async def wait_event(self, name, match, timeout):
+        """The arguments of the first event called name for which match(args) is true, seen during a call or after."""
+
+        async def look():
+            while True:
+                for e in self.events:
+                    args = e.get("args") or []
+                    if e.get("event") == name and match(args):
+                        self.events.remove(e)
+                        return args
+                data = await self.ws.receive_json()
+                if isinstance(data, dict) and data.get("type") == EVENT:
+                    self.events.append(data)
 
         try:
             await asyncio.wait_for(answers(), timeout)

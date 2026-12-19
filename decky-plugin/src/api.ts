@@ -121,13 +121,16 @@ export interface GameInfo {
   output_supported: boolean;
   outputs_hlx: string[];
   outputs_game: string[];
-  // FSR 3.1 (Kyty): offered with a Kyty that has it; its sharpening (KYTY_UPSCALER_SHARPNESS in the menu file,
+  // FSR 3.1.4 (Kyty): offered with a Kyty that has it; its sharpening (KYTY_UPSCALER_SHARPNESS in the menu file,
   // "default" when none: the game's choice, else off | 0.0 .. 1.0) with a wrapper that passes it.
   fsr3_supported: boolean;
   // HLX FSR 4 Full: offered with a Kyty, a wrapper and a HelixSR release that have it.
   hlx_full_supported: boolean;
   sharpness_supported: boolean;
   sharpness: string;
+  // The composite route's despeckle filter (KYTY_HLX_DESPECKLE in the menu file): "0", "2" or "default" (1).
+  despeckle_supported: boolean;
+  despeckle: string;
   // What the game's own upscaler is, from its upscaler profile: "TAA", "FSR3", or "" (not known).
   upscaler_game_kind: string;
   // Post-processing: the wrapper reads KYTY_POSTFX_* from the menu file; those lines, the env file's, a LUT file.
@@ -143,6 +146,7 @@ export interface GameInfo {
   // else game | scale:<percent> | fixed:<height>), the steps offered, the game's own height where known (0: not
   // without the game running), whether the value is an upper limit (dynamic resolution), Yotei's title-default preset.
   rr_backend: string;
+  title_key: string; // the ID the title's rows are keyed by: another region's copy gives the title's (gaps.md G17)
   rr_supported: boolean;
   rr: string;
   rr_scales: number[];
@@ -210,6 +214,37 @@ export const latestRelease = callable<[channel?: Channel], Release>("latest_rele
 export const setChannel = callable<[channel: Channel], Release>("set_channel");
 export const installKyty = callable<[url: string, tag: string], Result>("install_kyty");
 export const rollbackKyty = callable<[], Result & { tag?: string }>("rollback_kyty");
+// MAKO FG's licence (main.py MAKO_LICENSE_URL; a test compares them): opened with a button, reachable with a pad (G25).
+export const MAKO_LICENSE_URL = "https://creativecommons.org/licenses/by-nc/4.0/";
+// MAKO FG's model (by Eugenio Segala, CC BY-NC 4.0): downloaded only after the user accepts its licence.
+export interface MakoModel {
+  installed: boolean;
+  ok: boolean;
+  version: string;
+  path: string;
+  source: string;
+  commit: string;
+  license_url: string;
+  size: number;
+}
+export const makoModelStatus = callable<[], MakoModel>("mako_model_status");
+export const installMakoModel = callable<[], Result>("install_mako_model");
+export const removeMakoModel = callable<[], Result>("remove_mako_model");
+// HLX DLSS's set-up (main.py _hlx_dlss_status): built on this PC by HelixSR's setup from NVIDIA's DLSS DLL.
+export interface HlxDlss {
+  available: boolean;
+  installed: boolean;
+  running: boolean;
+  game_running: boolean;
+  job: "" | "running" | "done" | "failed" | "cancelled" | "stopped";
+  percent: number;
+  text: string;
+  time: string;
+  why: string;
+}
+export const hlxDlssStatus = callable<[], HlxDlss>("hlx_dlss_status");
+export const startHlxDlssSetup = callable<[], Result>("start_hlx_dlss_setup");
+export const cancelHlxDlssSetup = callable<[], Result>("cancel_hlx_dlss_setup");
 const installPlugin = callable<[url: string, tag: string], Result>("install_plugin");
 export const kernelApply = callable<[], Result>("kernel_apply");
 export const kernelRevert = callable<[], Result>("kernel_revert");
@@ -240,7 +275,6 @@ export const setAddon = callable<[titleId: string, label: string, on: boolean], 
 export const findAddons = callable<[titleId: string], Result>("find_addons");
 export const setPresentMode = callable<[titleId: string, mode: string], Result>("set_present_mode");
 export const setVblank = callable<[titleId: string, rate: string], Result>("set_vblank");
-export const setUpscaler = callable<[titleId: string, upscaler: string], Result>("set_upscaler");
 // PPSA38500 graphics settings (David Mora Sanchez's engine).
 export interface GfxDef {
   id: string;
@@ -281,14 +315,23 @@ export const setGraphicsValue = callable<[titleId: string, key: string | null, v
 // key null: every KYTY_POSTFX_ line of the game (Reset); value null or neutral: no line.
 export const setPostfx = callable<[titleId: string, key: string | null, value: number | null], Result>("set_postfx");
 // "default": off (no line); "50", "100", "150": on at that level.
-export const setUpscalerSharpness = callable<[titleId: string, sharpness: string], Result>("set_upscaler_sharpness");
-export const setUpscaleOutput = callable<[titleId: string, output: string], Result>("set_upscale_output");
+// The image pipeline's rows (imagepipeline.tsx): Kyty's plan file for the game (null before its first start with it),
+// the menu file's values of the rows' keys and the ones the env file sets.
+// note: a code on a usable option (untested: the profile was not checked on this title ID), note_text its words.
+export type PlanOption = { value: string; ok: boolean; reason: string; hint: string; note?: string; note_text?: string; mib: number | null; when: string };
+export type PlanRow = { key: string; visible: boolean; when: string; selected: string | null; reason: string; options: PlanOption[] };
+// A choice that did not run as asked (G47): the row, what was asked, what runs, why; "start" from the launch wrapper,
+// "kyty" from the emulator; text is "asked X, running Y: why".
+export type PlanFallback = { row: string; asked: string; running: string; why: string; source: string; text: string };
+export type ImagePlan = { schema: string; title: string; status: string; memory: { line: string }; rows: PlanRow[]; fallbacks?: PlanFallback[] };
+export type ImagePlanInfo = { plan: ImagePlan | null; values: Record<string, string>; env_sets: Record<string, string>; stale?: boolean };
+export const getImagePlan = callable<[titleId: string], ImagePlanInfo>("get_image_plan");
+export const setImageOption = callable<[titleId: string, key: string, value: string], Result>("set_image_option");
 export const setUpscalePreset = callable<[titleId: string, preset: string], Result>("set_upscale_preset");
 // "default" (no line: the title default), "game", "scale:<percent>" or "fixed:<height>", Saros also with ",min:<height>"
 // (the Lowest row); refused while a game runs.
 export const setRenderResolution = callable<[titleId: string, value: string], Result>("set_render_resolution");
 export const setShortcutGames = callable<[shortcuts: { path: string; appid: number }[]], Result>("set_shortcut_games");
-export const setFlipRate = callable<[titleId: string, rate: string], Result>("set_flip_rate");
 export const setNativeRt = callable<[titleId: string, on: boolean], Result>("set_native_rt");
 export const setGameHdr = callable<[titleId: string, mode: string], Result>("set_game_hdr");
 export const setVblankDefault = callable<[rate: string], Result>("set_vblank_default");
@@ -302,6 +345,8 @@ export interface Flags {
   game?: Record<string, string>;
   title_defaults?: Record<string, string>;
   supports?: Record<string, boolean>;
+  // The page for every game: the title IDs each title gate of "supports" acts on (main.py FLAG_TITLES), for "Applies to".
+  flag_titles?: Record<string, string[]>;
   // HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt): the shader sets ("tiers") it leaves out, those written for
   // another d3d12core.dll than the HLX prefix's ("stale"), and whether the wrapper in use knows the list.
   hlx_skip?: { supported: boolean; exists: boolean; tiers: number[]; stale: number[]; d3d12core: number };

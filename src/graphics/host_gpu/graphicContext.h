@@ -29,6 +29,7 @@ struct GraphicContext {
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               dma_buf_import_enabled                = false; // VK_EXT_external_memory_dma_buf
+	bool                               external_semaphore_fd_enabled         = false; // KYTY_FRAMEGEN=mako only
 	// VK_EXT_image_drm_format_modifier, enabled only with KYTY_PRESENT_TILED_IMPORT=1 (swapchain.cpp)
 	bool                               drm_modifier_import_enabled           = false;
 	bool                               compute_subgroup_size_control_enabled = false;

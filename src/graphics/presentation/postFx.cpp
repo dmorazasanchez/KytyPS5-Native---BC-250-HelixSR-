@@ -1,5 +1,7 @@
 #include "graphics/presentation/postFx.h"
 
+#include "graphics/native_gpu/imagePipeline.h"
+
 #include "common/logging/log.h"
 
 #include <algorithm>
@@ -31,6 +33,7 @@ constexpr std::array<const char*, kCount> kNames {"KYTY_POSTFX_SHARPEN",   "KYTY
 
 struct State {
 	std::array<std::atomic<int>, kCount> values {};
+	std::atomic<int>                     sharpen_step {-1};
 	std::string                          lut;
 	State() {
 		if (const char* l = std::getenv("KYTY_POSTFX_LUT"); l != nullptr) {
@@ -43,7 +46,12 @@ struct State {
 			if (static_cast<Value>(i) == Value::LutMix && !lut.empty()) {
 				v = 100; // a LUT named: at full strength unless its strength is given
 			}
-			if (const char* e = std::getenv(kNames[i]); e != nullptr && e[0] != '\0') {
+			if (static_cast<Value>(i) == Value::Sharpen) { // (the Sharpening row's; a Kyty upscaler takes it over later)
+				const int step = ImagePipeline::StartSharpen(std::getenv("KYTY_SHARPEN"), std::getenv("KYTY_UPSCALER"),
+				                                             std::getenv("KYTY_UPSCALER_SHARPNESS"), std::getenv("KYTY_POSTFX_SHARPEN"));
+				sharpen_step.store(step, std::memory_order_relaxed);
+				v = ImagePipeline::PostFxSharpen(step);
+			} else if (const char* e = std::getenv(kNames[i]); e != nullptr && e[0] != '\0') {
 				v = std::atoi(e);
 			}
 			v = std::clamp(v, r.min, r.max);
@@ -82,6 +90,16 @@ void Set(Value v, int value) {
 	S().values[static_cast<size_t>(v)].store(std::clamp(value, r.min, r.max), std::memory_order_relaxed);
 }
 
+int SharpenStep() {
+	return S().sharpen_step.load(std::memory_order_relaxed);
+}
+
+void SetSharpenStep(int step, bool kyty_upscaler) {
+	step = std::clamp(step, -1, 10);
+	S().sharpen_step.store(step, std::memory_order_relaxed);
+	Set(Value::Sharpen, kyty_upscaler ? 0 : ImagePipeline::PostFxSharpen(step));
+}
+
 void Reset() {
 	for (size_t i = 0; i < kCount; i++) {
 		S().values[i].store(kRanges[i].neutral, std::memory_order_relaxed);
@@ -110,6 +128,7 @@ std::string SaveLines() {
 	for (size_t i = 0; i < kCount; i++) {
 		const auto v       = static_cast<Value>(i);
 		const bool lut_mix = v == Value::LutMix && !LutPath().empty();
+		if (v == Value::Sharpen) continue; // (the Sharpening row: KYTY_SHARPEN, written by the menu)
 		if (Get(v) != kRanges[i].neutral || lut_mix) {
 			out += kNames[i];
 			out += '=';

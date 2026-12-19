@@ -41,6 +41,12 @@ struct DebugStats {
 	uint64_t gpu_page_entries_total = 0;
 };
 [[nodiscard]] DebugStats GetDebugStats();
+// Gives back the host pages of direct memory in [offset, offset + len) that nothing uses: every GPU backing block lying
+// wholly inside the range that is resident and has no CPU or GPU view and no display-buffer carve becomes a sparse hole
+// again (its bytes read as zero afterwards; a later mapping makes it resident again). Returns the bytes released; 0
+// without the GPU backing. For memory the title hands to a library that Kyty implements without touching it (the
+// PSSR library on the base-console path, KYTY_PSSR_BASE_FREE).
+uint64_t ReleaseUnusedDirectBacking(uint64_t offset, uint64_t len);
 
 struct Lifecycle {
 	static constexpr const char* name       = "Memory";

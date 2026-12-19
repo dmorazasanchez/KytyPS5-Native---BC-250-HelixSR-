@@ -5,11 +5,14 @@ import asyncio
 import base64
 import collections
 import glob
+import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import tarfile
@@ -57,6 +60,24 @@ LIVE_SCALE_MARK = b"live render scale: menu row"
 # A kyty_emulator whose live render scale hands its requests to the render loop's frame check (KYTY_LIVE_RENDER_SCALE_SYNC)
 # names the switch's off value in a log line.
 LIVE_SCALE_SYNC_MARK = b"KYTY_LIVE_RENDER_SCALE_SYNC=0"
+# A kyty_emulator with the stream guards (KYTY_NATIVE_GPU_STREAM_GUARDS) and the .zar page-cache drop (KYTY_ZAR_DONTNEED)
+# names them.
+STREAM_GUARDS_MARK = b"KYTY_NATIVE_GPU_STREAM_GUARDS"
+ZAR_DONTNEED_MARK = b"KYTY_ZAR_DONTNEED"
+# A kyty_emulator with GTA VI's TAA-route inputs (KYTY_GTA_TEMPORAL) names the switch.
+GTA_TEMPORAL_MARK = b"KYTY_GTA_TEMPORAL"
+FG_FLOW_DIRECT_MARK = b"KYTY_FRAMEGEN_FLOW_DIRECT"
+# A kyty_emulator that handles PSSR packets on the native GPU path (KYTY_NATIVE_PSSR) names the switch.
+NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
+# A kyty_emulator with the base-console PSSR path (KYTY_PSSR_BASE, loader/pssrUnlock.h) names the switch.
+PSSR_BASE_MARK = b"KYTY_PSSR_BASE"
+PSSR_LIVE_MARK = b"live render scale: KYTY_PSSR_LIVE=%s: off"  # builds where the switch is on by default (2026-12-18)
+PSSR_BASE_FREE_MARK = b"KYTY_PSSR_BASE_FREE=%s: off"  # builds where the switch is on by default (2026-12-18)
+PSSR_LIVE_FOV_MARK = b"KYTY_PSSR_FG_LIVE_FOV set: off"  # builds where the switch is on by default (2026-12-18)
+# A kyty_emulator with the PSSR route's checkerboard shadow edge repair (KYTY_PSSR_CB_SIL, pssr_pack.s) names the switch.
+PSSR_CB_SIL_MARK = b"KYTY_PSSR_CB_SIL"
+# A kyty_emulator with the PSSR route's reversible tonemap bridge for HLX DLSS (KYTY_PSSR_TONEMAP_BRIDGE) names the switch.
+PSSR_TONEMAP_BRIDGE_MARK = b"KYTY_PSSR_TONEMAP_BRIDGE"
 # The Render resolution rows (Game / Scale / Fixed), here and in the Home menu: KYTY_RENDER_RESOLUTION in the menu file,
 # "game", "scale:<percent>" or "fixed:<height>"; no line: the title default. A kyty_emulator that reads it logs the first
 # bytes; a wrapper that passes it on from the menu file names the second among the menu file's keys. Backends: PPSA38500
@@ -112,11 +133,17 @@ PRESENT_DIRECT_DETILE_MARK = b"presenter: KYTY_PRESENT_DIRECT_DETILE: "
 VRR_ANCHOR_MARK = b"counted from their due time (KYTY_VRR_ANCHOR="
 PRESENT_TILED_IMPORT_MARK = b"presenter: KYTY_PRESENT_TILED_IMPORT: "
 PRESENT_IMPORT_GTT_MARK = b"presenter: KYTY_PRESENT_IMPORT_GTT=1: "
+# KYTY_FRAMEGEN=mako (makoFrameGen.cpp): MAKO FG by Eugenio Segala in its own program; its rows need that Kyty.
+MAKO_FG_MARK = b"[MAKO FG] context "
 # The DCC import row needs a Kyty whose carve waits for a driver that offers the modifier (8123a3af8): older
 # builds carve the DCC buffers on any driver.
 PRESENT_DCC_IMPORT_MARK = b"the presenter's driver does not offer the DCC import modifier"
 STOP_SKIP_KFD_MARK = b"stop: KFD queues left to process exit"
 MENU_LEGACY_MARK = b"game menu: KYTY_MENU_LEGACY=1: "
+# A kyty_emulator with the controller-glyph switch (KYTY_PAD_GLYPHS, loader/padGlyphs.h) names it in a log line. It acts
+# only for a title with a recipe there (GtaVi01002001 in padGlyphs.cpp); the row is shown only for those titles.
+PAD_GLYPHS_MARK = b"KYTY_PAD_GLYPHS="
+PAD_GLYPHS_TITLES = ("PPSA38500",)
 RENDER_RES_TIER_RESIZE_MARK = b"render fixed tier: tier 3 resized to"
 RENDER_RES_TIER_OFFERED = (2160, 1872, 1800, 1656, 1440, 1368, 1296, 1080, 720)
 # MastaG's kytyps5-native-git package (pacman, bc250-emulators): the program in /usr/lib/kytyps5-native,
@@ -227,14 +254,18 @@ def _pad_maps(path, tid):
         elif tid and key.startswith(tid + ".map.") and value:
             game[key[len(tid) + 5:]] = value
     return every, game
-# Kyty's switches, and the one switch of the launch wrapper the flag manager offers: KYTYPS5_OOM_ADJ (kytyps5-run.sh
-# oom_adj, the OOM killer's oom_score_adj for Kyty; the wrapper's other KYTYPS5_ names stay with the env file).
-FLAG_NAME = re.compile(r"KYTY_[A-Z0-9_]{1,64}|KYTYPS5_OOM_ADJ")
+# Kyty's switches, and the two switches of the launch wrapper the flag manager offers: KYTYPS5_OOM_ADJ (kytyps5-run.sh
+# oom_adj, the OOM killer's oom_score_adj for Kyty) and KYTYPS5_TRINITY (PS5 Pro mode, --trinity; per game only); the
+# wrapper's other KYTYPS5_ names stay with the env file.
+FLAG_NAME = re.compile(r"KYTY_[A-Z0-9_]{1,64}|KYTYPS5_OOM_ADJ|KYTYPS5_TRINITY")
 OOM_ADJ_WRAPPER_MARK = "oom_adj() {"
+TRINITY_WRAPPER_MARK = "KYTYPS5_TRINITY"
 FLAG_VALUE = re.compile(r"[A-Za-z0-9_.,:/+-]{1,128}")
 # Names the wrapper sets itself and does not take from env-default.
+# (The run script's OWN set; tests/test_settings.py WrapperOwnTest checks that the two agree.)
 FLAG_WRAPPER_OWN = {"KYTY_UPSCALER", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_PROFILE", "KYTY_FRAMEGEN",
-                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH"}
+                    "KYTY_FLIP_RATE", "KYTY_NATIVE_RT", "KYTY_MENU_SETTINGS", "KYTY_RENDER_PRESET_PATCH",
+                    "KYTY_RENDER_RESOLUTION", "KYTYPS5_TRINITY"}
 AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 # The in-game menu's choices, ~/.config/KytyPS5-Native/menu/<title id>: KYTY_UPSCALER, KYTY_FRAMEGEN and
 # KYTY_FLIP_RATE lines Kyty writes when they are switched on its Upscaling page; the launch wrapper reads
@@ -262,6 +293,45 @@ POSTFX = {
 # game's own value. Kyty writes <file>.status.json while the game runs, for a file the env file names only. A Kyty
 # with the engine holds the schema name.
 GFX_TITLE, GFX_VERSION = "PPSA38500", "01.002.001"
+# Another region's ID of a title whose Kyty features are keyed by one ID (beta/image-options.json "region_of"; the run
+# script's REGION_OF; tests compare all three): its rows and files are that title's (gaps.md G17). Kyty checks the
+# version and the executable's bytes itself; the plan file then says what works.
+TITLE_REGION_OF = {"PPSA01547": "PPSA38500", "PPSA29660": "PPSA38500", "PPSA01342": "PPSA01341"}
+
+
+def _canon(tid):
+    return TITLE_REGION_OF.get(tid, tid)
+
+
+# The flag manager's rows and values that act only on some titles (gaps.md G43): their "supports" key (`needs` of a row
+# or a value in src/flagcatalog.ts) and the title IDs they act on. A game's page offers them only for those titles (a
+# region's ID counts as its title); the page for every game offers them and names the titles once ("Applies to",
+# get_flags' "flag_titles"), except the keys in FLAG_TITLES_GAME_ONLY. A key Kyty itself must have (a log format in the
+# binary) stays false where it lacks it. Kyty checks the version itself. tests/test_settings.py FlagTextTest checks
+# that no other title's name shows on a game's page.
+FLAG_TITLES = {
+    "pad_glyphs": PAD_GLYPHS_TITLES,  # KYTY_PAD_GLYPHS: titles with a recipe
+    "live_render_scale": (GFX_TITLE,),  # KYTY_LIVE_RENDER_SCALE (loader/liveRenderScale.h)
+    "live_render_scale_sync": (GFX_TITLE,),
+    "gta_temporal": (GFX_TITLE,),  # KYTY_GTA_TEMPORAL
+    "pssr_base": (GFX_TITLE,),  # KYTY_PSSR_BASE (loader/pssrUnlock.h)
+    "pssr_hlx": (GFX_TITLE,),  # KYTY_NATIVE_PSSR=hlx-hdr: titles with a PSSR recipe
+    "pssr_live": (GFX_TITLE,),  # KYTY_PSSR_LIVE: acts only with KYTY_PSSR_BASE
+    "pssr_live_fov": (GFX_TITLE,),  # KYTY_PSSR_FG_LIVE_FOV: acts only with KYTY_PSSR_BASE
+    "pssr_base_free": (GFX_TITLE,),  # KYTY_PSSR_BASE_FREE: acts only with KYTY_PSSR_BASE
+    "pssr_cb_sil": (GFX_TITLE,),  # KYTY_PSSR_CB_SIL: its PSSR route (pssr_pack.s)
+    "pssr_tonemap_bridge": (GFX_TITLE,),  # KYTY_PSSR_TONEMAP_BRIDGE: its PSSR route
+    "rr_mode": tuple(t for t, _ in RENDER_RES_MODE),  # KYTY_RENDER_MODE_TABLE (loader/renderModeTable.cpp)
+    "rr_composite": tuple(t for t, _ in RENDER_RES_MODE),  # KYTY_UPSCALER_RR_COMPOSITE: needs the mode table's size
+    "cinematic_scale": ("PPSA01341",),  # KYTY_RENDER_SCALE_CINEMATIC: the mode table's Cinematic stubs
+    "rr_step": (RENDER_RES_STEP[0],),  # KYTY_RENDER_STEP_TABLE
+    "rr_bounds": (RENDER_RES_BOUNDS[0],),  # KYTY_RENDER_DRS_BOUNDS, KYTY_RENDER_DRS_LOCK
+    "rr_tier": (RENDER_RES_TIER[0],),  # KYTY_RENDER_FIXED_TIER
+    # KYTY_DMEM_WINMAP_RANGES: the range traced for each title (default-candidates.md, 2026-12-12)
+    "dmem_range_1000000000": (RENDER_RES_BOUNDS[0],),
+    "dmem_range_8000000000": (RENDER_RES_TABLE[0],),
+}
+FLAG_TITLES_GAME_ONLY = ("pad_glyphs",)  # per game only (applies at game start)
 GFX_SCHEMA = "kyty-graphics-settings-v1"
 GFX_DIR = os.path.join(CONFIG_DIR, "graphics")
 _TIERS = ("Low", "Medium", "High", "Ultra")
@@ -347,7 +417,7 @@ def _gfx_path(tid):
     """The settings file Kyty reads for the game (the one its env file names, else Kyty's default file) and whether
     the engine is on: off only when the env file sets KYTY_GRAPHICS_SETTINGS=0 or off (graphicsSettings.cpp)."""
     named = _keys_read(os.path.join(ENV_DIR, tid)).get("KYTY_GRAPHICS_SETTINGS", "")
-    default = os.path.join(GFX_DIR, tid + ".graphics.json")
+    default = os.path.join(GFX_DIR, _canon(tid) + ".graphics.json")  # (Kyty's file: graphicsSettings.cpp kTitleId)
     if named.strip().lower() in ("0", "off"):
         return default, False
     return (named or default), True
@@ -363,7 +433,7 @@ def _in_config(path):
 # The wrapper reads KYTY_POSTFX_* from the menu file since the postfx change; an older one ignores them there.
 POSTFX_MARKER = "k.startswith('KYTY_POSTFX_')"
 UPSCALERS = ("game", "hlx_fsr4", "hlx_dlss_e", "fsr3", "hlx_fsr4_full")  # fsr3: FidelityFX FSR 3.1 in Kyty itself (no HLX files)
-# A kyty_emulator with FSR 3.1 (Kyty) holds the FSR 3.1 server's log event name; an older one does not know "fsr3".
+# A kyty_emulator with FSR 3.1.4 (Kyty) holds the FSR 3.1 server's log event name; an older one does not know "fsr3".
 FSR3_MARK = b"fsr3_context"
 # HLX FSR 4 Full (hlx_fsr4_full): a kyty_emulator that knows it holds its key; the wrapper unpacks it from the HelixSR
 # release's HelixSR Scaler folder (HLX_FULL_MEMBER, which a wrapper that does so names) into hlx/dlls/hlx-full. Offered
@@ -385,10 +455,15 @@ HLX_SKIP_WRAPPER_MARK = "def hlx_skip_guard("
 HLX_SKIP_RETRY_MARK = "def hlx_skip_retry("
 HLX_SKIP_BACKUPS = 3
 HLX_SKIP_BACKUP = re.compile(r"HLX_FSR_skip\.txt\.bak-\d{8}-\d{6}")
-# KYTY_UPSCALER_SHARPNESS (FSR 3.1 (Kyty) only): "off" or RCAS sharpness 0.0..1.0 in tenths, as Kyty's menu writes it;
+# KYTY_UPSCALER_SHARPNESS (FSR 3.1.4 (Kyty) only): "off" or RCAS sharpness 0.0..1.0 in tenths, as Kyty's menu writes it;
 # none: the game's own choice. The wrapper reads it from the menu file with the FSR 3.1 change.
 SHARPNESS = ("off",) + tuple(f"{i // 10}.{i % 10}" for i in range(11))
 SHARPNESS_WRAPPER_MARK = "'KYTY_UPSCALER_SHARPNESS'"
+# KYTY_HLX_DESPECKLE (an upscaler other than the game's own on a composite-route title, PPSA38500): 0 off, 2 specks and
+# glints, as Kyty's menu writes it; none: 1, the 8-neighbour clamp. The wrapper reads it from the menu file since the
+# despeckle row (2026-12-17); Kyty's menu changes it live.
+DESPECKLE = ("0", "1", "2")
+DESPECKLE_WRAPPER_MARK = "'KYTY_HLX_DESPECKLE'"
 # KYTY_FLIP_RATE: "title" the game's own rate, 0 a flip every vblank, 1 every second, 2 every third.
 FLIP_RATES = ("title", "0", "1", "2")
 # Render presets that fix the render size (a profile's runtime.taa.startup_render_presets): quality is the game's own
@@ -408,6 +483,98 @@ RESOLUTION_WRAPPER_MARK = "KYTY_MENU_OUTPUT_HLX"
 # composite route at or above the render height).
 RESOLUTION_COMPOSITE_MARK = "hlx_comp = bool("
 UPSCALE_OUTPUTS = ("1800", "1440", "1080")
+# The image pipeline (beta/image-options.json, bundled into the game page; image-pipeline-design.md): the menu-file keys
+# its rows write and their values (an option's "" value is no line). tests/test_settings.py checks them against the
+# catalog. Kyty writes what its resolver decided for a game to PLAN_DIR/<title id>.json (graphics/presentation/gameMenu.cpp
+# PlanFileTick); the page greys options from it and, without it, asks to start the game once.
+IMAGE_KEYS = {
+    "KYTY_RENDER_RESOLUTION": None,  # (its own setter, set_render_resolution)
+    "KYTY_UPSCALER": ("game", "fsr3", "hlx_fsr4", "hlx_fsr4_full", "hlx_dlss_e"),
+    "KYTY_IMAGE_SOURCE": ("standard", "pssr"),
+    "KYTY_SHARPEN": ("game", "off") + tuple(str(i) for i in range(1, 11)),
+    "KYTY_HLX_DESPECKLE": ("0", "1", "2"),
+    "KYTY_FRAMEGEN": ("off", "fsr3", "fsr3_dynamic", "mako", "mako_dynamic"),
+    "KYTY_UPSCALE_OUTPUT": ("", "1800", "1440", "1080"),
+    "KYTY_FLIP_RATE": ("title", "0", "1", "2"),
+    "KYTY_HLX_BACKEND": ("d3d12", "vulkan"),
+    "KYTY_UPSCALER_FIT": ("0", "1"),
+    "KYTY_MAKO_FG_RUNTIME": ("kyty", "host"),
+    "KYTY_MAKO_FG_DRAW_AHEAD": ("1", "0"),
+    "KYTY_MAKO_FG_HUD_MASK": ("1", "0"),
+    "KYTY_MAKO_FG_PACE_LEAD": ("1", "0"),
+    "KYTYPS5_TRINITY": None,  # (Pro console mode: the game page's PS5 Pro mode row writes the env file; G28)
+}
+PLAN_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "KytyPS5-Native", "plan")
+PLAN_MAX = 256 * 1024  # bytes read from a plan file at most
+
+
+def _sharpen_start(menu):
+    """The Sharpening row's value as Kyty reads it at start (ImagePipeline::StartSharpen): KYTY_SHARPEN, else the
+    former KYTY_UPSCALER_SHARPNESS (with a Kyty upscaler, or alone) or KYTY_POSTFX_SHARPEN (CAS), as steps 1-10."""
+    if menu.get("KYTY_SHARPEN") in IMAGE_KEYS["KYTY_SHARPEN"]:
+        return menu["KYTY_SHARPEN"]
+    up, cas = menu.get("KYTY_UPSCALER_SHARPNESS"), menu.get("KYTY_POSTFX_SHARPEN")
+    kyty = menu.get("KYTY_UPSCALER", "game") not in ("", "game")
+    try:
+        if up and (kyty or not cas):
+            if up == "off":
+                return "off"
+            v = float(up)
+            return "game" if not 0.0 <= v <= 1.0 else ("off" if round(v * 10) == 0 else str(round(v * 10)))
+        if cas:
+            v = int(cas)
+            return "game" if v <= 0 else str(min(max(int(v / 10.0 + 0.5), 1), 10))
+    except ValueError:
+        pass
+    return "game"
+
+
+def _plan_steps(tid, backend):
+    """The render rows' steps from Kyty's plan file (gaps.md G27): {"scales", "heights", "floors"} when the plan is this
+    title's, its backend is `backend` and it lists them; else None (the lists below stand)."""
+    try:
+        with open(os.path.join(PLAN_DIR, tid + ".json"), encoding="utf-8") as f:
+            data = json.loads(f.read(PLAN_MAX))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != "kyty-image-plan" or data.get("title") != tid or \
+            not backend or data.get("backend") != backend:
+        return None
+    rows = {r.get("key"): r for r in data.get("rows") or [] if isinstance(r, dict)}
+    vals = lambda k: [v.get("value") for v in (rows.get(k) or {}).get("values") or [] if isinstance(v, dict)][:32]
+    num = lambda s, lo, hi: int(s) if isinstance(s, str) and s.isdigit() and lo <= int(s) <= hi else None
+    scales = [n for v in vals("render_value") if v and v.startswith("scale:") and (n := num(v[6:], 1, 400)) is not None]
+    heights = [n for v in vals("render_value") if v and v.startswith("fixed:") and (n := num(v[6:], 144, 4320)) is not None]
+    floors = [n for v in vals("lowest") if (n := num(v, 144, 4320)) is not None]
+    return {"scales": scales, "heights": heights, "floors": floors} if scales or heights else None
+
+
+def _image_plan(tid):
+    """The game page's image pipeline rows: Kyty's plan file for the game (None before its first start with a Kyty that
+    writes one), the menu file's values of the rows' keys and the ones its env file sets (which win)."""
+    plan = None
+    try:
+        with open(os.path.join(PLAN_DIR, tid + ".json"), encoding="utf-8") as f:
+            data = json.loads(f.read(PLAN_MAX))
+        if isinstance(data, dict) and data.get("schema") == "kyty-image-plan" and data.get("title") == tid:
+            plan = data
+    except (OSError, ValueError):
+        pass
+    menu = _keys_read(os.path.join(MENU_DIR, tid))
+    env = _keys_read(os.path.join(ENV_DIR, tid))
+    values = {k: menu[k] for k in IMAGE_KEYS if k in menu}
+    values["KYTY_SHARPEN"] = _sharpen_start(menu)
+    # Stale (G47 G5): the menu or env file changed after Kyty last wrote the plan, so its greyed options and its
+    # status (with what ran in place of what was asked) are from before the change.
+    stale = False
+    if plan is not None:
+        def mtime(p):
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0.0
+        stale = max(mtime(os.path.join(MENU_DIR, tid)), mtime(os.path.join(ENV_DIR, tid))) > mtime(os.path.join(PLAN_DIR, tid + ".json"))
+    return {"plan": plan, "values": values, "env_sets": {k: env[k] for k in IMAGE_KEYS if k in env}, "stale": stale}
 # ~/.config/KytyPS5-Native/env/<title id>: the game's own variables (NAME=VALUE lines, # comments), read
 # last by the launch wrapper, so they win over everything above.
 ENV_DIR = os.path.join(CONFIG_DIR, "env")
@@ -542,6 +709,190 @@ def _get(url, path=None):
         with open(path, "wb") as f:
             shutil.copyfileobj(r, f)
     return None
+
+
+# MAKO FG's model (MAKO FG by Eugenio Segala, CC BY-NC 4.0): neither this plugin nor Kyty ships it. It is downloaded
+# only when the user asks (here on the Setup tab, or in Kyty's in-game menu) and accepts its licence. The download, the
+# pinned files and their checks are in kytyps5_mako.py next to this file, which Kyty's menu runs too. Kyty's own MAKO FG
+# runtime (KYTY_MAKO_FG_RUNTIME=kyty) reads the model from MAKO_DIR when KYTY_MAKO_FG_PACKAGE is not set.
+def _load_mako():
+    spec = importlib.util.spec_from_file_location("kytyps5_mako", os.path.join(os.path.dirname(os.path.abspath(__file__)), "kytyps5_mako.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+_mako = _load_mako()
+MAKO_REPO = _mako.REPO
+MAKO_COMMIT = _mako.COMMIT
+MAKO_VERSION = _mako.VERSION
+MAKO_LICENSE_URL = _mako.LICENSE_URL
+MAKO_FILES = dict(_mako.FILES)  # repository path: (file name, size, SHA-256)
+
+
+# HLX DLSS's set-up (gaps.md G65): HelixSR's own setup (by Lonewolf) builds HLX DLSS's network on this PC from NVIDIA's
+# DLSS DLL, which it downloads from NVIDIA under NVIDIA's licence; the built files are never shipped. The run script
+# does it before a game when they are missing; this plugin's Setup tab does it after its dialog, with no game running
+# (during GTA VI it took the game from 31 to 27 fps and the box to 65 MB free for 25+ minutes; Kyty's menu greys HLX
+# DLSS until it is built and names this tab). kytyps5-setup-helix-dlss.sh (next to kyty_emulator, or the package's)
+# runs as the user at nice 19 in a session of its own, its progress in HLX_DLSS_STATUS ("title=", "state=", "percent=",
+# "text=" lines) and its pid next to it (the run script starts no second one beside it).
+HLX_DLSS_STATUS = os.path.join(SHARE, "hlx-dlss-setup.status")
+HLX_DLSS_DLL = os.path.join(SHARE, "hlx/dlls/hlx-dlss/helixsr.dll")
+HLX_DLSS_HELPER = os.path.join(SHARE, "hlx/helper/hlx_server.exe.so")
+HLX_DLSS_LOG = os.path.join(SHARE, "hlx/logs/helix-dlss-setup.log")
+
+
+def _hlx_dlss_script():
+    program = os.path.dirname(_kyty()["emulator"])
+    for p in (os.path.join(program, "kytyps5-setup-helix-dlss.sh"), os.path.join(PACKAGE_DIR, "kytyps5-setup-helix-dlss.sh")):
+        if os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def _hlx_dlss_parse(content):
+    """The progress file's lines: job ("" for none), percent (-1: unknown) and text."""
+    v = {}
+    for line in (content or "").splitlines():
+        k, eq, val = line.rstrip("\r").partition("=")
+        if eq:
+            v[k] = val
+    job = v.get("state", "")
+    try:
+        percent = int(v.get("percent", "-1"))
+    except ValueError:
+        percent = -1
+    return {"job": job if job in ("running", "done", "failed", "cancelled") else "",
+            "percent": percent if 0 <= percent <= 100 else -1, "text": v.get("text", "")}
+
+
+def _hlx_dlss_pid():
+    """The running set-up's pid (its pid file names a live kytyps5-setup-helix-dlss.sh), else 0."""
+    try:
+        pid = int(_read(HLX_DLSS_STATUS + ".pid").strip() or 0)
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return pid if pid > 1 and b"kytyps5-setup-helix-dlss" in f.read() else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def _hlx_dlss_session(pid):
+    out = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name) as f:
+                fields = f.read().rpartition(")")[2].split()
+            if int(fields[3]) == pid:
+                out.append(int(name))
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+
+def _hlx_dlss_status():
+    st = _hlx_dlss_parse(_read(HLX_DLSS_STATUS))
+    pid = _hlx_dlss_pid()
+    if st["job"] == "running" and not pid:
+        st["job"] = "stopped"  # (ended without a result: killed, power off)
+    try:
+        when = time.strftime("%H:%M", time.localtime(os.path.getmtime(HLX_DLSS_STATUS))) if st["job"] else ""
+        if st["job"] not in ("", "running") and time.time() - os.path.getmtime(HLX_DLSS_STATUS) > 24 * 3600:
+            st["job"] = ""  # (a result older than a day is not shown)
+    except OSError:
+        when = ""
+    script = _hlx_dlss_script()
+    return {**st, "time": when, "running": bool(pid), "installed": os.path.isfile(HLX_DLSS_DLL), "game_running": _game_running(),
+            "available": bool(script) and os.path.exists(HLX_DLSS_HELPER),
+            "why": "" if script and os.path.exists(HLX_DLSS_HELPER) else
+            "no kytyps5-setup-helix-dlss.sh in this Kyty" if not script else
+            "HLX is set up at the first game start with an HLX upscaler: start a game once"}
+
+
+def _hlx_dlss_start(popen=None):
+    """Starts the set-up as the user (nice 19, a session of its own). Refused while one runs."""
+    s = _hlx_dlss_status()
+    if not s["available"]:
+        return {"ok": False, "log": s["why"]}
+    if s["running"]:
+        return {"ok": False, "log": "the set-up runs already"}
+    if s["game_running"]:
+        return {"ok": False, "log": "a game is running: close it first (the set-up takes the CPU and memory the game needs)"}
+    uid, gid = _ids()
+    _mkdir_user(os.path.dirname(HLX_DLSS_LOG))
+    with open(HLX_DLSS_STATUS + ".tmp", "w") as f:
+        f.write("title=HLX DLSS\nstate=running\npercent=-1\ntext=Starting...\nnote=\n")
+    os.replace(HLX_DLSS_STATUS + ".tmp", HLX_DLSS_STATUS)
+    os.lchown(HLX_DLSS_STATUS, uid, gid)
+    env = {"HOME": HOME, "USER": USER, "LOGNAME": USER, "PATH": "/usr/local/bin:/usr/bin:/bin",
+           "XDG_RUNTIME_DIR": "/run/user/%d" % uid, "LANG": os.environ.get("LANG", "C.UTF-8")}
+    log = open(HLX_DLSS_LOG, "a")
+    try:
+        (popen or subprocess.Popen)(["nice", "-n", "19", _hlx_dlss_script(), "--auto", "--status", HLX_DLSS_STATUS],
+                                    cwd=HOME, env=env, user=uid, group=gid, extra_groups=[], start_new_session=True,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    finally:
+        log.close()
+    return {"ok": True, "log": ""}
+
+
+def _hlx_dlss_cancel(kill=None):
+    pid = _hlx_dlss_pid()
+    if not pid:
+        return {"ok": False, "log": "no set-up runs"}
+    kill = kill or os.kill
+    for p in _hlx_dlss_session(pid) or [pid]:
+        try:
+            kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+
+    def later():
+        time.sleep(3)
+        for p in _hlx_dlss_session(pid):
+            try:
+                kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+        with open(HLX_DLSS_STATUS + ".tmp", "w") as f:
+            f.write("title=HLX DLSS\nstate=cancelled\npercent=-1\ntext=Cancelled: nothing was changed.\nnote=\n")
+        os.replace(HLX_DLSS_STATUS + ".tmp", HLX_DLSS_STATUS)
+        uid, gid = _ids()
+        os.lchown(HLX_DLSS_STATUS, uid, gid)
+    threading.Thread(target=later, daemon=True).start()
+    return {"ok": True, "log": ""}
+
+
+def _mako_dir():
+    return os.path.join(SHARE, "mako-fg", "model")
+
+
+def _sha256(path):
+    return _mako.sha256(path)
+
+
+def _mako_model():
+    """The downloaded model: installed (the folder is there), ok (every file matches its hash)."""
+    d = _mako_dir()
+    s = _mako.status(d, MAKO_FILES)
+    return {"installed": s["installed"], "ok": s["ok"], "version": MAKO_VERSION, "path": d, "source": MAKO_REPO,
+            "commit": MAKO_COMMIT, "license_url": MAKO_LICENSE_URL, "size": _mako.total_size(MAKO_FILES)}
+
+
+def _mako_install(get=None):
+    """Downloads MAKO_FILES into a new folder, checks each, then swaps it in for the old one (kept until then)."""
+    d = _mako_dir()
+    _mkdir_user(os.path.dirname(d))
+    _mako.install(d, MAKO_FILES, get=get or _get, owner=_ids(), accepted_in="the KytyPS5-Native Decky plugin",
+                  repo=MAKO_REPO, commit=MAKO_COMMIT)
+    return _mako_model()
+
+
+def _mako_remove():
+    _mako.remove(_mako_dir())
+    return _mako_model()
 
 
 def _read(path):
@@ -1682,6 +2033,16 @@ def _upscaler_kind(tid, version):
     return kinds.pop() if len(kinds) == 1 else ""
 
 
+def _has_composite(tid, version):
+    """Whether the upscaler profile for this title and version names the game's final composite (the composite
+    route: PPSA38500), where Kyty's despeckle filter applies."""
+    path, prof = _profile_path(tid, version)
+    runtime = prof.get("runtime") if path and isinstance(prof.get("runtime"), dict) else {}
+    taa = runtime.get("taa") if isinstance(runtime.get("taa"), dict) else {}
+    comp = taa.get("upscale_composite") if isinstance(taa.get("upscale_composite"), dict) else {}
+    return bool(comp.get("shader_hash"))
+
+
 def _wrapper_has(marker):
     """Whether the launch wrapper of the Kyty in use has `marker` in it (the package's /usr/bin/kytyps5-run
     runs the kytyps5-run.sh it installs): how a setting the wrapper learnt later is known to work."""
@@ -1782,10 +2143,17 @@ def _flags(tid):
         # KYTY_LIVE_RENDER_SCALE=menu (runtimeLinker.cpp), KYTY_AMM_WINMAP (gemBacking.h),
         # KYTY_STATUS_SHM (performanceOverlay.cpp), KYTY_UPSCALER_FIT (nativeUpscaler.cpp), KYTY_DMEM_WINMAP and
         # KYTY_DMEM_WINMAP_RANGES (memoryAddressSpace.inc); KYTY_HLX_SKIP_GUARD (kytyps5-run.sh hlx_skip_guard),
-        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj).
+        # KYTY_HLX_SKIP_RETRY (hlx_skip_retry); KYTYPS5_OOM_ADJ (kytyps5-run.sh oom_adj); KYTY_NATIVE_PSSR (nativeUpscaler.cpp),
+        # KYTY_PSSR_BASE (loader/pssrUnlockInstall.h), KYTYPS5_TRINITY (kytyps5-run.sh);
+        # KYTY_MAKO_FG_MODE and KYTY_MAKO_FG_FLOW (makoFrameGen.cpp); KYTY_FRAMEGEN_FLOW_DIRECT (frameGen.cpp); KYTY_PAD_GLYPHS (padGlyphs.h,
+        # per game: only a title with a recipe, so never on the page for every game).
         "supports": {"hlx_vulkan": _binary_has(HLX_HELPER, HLX_VULKAN_MARK),
                      "live_render_scale": _binary_has(_emulator(), LIVE_SCALE_MARK),
                      "live_render_scale_sync": _binary_has(_emulator(), LIVE_SCALE_SYNC_MARK),
+                     "stream_guards": _binary_has(_emulator(), STREAM_GUARDS_MARK),
+                     "zar_dontneed": _binary_has(_emulator(), ZAR_DONTNEED_MARK),
+                     "gta_temporal": _binary_has(_emulator(), GTA_TEMPORAL_MARK),
+                     "fg_flow_direct": _binary_has(_emulator(), FG_FLOW_DIRECT_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
                      "dmem_winmap": _binary_has(_emulator(), DMEM_WINMAP_MARK),
                      "status_shm": _binary_has(_emulator(), STATUS_SHM_MARK),
@@ -1802,10 +2170,26 @@ def _flags(tid):
                      "menu_legacy": _binary_has(_emulator(), MENU_LEGACY_MARK),
                      "hlx_skip_guard": _wrapper_has(HLX_SKIP_WRAPPER_MARK),
                      "hlx_skip_retry": _wrapper_has(HLX_SKIP_RETRY_MARK),
-                     "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK)},
+                     "oom_adj": _wrapper_has(OOM_ADJ_WRAPPER_MARK),
+                     "pad_glyphs": _binary_has(_emulator(), PAD_GLYPHS_MARK),
+                     "native_pssr": _binary_has(_emulator(), NATIVE_PSSR_MARK),
+                     "pssr_base": _binary_has(_emulator(), PSSR_BASE_MARK),
+                     "pssr_live": _binary_has(_emulator(), PSSR_LIVE_MARK),
+                     "pssr_base_free": _binary_has(_emulator(), PSSR_BASE_FREE_MARK),
+                     "pssr_live_fov": _binary_has(_emulator(), PSSR_LIVE_FOV_MARK),
+                     "pssr_cb_sil": _binary_has(_emulator(), PSSR_CB_SIL_MARK),
+                     "pssr_tonemap_bridge": _binary_has(_emulator(), PSSR_TONEMAP_BRIDGE_MARK),
+                     "trinity": _wrapper_has(TRINITY_WRAPPER_MARK),
+                     "mako_fg": _binary_has(_emulator(), MAKO_FG_MARK)},
         # HLX FSR 4's skip list (the Upscaler tab's row while there is one).
         "hlx_skip": _hlx_skip(),
     }
+    # Title gates (FLAG_TITLES): on a game's page only for their titles; on the page for every game with their titles.
+    for key, titles in FLAG_TITLES.items():
+        here = _canon(tid) in titles if tid else key not in FLAG_TITLES_GAME_ONLY
+        out["supports"][key] = out["supports"].get(key, True) and here
+    if not tid:
+        out["flag_titles"] = {k: list(v) for k, v in FLAG_TITLES.items() if k not in FLAG_TITLES_GAME_ONLY}
     if tid:
         out["game"] = {k: v for k, v in _keys_read(os.path.join(ENV_DIR, tid)).items() if FLAG_NAME.fullmatch(k)}
         env = _title_defaults(tid).get("env")
@@ -1866,17 +2250,24 @@ def _render_resolution(tid, version, defaults, menu, env):
     default's preset for Ghost of Yotei (its "upscale_preset")."""
     tdenv = defaults.get("env") if isinstance(defaults.get("env"), dict) else {}
     live = str(env.get("KYTY_LIVE_RENDER_SCALE", tdenv.get("KYTY_LIVE_RENDER_SCALE", "")))
-    backend = ("live" if (tid, version) == (GFX_TITLE, GFX_VERSION) and live.startswith("menu")
-               else "table" if (tid, version) == RENDER_RES_TABLE
-               else "step" if (tid, version) == RENDER_RES_STEP and str(env.get("KYTY_RENDER_STEP_TABLE", "")) != "0"
-               else "mode" if (tid, version) in RENDER_RES_MODE and str(env.get("KYTY_RENDER_MODE_TABLE", "")) != "0"
-               else "bounds" if (tid, version) == RENDER_RES_BOUNDS and str(env.get("KYTY_RENDER_DRS_BOUNDS", "")) != "0"
-               else "tier" if (tid, version) == RENDER_RES_TIER and str(env.get("KYTY_RENDER_FIXED_TIER", "")) != "0" else "")
-    own_h, max_scale = RENDER_RES_MODE.get((tid, version), (0, 0))
+    key = (_canon(tid), version)  # (a region's copy: the title's rows, G17)
+    backend = ("live" if key == (GFX_TITLE, GFX_VERSION) and live.startswith("menu")
+               else "table" if key == RENDER_RES_TABLE
+               else "step" if key == RENDER_RES_STEP and str(env.get("KYTY_RENDER_STEP_TABLE", "")) != "0"
+               else "mode" if key in RENDER_RES_MODE and str(env.get("KYTY_RENDER_MODE_TABLE", "")) != "0"
+               else "bounds" if key == RENDER_RES_BOUNDS and str(env.get("KYTY_RENDER_DRS_BOUNDS", "")) != "0"
+               else "tier" if key == RENDER_RES_TIER and str(env.get("KYTY_RENDER_FIXED_TIER", "")) != "0" else "")
+    own_h, max_scale = RENDER_RES_MODE.get(key, (0, 0))
     value = menu.get("KYTY_RENDER_RESOLUTION", "")
     p38500 = backend == "live"
-    preset = defaults.get("upscale_preset") if backend == "table" and defaults.get("upscale_preset") in RENDER_PRESETS else ""
-    return {
+    # The preset this start runs with, as the run script exports it (gaps.md G14): the env file's or menu file's line, else
+    # title-defaults' only with Kyty's upscalers (HLX, FSR 3.1); with the game's own and no line, none (the game's own
+    # dynamic resolution, shown as the game's).
+    up = env.get("KYTY_UPSCALER") or menu.get("KYTY_UPSCALER") or defaults.get("upscaler") or "game"
+    preset = env.get("KYTY_UPSCALE_PRESET") or menu.get("KYTY_UPSCALE_PRESET") or (
+        defaults.get("upscale_preset") if up.startswith("hlx_") or up == "fsr3" else "")
+    preset = preset if backend == "table" and preset in RENDER_PRESETS else ""
+    d = {
         "rr_backend": backend,
         "rr_supported": bool(backend) and _binary_has(_emulator(), RENDER_RES_MARK) and _wrapper_has(RENDER_RES_WRAPPER_MARK)
         and (backend != "step" or _binary_has(_emulator(), RENDER_RES_STEP_MARK))
@@ -1898,7 +2289,27 @@ def _render_resolution(tid, version, defaults, menu, env):
         "rr_ps5": 1440 if p38500 else own_h if backend == "mode" else 1296 if backend == "bounds" else 1368 if backend == "tier" else 0,
         "rr_drs": backend in ("table", "step", "bounds"),
         "rr_default": preset,
+        "title_key": _canon(tid),  # the ID the title's rows are keyed by (G17)
     }
+    steps = _plan_steps(tid, backend)  # (the steps Kyty offered at the title's last start, when its plan file has them)
+    if steps:
+        d["rr_scales"], d["rr_heights"] = steps["scales"], steps["heights"]
+        if backend == "bounds" and steps["floors"]:
+            d["rr_floors"] = steps["floors"]
+    return d
+
+
+def _upscaler_default(defaults, plan=None):
+    """What a start without a menu-file line runs: the title default's upscaler, except an HLX one that Kyty's last
+    start could not set up (its plan greys it with missing:hlx_helper / missing:helixsr / missing:proton), which the
+    launch wrapper turns to the game's own (kytyps5-run.sh hlx_setup; G47 A1/G7). Without a plan: the title default."""
+    up = defaults.get("upscaler") if defaults.get("upscaler") in UPSCALERS else "game"
+    if up.startswith("hlx_") and isinstance(plan, dict):
+        row = next((r for r in plan.get("rows") or [] if isinstance(r, dict) and r.get("key") == "upscaler"), {})
+        opt = next((o for o in row.get("options") or [] if isinstance(o, dict) and o.get("value") == up), {})
+        if str(opt.get("reason", "")) in ("missing:hlx_helper", "missing:helixsr", "missing:proton"):
+            return "game"
+    return up
 
 
 def _launch_settings(tid, version):
@@ -1914,14 +2325,17 @@ def _launch_settings(tid, version):
     hz = _vblank_read(os.path.join(VBLANK_DIR, tid)) or _vblank_read(VBLANK_DEFAULT) or "0"  # 0: the screen's
     return {
         "upscaler": menu.get("KYTY_UPSCALER") if menu.get("KYTY_UPSCALER") in UPSCALERS else "default",
-        "upscaler_default": defaults.get("upscaler") if defaults.get("upscaler") in UPSCALERS else "game",
+        "upscaler_default": _upscaler_default(defaults, _image_plan(tid)["plan"]),
         "upscaler_supported": tid == "PPSA26344" or version in versions,
-        # FSR 3.1 (Kyty) is offered with a Kyty that has it, its sharpening with a wrapper that passes it.
+        # FSR 3.1.4 (Kyty) is offered with a Kyty that has it, its sharpening with a wrapper that passes it.
         "fsr3_supported": _binary_has(_emulator(), FSR3_MARK),
         # HLX FSR 4 Full with a Kyty, a wrapper and a HelixSR release that have it.
         "hlx_full_supported": _hlx_full_supported(),
         "sharpness_supported": _wrapper_has(SHARPNESS_WRAPPER_MARK),
         "sharpness": menu.get("KYTY_UPSCALER_SHARPNESS") if menu.get("KYTY_UPSCALER_SHARPNESS") in SHARPNESS else "default",
+        # The despeckle row: a title whose profile names its final composite, with a wrapper that passes the line.
+        "despeckle_supported": _wrapper_has(DESPECKLE_WRAPPER_MARK) and _has_composite(tid, version),
+        "despeckle": menu.get("KYTY_HLX_DESPECKLE") if menu.get("KYTY_HLX_DESPECKLE") in DESPECKLE else "default",
         # "TAA" or "FSR3": what the game's own upscaler ("Game default") is, as Kyty's Home menu shows it.
         "upscaler_game_kind": _upscaler_kind(tid, version),
         "upscaler_versions": versions,
@@ -1929,7 +2343,7 @@ def _launch_settings(tid, version):
         "flip_rate_default": flip_default if flip_default in FLIP_RATES else "title",
         "refresh_hz": int(hz),
         "env_sets": {k: env[k] for k in ("KYTY_UPSCALER", "KYTY_FLIP_RATE", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT",
-                                         "KYTY_UPSCALER_SHARPNESS", "KYTY_RENDER_RESOLUTION") if k in env},
+                                         "KYTY_UPSCALER_SHARPNESS", "KYTY_RENDER_RESOLUTION", "KYTY_HLX_DESPECKLE") if k in env},
         # The render size of a game whose profile has render presets: the player's choice in the menu file
         # ("default": none, the game's own size with its own TAA; title-defaults' preset with HLX). The wrapper
         # reads it from the menu file since 2026-12-10 (6ff5cffff); an older one ignores it there.
@@ -1945,7 +2359,7 @@ def _launch_settings(tid, version):
         "postfx_env": {k: v for k, v in env.items() if k.startswith("KYTY_POSTFX_")},
         "postfx_lut": os.path.isfile(os.path.join(LUT_DIR, tid + ".cube")),
         # PPSA38500 graphics settings: offered for that title with a Kyty that has the engine.
-        "graphics_supported": tid == GFX_TITLE and _binary_has(_emulator(), GFX_SCHEMA.encode()),
+        "graphics_supported": _canon(tid) == GFX_TITLE and _binary_has(_emulator(), GFX_SCHEMA.encode()),
         # Native ray tracing: the wrapper passes --native-rt when the title-defaults say "nativeRt": "1"
         # and KYTY_NATIVE_RT is not 0. The switch is offered for those games only.
         "rt_available": str(defaults.get("nativeRt", "0")) == "1",
@@ -2742,6 +3156,42 @@ class Plugin:
             decky.logger.exception("install")
             return {"ok": False, "log": str(e)}
 
+    async def mako_model_status(self):
+        """MAKO FG's downloaded model (see MAKO_FILES)."""
+        return await asyncio.to_thread(_mako_model)
+
+    async def install_mako_model(self):
+        """Downloads MAKO FG's model. The Setup tab calls it only after the user accepted the licence."""
+        try:
+            m = await asyncio.to_thread(_mako_install)
+        except Exception as e:
+            decky.logger.exception("mako model")
+            return {"ok": False, "log": str(e)}
+        decky.logger.info("MAKO FG model %s from %s at %s (licence accepted by the user)", MAKO_VERSION, MAKO_REPO, MAKO_COMMIT)
+        return {"ok": m["ok"], "log": "" if m["ok"] else "the files do not match after the download"}
+
+    async def hlx_dlss_status(self):
+        """HLX DLSS's set-up: available, installed, running, job, percent, text, time, why."""
+        return await asyncio.to_thread(_hlx_dlss_status)
+
+    async def start_hlx_dlss_setup(self):
+        """Starts HLX DLSS's set-up. The Setup tab calls it only after the user accepted what it downloads."""
+        try:
+            r = await asyncio.to_thread(_hlx_dlss_start)
+        except Exception as e:
+            decky.logger.exception("hlx dlss setup")
+            return {"ok": False, "log": str(e)}
+        if r["ok"]:
+            decky.logger.info("HLX DLSS set-up started (NVIDIA's DLSS DLL licence accepted by the user)")
+        return r
+
+    async def cancel_hlx_dlss_setup(self):
+        return await asyncio.to_thread(_hlx_dlss_cancel)
+
+    async def remove_mako_model(self):
+        m = await asyncio.to_thread(_mako_remove)
+        return {"ok": not m["installed"], "log": "" if not m["installed"] else "could not remove " + m["path"]}
+
     async def rollback_kyty(self):
         """Back to the Kyty the last install replaced; the one installed now becomes the previous."""
         if _game_running():
@@ -3089,22 +3539,6 @@ class Plugin:
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 
-    async def set_upscaler(self, title_id, upscaler):
-        """The game's upscaler, in the in-game menu's file; "default": none there (title-defaults decide)."""
-        if upscaler not in UPSCALERS + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not an upscaler of a game"}
-        if upscaler == "fsr3" and not await asyncio.to_thread(_binary_has, _emulator(), FSR3_MARK):
-            return {"ok": False, "log": "the Kyty in use has no FSR 3.1 (Kyty)"}
-        if upscaler == "hlx_fsr4_full" and not await asyncio.to_thread(_hlx_full_supported):
-            return {"ok": False, "log": "HLX FSR 4 Full is not in the Kyty or HelixSR release in use"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_UPSCALER",
-                                    None if upscaler == "default" else upscaler)
-        except OSError as e:
-            decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
     async def set_upscale_preset(self, title_id, preset):
         """The game's render preset, in the in-game menu's file (KYTY_UPSCALE_PRESET, which Kyty keeps when it
         rewrites the file); "default": none there, the game's own size."""
@@ -3138,7 +3572,7 @@ class Plugin:
     async def get_graphics(self, title_id):
         """PPSA38500 graphics settings: the catalogue, whether the engine is on (not turned off in the env file) and
         the file it reads, that file's values, and the last run's status (<file>.status.json) when there is one."""
-        if title_id != GFX_TITLE:
+        if _canon(title_id) != GFX_TITLE:
             return None
         def work():
             path, on = _gfx_path(title_id)
@@ -3157,7 +3591,7 @@ class Plugin:
         """One value in the game's graphics settings file (None: the game's own); key None: every value goes
         (Reset). Every other key of the file stays. Only while the engine is on for the game and no game runs (the
         game's Home menu rewrites the file)."""
-        if title_id != GFX_TITLE or (key is not None and key not in GFX_BY_ID):
+        if _canon(title_id) != GFX_TITLE or (key is not None and key not in GFX_BY_ID):
             return {"ok": False, "log": "not a graphics setting"}
         if key is not None and value is not None and not _gfx_value_ok(GFX_BY_ID[key], value):
             return {"ok": False, "log": "not a value for that setting"}
@@ -3222,38 +3656,27 @@ class Plugin:
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 
-    async def set_upscale_output(self, title_id, output):
-        """The game's output resolution, in the in-game menu's file (KYTY_UPSCALE_OUTPUT: 1800, 1440 with HLX, 1080
-        with the game's own upscaler where checked); "default": no line, 4K (the game's own)."""
-        if output not in UPSCALE_OUTPUTS + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not an output resolution of a game"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_UPSCALE_OUTPUT",
-                                    None if output == "default" else output)
-        except OSError as e:
-            decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
+    async def get_image_plan(self, title_id):
+        if not _title_ok(title_id):
+            return {"plan": None, "values": {}, "env_sets": {}, "stale": False}
+        return await asyncio.to_thread(_image_plan, title_id)
 
-    async def set_upscaler_sharpness(self, title_id, sharpness):
-        """FSR 3.1 (Kyty)'s sharpening, in the in-game menu's file; "default": none there (the game's choice)."""
-        if sharpness not in SHARPNESS + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not a sharpness of a game"}
+    async def set_image_option(self, title_id, key, value):
+        """An image pipeline row's value in the in-game menu's file (IMAGE_KEYS); "default": no line (the env file's or
+        Kyty's default). Kyty reads it at the game's next start; its Home menu shows and changes the same lines."""
+        allowed = IMAGE_KEYS.get(key) if isinstance(key, str) else None
+        if not allowed or not _title_ok(title_id) or not (value == "default" or value in allowed):
+            return {"ok": False, "log": "not an image setting of a game"}
+        # (the checks of the former set_upscaler: an upscaler the Kyty or HelixSR in use has)
+        if key == "KYTY_UPSCALER" and value == "fsr3" and not await asyncio.to_thread(_binary_has, _emulator(), FSR3_MARK):
+            return {"ok": False, "log": "the Kyty in use has no FSR 3.1.4 (Kyty)"}
+        if key == "KYTY_UPSCALER" and value == "hlx_fsr4_full" and not await asyncio.to_thread(_hlx_full_supported):
+            return {"ok": False, "log": "HLX FSR 4 Full is not in the Kyty or HelixSR release in use"}
+        if key == "KYTY_UPSCALE_OUTPUT" and value == "":
+            value = "2160"  # 4K as a line: a title default's output (Demon's Souls 1440) would apply without one (G41)
         try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_UPSCALER_SHARPNESS",
-                                    None if sharpness == "default" else sharpness)
-        except OSError as e:
-            decky.logger.exception("menu file")
-            return {"ok": False, "log": str(e)}
-        return {"ok": True}
-
-    async def set_flip_rate(self, title_id, rate):
-        """The game's flip rate cap, in the in-game menu's file; "default": none there."""
-        if rate not in FLIP_RATES + ("default",) or not _title_ok(title_id):
-            return {"ok": False, "log": "not a flip rate of a game"}
-        try:
-            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), "KYTY_FLIP_RATE",
-                                    None if rate == "default" else rate)
+            await asyncio.to_thread(_keys_write, os.path.join(MENU_DIR, title_id), key,
+                                    None if value in ("default", "") else value)
         except OSError as e:
             decky.logger.exception("menu file")
             return {"ok": False, "log": str(e)}
@@ -3452,7 +3875,8 @@ class Plugin:
 
     async def set_flag(self, title_id, name, value):
         """Sets a Kyty switch (value None: no line for it) in the game's env file, or with no title id in
-        env-default. Only KYTY_ names (and KYTYPS5_OOM_ADJ) and plain values; env-default refuses the names the wrapper decides."""
+        env-default. Only KYTY_ names (and KYTYPS5_OOM_ADJ, KYTYPS5_TRINITY) and plain values; env-default refuses the names
+        the wrapper decides."""
         if not isinstance(name, str) or not FLAG_NAME.fullmatch(name) or \
                 (value is not None and (not isinstance(value, str) or not FLAG_VALUE.fullmatch(value))):
             return {"ok": False, "log": "not a Kyty switch and value"}

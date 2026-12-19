@@ -16,8 +16,16 @@
     },
     "stamp": "45719603|1793449281144566900",
     "attribute3": "0x400000",
-    "ps5_pro_enhanced": true
+    "ps5_pro_enhanced": true,
+    "title_ids": [
+      "PPSA01341",
+      "PPSA01342"
+    ],
+    "untested_title_ids": [
+      "PPSA01342"
+    ]
   },
+  "note": "PPSA01342 (EU) added 2026-12-18 to title_ids without a check here (gaps.md G29; the user's decision 'Ship untested, marked'): no EU copy was hashed or run, so whether its 01.007.000 executable is this build is not known. Kyty's fingerprint and runtime checks refuse a different executable (the game then keeps its own TAA). The menu and Decky mark the upscaler and FSR 3 options 'Not checked on this game yet' (untested_title_ids). Checked on PPSA01341 only.",
   "imports": {
     "count": 1180,
     "libraries": [

@@ -265,6 +265,13 @@ inline int StepOfLevel(const StepMode& m, int level) {
 }
 
 // ---- A continuous scale (PPSA38500: render size = output * scale, scale in [0.2, 1]) ----
+// The scale the rows' percentages and Game refer to: the game's own. A start with a Kyty upscaler has the setter patched
+// to its render preset's scale (gamePatch.cpp, KYTY_RENDER_PRESET_PATCH), which the run script already picked from this
+// row (gaps.md G39); taking that as the base applied the percent twice (Scale 50 % running 720p was labelled
+// "100 % · 720p", 50 % came to 432p: gaps.md G61). With the patch the base is the PS5's shipped scale.
+inline double BaseScale(double setter_scale, double ps5_scale, bool preset_patched) {
+	return preset_patched && ps5_scale > 0 ? ps5_scale : setter_scale;
+}
 // The scale for a choice: Scale is a percent of the game's start scale, Fixed a height at `output_h`; Game and Default
 // the game's start scale. Kept inside [0.2, max_scale].
 inline double ScaleFor(const Choice& c, double game_scale, double max_scale, int output_h) {

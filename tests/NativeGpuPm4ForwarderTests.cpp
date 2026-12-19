@@ -176,6 +176,25 @@ void TestNopsOnly() {
 	Check(pkts.size() == 2, "no body packets from NOPs");
 }
 
+// libPsml's PSSR packet (R_PSSR, pssr.h: version 2 body, 92 dwords): the GPU's CP would skip it, and without
+// KYTY_NATIVE_PSSR the translator emits nothing for it (it is noted once, never refused, never run twice).
+void TestPssrNop() {
+	constexpr uint32_t R_PSSR = 0x1Bu;
+	Pm4Translator        t;
+	std::vector<uint32_t> dcb;
+	std::vector<uint32_t> body(92, 0u);
+	body[52] = 0x32525350u; // the Extension's magic
+	body[53] = 40u;         // its dwords
+	Append(dcb, IT_NOP, body, false, R_PSSR);
+	Append(dcb, IT_NOP, std::vector<uint32_t>(52, 0u), false, R_PSSR); // a version 1 packet
+	auto r = t.Translate(dcb);
+	Check(r.ok, "a DCB with PSSR packets translates");
+	Check(r.stats.nops == 2, "both PSSR NOPs counted as NOPs");
+	auto pkts = Decode(r.ib);
+	CheckPreambleHead(pkts);
+	Check(pkts.size() == 2, "nothing is emitted for a PSSR packet by default");
+}
+
 void TestContextShadowAcrossDcbs() {
 	Pm4Forwarder t;
 	std::vector<uint32_t> dcb1;
@@ -8903,6 +8922,7 @@ int main() {
 
 void RunAllCases() {
 	TestNopsOnly();
+	TestPssrNop();
 	TestContextShadowAcrossDcbs();
 	TestShaderDetection();
 	TestIndirectContextExpansion();

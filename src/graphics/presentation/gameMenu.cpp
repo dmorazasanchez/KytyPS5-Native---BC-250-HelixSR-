@@ -1170,4 +1170,8 @@ void DrawGameMenu(vk::Extent2D extent) {
 	ImGui::PopStyleColor(2);
 }
 
+// 12-20 merge: Etisare's menu V2 housekeeping (menu-file migration, fallback notices, the image pipeline's plan
+// file) has no counterpart in our menu; systemOverlay still calls the tick once a frame.
+void GameMenuTick() noexcept {}
+
 } // namespace Libs::Graphics

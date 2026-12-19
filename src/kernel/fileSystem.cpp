@@ -13,6 +13,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "loader/padGlyphs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -379,6 +380,14 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name, 
 	Common::LockGuard lock(m_mutex);
 
 	const std::string normalized = NormalizeGuestPath(mounted_name);
+
+	// KYTY_PAD_GLYPHS: the game's loose prompt archive is the one the controller-glyph switch built (loader/padGlyphs.h)
+	if (const auto glyphs = Loader::PadGlyphs::Overlay(normalized); !glyphs.empty()) {
+		if (read_only != nullptr) {
+			*read_only = true;
+		}
+		return Common::PathFromUtf8(glyphs);
+	}
 
 	// Match the entire guest path so a mount root works with or without a trailing slash.
 	const auto mounted_path = Common::FixDirectorySlash(normalized);

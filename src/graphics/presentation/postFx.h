@@ -21,6 +21,12 @@ struct Range {
 [[nodiscard]] const char* EnvName(Value v);
 [[nodiscard]] int         Get(Value v);
 void                      Set(Value v, int value); // clamped to the range
+// The image pipeline's one Sharpening row (KYTY_SHARPEN: game | off | 1..10; imagePipeline.h): -1 Game, 0 Off, 1..10.
+// Read at start (ImagePipeline::StartSharpen: the former KYTY_UPSCALER_SHARPNESS / KYTY_POSTFX_SHARPEN without it).
+[[nodiscard]] int SharpenStep();
+// Sets it: with `kyty_upscaler` the upscaler sharpens (NativeUpscaler) and CAS here is off; else CAS at step x 10. Never
+// both. KYTY_POSTFX_SHARPEN is no longer written (SaveLines): the menu writes KYTY_SHARPEN.
+void SetSharpenStep(int step, bool kyty_upscaler);
 void                      Reset();                 // every value neutral
 // A value is not neutral (the LUT's strength counts only with a LUT file named).
 [[nodiscard]] bool        Active();

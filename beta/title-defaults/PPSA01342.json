@@ -1,5 +1,9 @@
 {
+  "upscale_output": "2560x1440",
   "env": {
-    "KYTY_DIRECT_MEMORY_SHRINK_MB": "1536"
+    "KYTY_DIRECT_MEMORY_SHRINK_MB": "1536",
+    "KYTY_UPSCALER_RR_COMPOSITE": "1",
+    "KYTY_UPSCALER_FIT": "1",
+    "KYTY_HLX_DEFER_FREE": "1"
   }
 }

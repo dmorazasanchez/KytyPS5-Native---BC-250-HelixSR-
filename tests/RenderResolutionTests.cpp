@@ -3,6 +3,7 @@
 #include "loader/renderDrsBounds.h"
 #include "loader/renderResolution.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -90,6 +91,13 @@ int main() {
 	CHECK(HeightOf(ScaleFor(Choice {}, 0.5, q, 2160), 2160) == 1080);
 	CHECK(ScaleFor(Choice {Kind::Fixed, 720}, q, q, 7200) >= 0.2);
 	CHECK(MaxPercent(q, q) == 100);
+	// G61: a Kyty upscaler's start (setter patched to the ultra_performance preset, 1/3): the rows refer to the PS5's 2/3
+	const double up = 1.0 / 3.0, base = BaseScale(up, q, true);
+	CHECK(base == q && BaseScale(up, q, false) == up && BaseScale(up, 0, true) == up);
+	CHECK(HeightOf(ScaleFor(Choice {Kind::Scale, 50}, base, std::max(q, up), 2160), 2160) == 720);  // what runs
+	CHECK(HeightOf(ScaleFor(Choice {Kind::Scale, 100}, base, std::max(q, up), 2160), 2160) == 1440); // the PS5's
+	CHECK(HeightOf(ScaleFor(Choice {Kind::Game, 0}, base, std::max(q, up), 2160), 2160) == 1440);
+	CHECK(MaxPercent(base, std::max(q, up)) == 100);
 	CHECK(MaxPercent(q, 0.7666667) == 115);
 	CHECK(MaxPercent(0.5, q) == 133);
 

@@ -1,0 +1,886 @@
+{
+  "schema": "kyty-image-options",
+  "version": 1,
+  "comment": "The image pipeline's rows, options, labels, texts and measured costs (image-pipeline-design.md sections 3-5). One catalog for Kyty's Home menu (compiled in as src/graphics/native_gpu/imageOptionsCatalog.h by tools/image-options/gen_image_options.py; image_pipeline_tests checks that header against this file) and the Decky plugin (bundled by rollup). Values are the menu-file values (KYTY_UPSCALER, ...); keys are the design's stage keys.",
+  "groups": [
+    {
+      "key": "graphics",
+      "label": "Graphics"
+    },
+    {
+      "key": "display",
+      "label": "Display"
+    },
+    {
+      "key": "advanced",
+      "label": "Advanced"
+    }
+  ],
+  "rows": [
+    {
+      "key": "render",
+      "label": "Render resolution",
+      "group": "graphics",
+      "menu_key": "KYTY_RENDER_RESOLUTION",
+      "description": "How big the game renders. Game: what it renders on a PS5. Scale: a share of that, in the game's current mode. Fixed: one height.",
+      "options": [
+        {
+          "key": "game",
+          "value": "game",
+          "label": "Game",
+          "description": "What the game renders on a PS5 (its own dynamic resolution where it has one)."
+        },
+        {
+          "key": "scale",
+          "value": "scale",
+          "label": "Scale",
+          "description": "A share of the PS5 render size for the game's current mode; the next row picks it."
+        },
+        {
+          "key": "fixed",
+          "value": "fixed",
+          "label": "Fixed",
+          "description": "One render height; the next row picks it."
+        }
+      ]
+    },
+    {
+      "key": "render_value",
+      "label": "Scale",
+      "alt_label": "Height",
+      "group": "graphics",
+      "menu_key": "KYTY_RENDER_RESOLUTION",
+      "description": "The render size: the row shows the height it comes to, and with a Kyty upscaler the DLSS ratio name for the output.",
+      "options": []
+    },
+    {
+      "key": "lowest",
+      "label": "Lowest",
+      "group": "graphics",
+      "menu_key": "KYTY_RENDER_RESOLUTION",
+      "description": "The smallest size the game's dynamic resolution may drop to in a heavy scene (900p on a PS5). Never above the upper limit.",
+      "options": []
+    },
+    {
+      "key": "upscaler",
+      "label": "Upscaler",
+      "group": "graphics",
+      "menu_key": "KYTY_UPSCALER",
+      "description": "Which upscaler rebuilds the image from the render size to the output.",
+      "options": [
+        {
+          "key": "game",
+          "value": "game",
+          "label": "Game's own",
+          "description": "The game's own upscaler (its TAA or FSR), as on a PS5."
+        },
+        {
+          "key": "fsr31",
+          "value": "fsr3",
+          "label": "FSR 3.1.4 (Kyty)",
+          "description": "AMD FSR 3.1.4 upscaler (FidelityFX SDK 1.1.4) run by Kyty itself, with Kyty's fixes; no helper program."
+        },
+        {
+          "key": "fsr4_lite",
+          "value": "hlx_fsr4",
+          "label": "HLX FSR 4.1.2 Lite",
+          "description": "AMD FSR 4 (Lite network) in the HLX helper."
+        },
+        {
+          "key": "fsr4_full",
+          "value": "hlx_fsr4_full",
+          "label": "HLX FSR 4.1.2 Full",
+          "description": "AMD FSR 4 (full network) in the HLX helper: sharper and slower than Lite."
+        },
+        {
+          "key": "dlss",
+          "value": "hlx_dlss_e",
+          "label": "HLX DLSS (Model E)",
+          "description": "NVIDIA DLSS Model E in the HLX helper (needs its one-time setup)."
+        }
+      ]
+    },
+    {
+      "key": "source",
+      "label": "Image source",
+      "group": "graphics",
+      "menu_key": "KYTY_IMAGE_SOURCE",
+      "description": "What the upscaler is fed. Standard: the game's TAA inputs. PSSR: the game's PS5 Pro image path (colour, depth, motion, jitter); the chosen upscaler runs on it.",
+      "options": [
+        {
+          "key": "taa",
+          "value": "standard",
+          "label": "Standard",
+          "description": "The game's TAA inputs (the base PS5 path)."
+        },
+        {
+          "key": "pssr",
+          "value": "pssr",
+          "label": "PSSR (as on PS5 Pro)",
+          "description": "The game's PS5 Pro image path; the upscaler chosen above runs on it. From the next start."
+        }
+      ]
+    },
+    {
+      "key": "sharpen",
+      "label": "Sharpening",
+      "group": "graphics",
+      "menu_key": "KYTY_SHARPEN",
+      "description": "One sharpening for the picture: the upscaler's own with a Kyty upscaler (RCAS in FSR 3.1.4, the helper's in HLX), AMD CAS otherwise. Never both.",
+      "options": [
+        {
+          "key": "game",
+          "value": "game",
+          "label": "Game",
+          "description": "What the game asks for (its TAA titles: none); no CAS."
+        },
+        {
+          "key": "off",
+          "value": "off",
+          "label": "Off",
+          "description": "No sharpening."
+        },
+        {
+          "key": "1",
+          "value": "1",
+          "label": "1",
+          "description": "Sharpening 0.1."
+        },
+        {
+          "key": "2",
+          "value": "2",
+          "label": "2",
+          "description": "Sharpening 0.2."
+        },
+        {
+          "key": "3",
+          "value": "3",
+          "label": "3",
+          "description": "Sharpening 0.3."
+        },
+        {
+          "key": "4",
+          "value": "4",
+          "label": "4",
+          "description": "Sharpening 0.4."
+        },
+        {
+          "key": "5",
+          "value": "5",
+          "label": "5",
+          "description": "Sharpening 0.5."
+        },
+        {
+          "key": "6",
+          "value": "6",
+          "label": "6",
+          "description": "Sharpening 0.6."
+        },
+        {
+          "key": "7",
+          "value": "7",
+          "label": "7",
+          "description": "Sharpening 0.7."
+        },
+        {
+          "key": "8",
+          "value": "8",
+          "label": "8",
+          "description": "Sharpening 0.8."
+        },
+        {
+          "key": "9",
+          "value": "9",
+          "label": "9",
+          "description": "Sharpening 0.9."
+        },
+        {
+          "key": "10",
+          "value": "10",
+          "label": "10",
+          "description": "Sharpening 1.0 (strongest)."
+        }
+      ]
+    },
+    {
+      "key": "despeckle",
+      "label": "Despeckle",
+      "group": "graphics",
+      "menu_key": "KYTY_HLX_DESPECKLE",
+      "description": "Cleans the game's picture before the upscaler on the composite route.",
+      "options": [
+        {
+          "key": "off",
+          "value": "0",
+          "label": "Off",
+          "description": "The raw scene: keeps 1-pixel detail, can leave black specks on water."
+        },
+        {
+          "key": "specks",
+          "value": "1",
+          "label": "Specks",
+          "description": "Clamps lone pixels to their neighbours."
+        },
+        {
+          "key": "glints",
+          "value": "2",
+          "label": "Specks and glints",
+          "description": "Also tames sparkling highlights."
+        }
+      ]
+    },
+    {
+      "key": "framegen",
+      "label": "Frame generation",
+      "group": "graphics",
+      "menu_key": "KYTY_FRAMEGEN",
+      "description": "One generated frame between two real ones: the screen shows twice the game's frame rate.",
+      "options": [
+        {
+          "key": "off",
+          "value": "off",
+          "label": "Off",
+          "description": "Only the game's own frames."
+        },
+        {
+          "key": "fsr3",
+          "value": "fsr3",
+          "label": "FSR 3.1.4 FG (2x)",
+          "description": "AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes, from the game's depth and motion."
+        },
+        {
+          "key": "fsr3_dynamic",
+          "value": "fsr3_dynamic",
+          "label": "FSR 3.1.4 FG (dynamic 60)",
+          "description": "Generates only the frames the game misses for a steady 60: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes."
+        },
+        {
+          "key": "mako",
+          "value": "mako",
+          "label": "MAKO FG (2x)",
+          "description": "MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Runs in Kyty with the real frame drawn ahead, the HUD mask and the pacing lead (each under Advanced)."
+        },
+        {
+          "key": "mako_dynamic",
+          "value": "mako_dynamic",
+          "label": "MAKO FG (dynamic 60)",
+          "description": "Generates only the frames the game misses for a steady 60, at the time each refresh shows: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Kyty's runtime only."
+        }
+      ]
+    },
+    {
+      "key": "output",
+      "label": "Output",
+      "group": "display",
+      "menu_key": "KYTY_UPSCALE_OUTPUT",
+      "description": "How big the upscaled image is before Kyty shows it; the screen shows it scaled.",
+      "options": [
+        {
+          "key": "game",
+          "value": "",
+          "label": "4K (PS5)",
+          "description": "The 4K output a PS5 reports."
+        },
+        {
+          "key": "1800",
+          "value": "1800",
+          "label": "3200 x 1800",
+          "description": "The Kyty upscaler outputs 1800p."
+        },
+        {
+          "key": "1440",
+          "value": "1440",
+          "label": "2560 x 1440",
+          "description": "The Kyty upscaler outputs 1440p."
+        },
+        {
+          "key": "1080",
+          "value": "1080",
+          "label": "1920 x 1080",
+          "description": "The game is told of a 1080p output (its own upscaler)."
+        }
+      ]
+    },
+    {
+      "key": "fps_cap",
+      "label": "Frame rate cap",
+      "group": "display",
+      "menu_key": "KYTY_FLIP_RATE",
+      "description": "How often the game may show a new frame. A game whose timing follows its frames can run too fast without its own cap.",
+      "options": [
+        {
+          "key": "game",
+          "value": "title",
+          "label": "Game",
+          "description": "The rate the game asks for."
+        },
+        {
+          "key": "1x",
+          "value": "0",
+          "label": "Every refresh",
+          "description": "A new frame at every refresh."
+        },
+        {
+          "key": "2x",
+          "value": "1",
+          "label": "Every 2nd refresh",
+          "description": "At most half the refresh rate (30 at 60 Hz)."
+        },
+        {
+          "key": "3x",
+          "value": "2",
+          "label": "Every 3rd refresh",
+          "description": "At most a third of the refresh rate (20 at 60 Hz)."
+        }
+      ]
+    },
+    {
+      "key": "hlx_backend",
+      "label": "HLX DLSS backend",
+      "group": "advanced",
+      "menu_key": "KYTY_HLX_BACKEND",
+      "description": "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms at 4K, one title).",
+      "options": [
+        {
+          "key": "d3d12",
+          "value": "d3d12",
+          "label": "D3D12 (default, faster)",
+          "description": "vkd3d-proton."
+        },
+        {
+          "key": "vulkan",
+          "value": "vulkan",
+          "label": "Vulkan",
+          "description": "HelixSR's Vulkan kernels (built once, about 23 minutes)."
+        }
+      ]
+    },
+    {
+      "key": "fit",
+      "label": "Upscaler memory fit",
+      "group": "advanced",
+      "menu_key": "KYTY_UPSCALER_FIT",
+      "description": "Sizes the upscaler's shared textures and context to the render and output sizes instead of 4K.",
+      "options": [
+        {
+          "key": "off",
+          "value": "0",
+          "label": "Off",
+          "description": "The 4K layout."
+        },
+        {
+          "key": "on",
+          "value": "1",
+          "label": "On",
+          "description": "Sized to the job (FSR 3.1 706 -> 334 MiB, HLX FSR 4 677 -> 477 MiB at 1440p)."
+        }
+      ]
+    },
+    {
+      "key": "mako_runtime",
+      "label": "MAKO FG runtime",
+      "group": "advanced",
+      "menu_key": "KYTY_MAKO_FG_RUNTIME",
+      "description": "Who runs MAKO FG's frame blend. Kyty (default): Kyty itself, from MAKO FG's model files, with the game's own motion vectors. MAKO FG's program: the mako-fg-host program (the default only when KYTY_MAKO_FG_HOST is set).",
+      "options": [
+        {
+          "key": "kyty",
+          "value": "kyty",
+          "label": "Kyty (default)",
+          "description": "No extra program; 46.70 against 46.53 fps with the program, its 327-356 MB not needed (n=3+3, one title)."
+        },
+        {
+          "key": "host",
+          "value": "host",
+          "label": "MAKO FG's program",
+          "description": "mako-fg-host from MAKO FG's release (KYTY_MAKO_FG_HOST)."
+        }
+      ]
+    },
+    {
+      "key": "mako_draw_ahead",
+      "label": "MAKO FG real frame drawn ahead",
+      "group": "advanced",
+      "menu_key": "KYTY_MAKO_FG_DRAW_AHEAD",
+      "description": "The real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3, one title).",
+      "options": [
+        {
+          "key": "on",
+          "value": "1",
+          "label": "On",
+          "description": "Default."
+        },
+        {
+          "key": "off",
+          "value": "0",
+          "label": "Off",
+          "description": "The real frame's image is drawn at its time."
+        }
+      ]
+    },
+    {
+      "key": "mako_hud_mask",
+      "label": "MAKO FG HUD mask",
+      "group": "advanced",
+      "menu_key": "KYTY_MAKO_FG_HUD_MASK",
+      "description": "With Kyty's runtime: keeps the HUD in place in generated frames, found by comparing each frame with the game's HUD-less frame (fixed HUD text no longer looks doubled). Needs a profile with a HUD-less frame. No measurable fps cost, +0.4 ms to ready (n=3, one title).",
+      "options": [
+        {
+          "key": "on",
+          "value": "1",
+          "label": "On",
+          "description": "Default."
+        },
+        {
+          "key": "off",
+          "value": "0",
+          "label": "Off",
+          "description": "The HUD moves with the scene in generated frames."
+        }
+      ]
+    },
+    {
+      "key": "mako_pace_lead",
+      "label": "MAKO FG pacing lead",
+      "group": "advanced",
+      "menu_key": "KYTY_MAKO_FG_PACE_LEAD",
+      "description": "The real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. With draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 % (n=1, one title).",
+      "options": [
+        {
+          "key": "on",
+          "value": "1",
+          "label": "On",
+          "description": "Default."
+        },
+        {
+          "key": "off",
+          "value": "0",
+          "label": "Off",
+          "description": "Handed over at its time."
+        }
+      ]
+    },
+    {
+      "key": "pro_mode",
+      "label": "Pro console mode",
+      "group": "advanced",
+      "menu_key": "KYTYPS5_TRINITY",
+      "description": "PS5 Pro mode (--trinity) for a game whose param.sfo allows it: the game takes its PS5 Pro paths (PSSR among them) and Kyty adds 1216 MiB to its memory. The game's env file sets it (KYTYPS5_TRINITY=1).",
+      "options": [
+        {
+          "key": "off",
+          "value": "0",
+          "label": "Off",
+          "description": "The base PS5, as the game runs today."
+        },
+        {
+          "key": "on",
+          "value": "1",
+          "label": "On",
+          "description": "PS5 Pro mode from the next start."
+        }
+      ]
+    }
+  ],
+  "reasons": [
+    {
+      "code": "no_hook",
+      "text": "Not available for this game"
+    },
+    {
+      "code": "memory",
+      "text": "Needs {mib} MiB more than this game leaves"
+    },
+    {
+      "code": "needs",
+      "text": "Needs {row} {value}"
+    },
+    {
+      "code": "not_with",
+      "text": "Not with {row} {value}"
+    },
+    {
+      "code": "hdr_only",
+      "text": "HDR only"
+    },
+    {
+      "code": "sdr_only",
+      "text": "SDR only"
+    },
+    {
+      "code": "untested",
+      "text": "Not checked on this game yet"
+    },
+    {
+      "code": "missing:mako_package",
+      "text": "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)"
+    },
+    {
+      "code": "missing:mako_dynamic",
+      "text": "Not in this Kyty build"
+    },
+    {
+      "code": "missing:hlx_full",
+      "text": "Not in this HelixSR release"
+    },
+    {
+      "code": "missing:hlx_dlss",
+      "text": "Not built on this PC yet: build it with no game running, in the Decky plugin's Setup tab or with --setup-helix-dlss"
+    },
+    {
+      "code": "missing:hlx_helper",
+      "text": "The HLX helper is not on this PC"
+    },
+    {
+      "code": "missing:helixsr",
+      "text": "No HelixSR release on this PC"
+    },
+    {
+      "code": "missing:proton",
+      "text": "Needs Proton 11.0 on this PC"
+    },
+    {
+      "code": "below_render",
+      "text": "Smaller than the render size"
+    },
+    {
+      "code": "set_by_env",
+      "text": "Set by the env file"
+    },
+    {
+      "code": "dynamic_only",
+      "text": "This game's profile takes the dynamic mode only"
+    },
+    {
+      "code": "start_once",
+      "text": "Start the game once to check what this game supports"
+    },
+    {
+      "code": "pro_unchecked",
+      "text": "Pro mode has not started a game on Kyty's native path yet"
+    }
+  ],
+  "when": [
+    {
+      "key": "live",
+      "text": "Changes now"
+    },
+    {
+      "key": "apply",
+      "text": "Applies with Apply; keep or revert within 15 s"
+    },
+    {
+      "key": "next_start",
+      "text": "From the next start"
+    }
+  ],
+  "dlss_ratios": [
+    {
+      "ratio": 1.0,
+      "label": "DLAA"
+    },
+    {
+      "ratio": 1.3,
+      "label": "Ultra Quality"
+    },
+    {
+      "ratio": 1.5,
+      "label": "Quality"
+    },
+    {
+      "ratio": 1.7,
+      "label": "Balanced"
+    },
+    {
+      "ratio": 2.0,
+      "label": "Performance"
+    },
+    {
+      "ratio": 3.0,
+      "label": "Ultra Performance"
+    }
+  ],
+  "preset_heights": [
+    {
+      "preset": "dlaa",
+      "height": 2160
+    },
+    {
+      "preset": "ultra_quality",
+      "height": 1656
+    },
+    {
+      "preset": "quality",
+      "height": 1440
+    },
+    {
+      "preset": "balanced",
+      "height": 1296
+    },
+    {
+      "preset": "performance",
+      "height": 1080
+    },
+    {
+      "preset": "ultra_performance",
+      "height": 720
+    }
+  ],
+  "memory": {
+    "comment": "Kyty's additions in MiB. Upscalers: GPU + anon footprint by render -> output height (render and output rounded up to 1080 / 1440 / 2160; 1800 counts as 2160), with KYTY_UPSCALER_FIT; without it every size takes the 2160 -> 2160 layout. HLX FSR 4.1.2 Full is not measured: Lite's numbers.",
+    "upscaler_source": "upscaler-memory-diet.md section 2b (M1, M2: bench without a game, n=1 a cell)",
+    "upscaler": [
+      {
+        "option": "fsr3",
+        "render": 1080,
+        "output": 1080,
+        "mib": 200
+      },
+      {
+        "option": "fsr3",
+        "render": 1080,
+        "output": 1440,
+        "mib": 240
+      },
+      {
+        "option": "fsr3",
+        "render": 1080,
+        "output": 2160,
+        "mib": 350
+      },
+      {
+        "option": "fsr3",
+        "render": 1440,
+        "output": 1440,
+        "mib": 334
+      },
+      {
+        "option": "fsr3",
+        "render": 1440,
+        "output": 2160,
+        "mib": 444
+      },
+      {
+        "option": "fsr3",
+        "render": 2160,
+        "output": 2160,
+        "mib": 706
+      },
+      {
+        "option": "hlx_fsr4",
+        "render": 1080,
+        "output": 1080,
+        "mib": 332
+      },
+      {
+        "option": "hlx_fsr4",
+        "render": 1080,
+        "output": 1440,
+        "mib": 449
+      },
+      {
+        "option": "hlx_fsr4",
+        "render": 1080,
+        "output": 2160,
+        "mib": 571
+      },
+      {
+        "option": "hlx_fsr4",
+        "render": 1440,
+        "output": 1440,
+        "mib": 477
+      },
+      {
+        "option": "hlx_fsr4",
+        "render": 1440,
+        "output": 2160,
+        "mib": 600
+      },
+      {
+        "option": "hlx_fsr4",
+        "render": 2160,
+        "output": 2160,
+        "mib": 677
+      },
+      {
+        "option": "hlx_dlss_e",
+        "render": 1080,
+        "output": 1080,
+        "mib": 414
+      },
+      {
+        "option": "hlx_dlss_e",
+        "render": 1080,
+        "output": 1440,
+        "mib": 507
+      },
+      {
+        "option": "hlx_dlss_e",
+        "render": 1080,
+        "output": 2160,
+        "mib": 775
+      },
+      {
+        "option": "hlx_dlss_e",
+        "render": 1440,
+        "output": 1440,
+        "mib": 545
+      },
+      {
+        "option": "hlx_dlss_e",
+        "render": 1440,
+        "output": 2160,
+        "mib": 813
+      },
+      {
+        "option": "hlx_dlss_e",
+        "render": 2160,
+        "output": 2160,
+        "mib": 907
+      }
+    ],
+    "framegen_fsr3": 200,
+    "framegen_fsr3_source": "nativeUpscaler.cpp frame generation memory guard (its own ~200 MB); David's measurement 250-330 MiB MemAvailable (ISSUES.md 8b5f492d9 note)",
+    "framegen_mako": 356,
+    "framegen_mako_source": "ISSUES.md 2026-12-17 MAKO FG first runs: mako-fg-host RSS 327-356 MB (n=1)",
+    "pssr": 310,
+    "pssr_source": "ISSUES.md 2026-12-18 00:58 TAA vs PSSR comparison: MemAvailable about 280 MiB lower (n=2); the PSSR library's blocks 246 + 64 MiB"
+  },
+  "titles": [
+    {
+      "title": "PPSA38500",
+      "name": "GTA VI",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA01547",
+      "region_of": "PPSA38500",
+      "name": "GTA VI",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA29660",
+      "region_of": "PPSA38500",
+      "name": "GTA VI",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA01341",
+      "name": "Demon's Souls",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA01342",
+      "region_of": "PPSA01341",
+      "name": "Demon's Souls",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA26344",
+      "name": "Ghost of Yotei",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA03671",
+      "name": "Marvel's Wolverine",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA21564",
+      "name": "Astro Bot",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA07631",
+      "name": "Saros",
+      "budget_mib": null
+    },
+    {
+      "title": "PPSA01317",
+      "name": "Gran Turismo 7",
+      "budget_mib": null
+    }
+  ],
+  "costs": [
+    {
+      "row": "upscaler",
+      "option": "hlx_fsr4",
+      "title": "PPSA38500",
+      "case": "2560x1440 -> 3840x2160",
+      "ms": 5.02,
+      "mib": null,
+      "n": 3,
+      "source": "ISSUES.md 2026-12-12 12:51 HLX FSR 4 tier series"
+    },
+    {
+      "row": "upscaler",
+      "option": "hlx_fsr4_full",
+      "title": "PPSA38500",
+      "case": "2560x1440 -> 3840x2160",
+      "ms": 8.8,
+      "mib": null,
+      "n": 3,
+      "source": "ISSUES.md 2026-12-12 12:51 HLX FSR 4 Full first runs"
+    },
+    {
+      "row": "upscaler",
+      "option": "hlx_dlss_e",
+      "title": "PPSA38500",
+      "case": "2560x1440 -> 3840x2160, D3D12",
+      "ms": 4.4,
+      "mib": null,
+      "n": 2,
+      "source": "ISSUES.md 2026-12-11 13:47 GTA VI D2 series"
+    },
+    {
+      "row": "upscaler",
+      "option": "fsr3",
+      "title": "PPSA03671",
+      "case": "1664x936 -> 2560x1440",
+      "ms": 1.65,
+      "mib": null,
+      "n": 1,
+      "source": "ISSUES.md 2026-12-12 08:48 FSR 3.1 (Kyty) on Wolverine"
+    },
+    {
+      "row": "upscaler",
+      "option": "hlx_fsr4",
+      "title": "PPSA03671",
+      "case": "-> 2560x1440",
+      "ms": 2.9,
+      "mib": null,
+      "n": 1,
+      "source": "ISSUES.md 2026-12-12 08:52 Wolverine HLX control"
+    },
+    {
+      "row": "upscaler",
+      "option": "fsr3",
+      "title": "PPSA01341",
+      "case": "1920x1080 -> 2560x1440, composite route",
+      "ms": 1.63,
+      "mib": null,
+      "n": 6,
+      "source": "ISSUES.md 2026-12-13 03:32 Demon's Souls composite-route series"
+    },
+    {
+      "row": "source",
+      "option": "pssr",
+      "title": "PPSA38500",
+      "case": "against the standard route, HLX FSR 4",
+      "ms": 1.5,
+      "mib": 280,
+      "n": 2,
+      "source": "ISSUES.md 2026-12-18 00:58 TAA vs PSSR comparison"
+    },
+    {
+      "row": "framegen",
+      "option": "mako",
+      "title": "PPSA38500",
+      "case": "MAKO stage per generated frame",
+      "ms": 4.1,
+      "mib": 356,
+      "n": 1,
+      "source": "ISSUES.md 2026-12-17 MAKO FG latency and host RSS"
+    }
+  ]
+}
