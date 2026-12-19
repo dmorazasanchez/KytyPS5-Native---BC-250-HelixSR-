@@ -43,7 +43,7 @@ for name in KYTY_PRESENT_TILED_IMPORT KYTY_PRESENT_DCC_IMPORT KYTY_PRESENT_DCC_C
             KYTY_PAD_TRACKPADS KYTY_PAD_FOLLOW KYTY_PAD_FOLLOW_IDLE_MS KYTY_PAD_HAPTIC_RUMBLE \
             KYTY_STEAM_GRIP_HAPTICS KYTY_STEAM_GRIP_GAIN KYTY_AVPLAYER_CONVERT KYTY_AVPLAYER_TRIM \
             KYTY_AVPLAYER_THREADS KYTY_AVPLAYER_THREAD_PRIO KYTY_AVPLAYER_DROP KYTY_AVPLAYER_STATS \
-            KYTY_GEM_LOCK_STATS KYTY_VRR_TRACE KYTY_QUIET_PLAY; do
+            KYTY_GEM_LOCK_STATS KYTY_VRR_TRACE KYTY_QUIET_PLAY KYTY_FRAMEGEN_BACKEND; do
     if [[ -v "$name" ]]; then candidate_overrides["$name"]="${!name}"; fi
 done
 unset KYTY_PSSR_TRACKER_GO KYTY_PSSR_FG_TRACKER_GO KYTY_PSSR_MERGE_EOP KYTY_NATIVE_GPU_STREAM_REHEAD KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH
@@ -1059,6 +1059,10 @@ case "${selected##*/}" in
                         fi ;;
                     KYTY_NATIVE_GPU_CTX_PRIORITY)
                         case "${candidate_overrides[$name]}" in normal|low|very_low) ;; *) continue ;; esac ;;
+                    # Frame generation backend (frameGen.cpp): native-motion (12-15 Astra, experimental, strict fixed 2x SDR;
+                    # anything it cannot run falls back to FSR 3). Unset: FSR 3.
+                    KYTY_FRAMEGEN_BACKEND)
+                        [[ "${candidate_overrides[$name]}" == native-motion ]] || continue ;;
                     # Presentation pacing A/B switches (all off unless set): VRR due-time anchoring, direct detile of
                     # native display buffers, fixed-2x FG early real on idle VRR vblanks, and the SetFlip submit depth
                     # (0 off, 2..16 frames; the queue holds 16).
