@@ -3,7 +3,6 @@
 
 #include <cstdint>
 #include <ctime>
-#include <cstdlib>
 
 namespace Libs::Graphics::NativeGpu {
 
@@ -23,16 +22,8 @@ inline double HostCallNow() {
 
 struct HostCallTimer {
 	HostCallTimes::Kind kind;
-	static bool Enabled() {
-        static const bool on = [] {
-            const char* v = std::getenv("KYTY_AMM_STATS");
-            return v != nullptr && v[0] == '1';
-        }();
-        return on;
-    }
-    double t0 = Enabled() ? HostCallNow() : 0.0;
+	double              t0 = HostCallNow();
 	~HostCallTimer() {
-        if (!Enabled()) return;
 		t_host_calls.s[kind] += HostCallNow() - t0;
 		t_host_calls.n[kind]++;
 	}

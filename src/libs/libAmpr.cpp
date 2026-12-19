@@ -1,12 +1,6 @@
 #include "common/abi.h"
-
-#include "diagnostics/criticalPath.h"
-#include "common/aprArchiveCache.h"
 #include "common/archive.h"
 #include "common/assert.h"
-#include "common/directRead.h"
-#include "common/liveFlags.h"
-#include "common/amprWake.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -48,9 +42,6 @@
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
-#include <cmath>
-#include <ctime>
-#include <sys/resource.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -365,12 +356,11 @@ static void SetSubmissionComplete(uint32_t submission_id) {
 	g_submission_cv.notify_all();
 }
 
-static bool CompleteSubmission(uint32_t submission_id, Kyty::CriticalPath::Wait wait_kind) {
+static bool CompleteSubmission(uint32_t submission_id) {
 	std::unique_lock lock(g_mutex);
 	if (!g_submissions.contains(submission_id)) {
 		return false;
 	}
-	Kyty::CriticalPath::WaitScope p0_wait(wait_kind);
 	g_submission_cv.wait(lock, [submission_id] {
 		const auto it = g_submissions.find(submission_id);
 		return it == g_submissions.end() || it->second;
@@ -557,7 +547,7 @@ static int KYTY_SYSV_ABI SubmitCommandBufferAndGetId(void* command_buffer, uint3
 static int KYTY_SYSV_ABI WaitCommandBuffer(uint32_t submission_id) {
 	PRINT_NAME();
 	return KernelSyscallResult(
-	    AprShared::CompleteSubmission(submission_id, Kyty::CriticalPath::Wait::Apr) ? OK : LibKernel::KERNEL_ERROR_ESRCH);
+	    AprShared::CompleteSubmission(submission_id) ? OK : LibKernel::KERNEL_ERROR_ESRCH);
 }
 
 } // namespace Apr
@@ -689,7 +679,6 @@ struct CommandBufferState {
 	struct Command {
 		uint64_t record_offset;
 		CommandData data;
-		bool on_completion = false;
 	};
 	std::vector<Command> commands;
 	bool                 gather_scatter_valid       = false;
@@ -1190,7 +1179,7 @@ static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_
 	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), record.data(),
 	            record.size());
 	state.commands.push_back(
-	    {record_offset, CommandBufferState::KernelEventCommand {eq, id, data}, true});
+	    {record_offset, CommandBufferState::KernelEventCommand {eq, id, data}});
 	return CommitCommandBufferRecord(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE);
 }
 
@@ -1338,7 +1327,7 @@ static int ExecuteAmmMapCommandTimed(const CommandBufferState::AmmMapCommand& co
 }
 
 static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::CommandData command,
-                                uint64_t record_size, bool on_completion = false) {
+                                uint64_t record_size) {
 	std::scoped_lock      lock(g_command_buffer_mutex);
 	CommandBufferIterator it;
 	if (!GetOrCreateCommandBufferStateLocked(command_buffer, &it)) {
@@ -1352,7 +1341,7 @@ static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::Com
 
 	auto* record_addr    = reinterpret_cast<void*>(state.buffer + state.write_offset);
 	std::memset(record_addr, 0, static_cast<size_t>(record_size));
-	state.commands.push_back({state.write_offset, std::move(command), on_completion});
+	state.commands.push_back({state.write_offset, std::move(command)});
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
 
@@ -1413,7 +1402,6 @@ struct Submission {
 		int                        result      = OK;
 		uint64_t                   bytes_read  = 0;
 	};
-	size_t                 issue = 0; // mode 1: independent issue cursor; cursor retires in order
 	std::vector<ReadState> reads;         // sized to commands on the first read
 	std::vector<size_t>    in_flight;     // indices of the reads not done
 	uint64_t               pending_bytes = 0;
@@ -1423,13 +1411,33 @@ struct Submission {
 	uint64_t               seq           = 0;     // the submit order across the AMM and APR queues
 	double                 held          = 0;     // when the order between the queues first held the command at the cursor
 	bool                   warned        = false;
-	// KYTY_AMM_STATS: the run of map records being executed (between synchronization records), see CloseSeg().
-	uint32_t               seg_maps      = 0;
-	uint32_t               seg_gemva     = 0;
-	uint32_t               seg_waits     = 0;
-	double                 seg_wait_s    = 0;
-	double                 seg_t0        = 0;
+	bool                   landed        = false; // at its end: the maps made by then are in the GPU's page tables
 };
+
+// The mapper's page-table updates land some 100 us after the call that made them. The mapper does not stand behind each:
+// it goes on with its next command, and what may follow a map waits for the maps made by then: a read, before its bytes
+// go into the pages, and whatever the title can see (an address or an event written, the end of a submission).
+static std::atomic<uint64_t> g_maps_made {0}; // GemBacking's timeline point, written by the mapper's one worker
+
+static bool MapsLanded(uint64_t maps) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	const auto* gem = maps != 0 ? LibKernel::Memory::GetGemBacking() : nullptr;
+	return gem == nullptr || gem->VaLanded(maps);
+#else
+	(void)maps;
+	return true;
+#endif
+}
+
+static void WaitMapsLanded(uint64_t maps) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+	if (const auto* gem = maps != 0 ? LibKernel::Memory::GetGemBacking() : nullptr; gem != nullptr) {
+		(void)gem->WaitVaUpdates(50, maps);
+	}
+#else
+	(void)maps;
+#endif
+}
 
 // The AMM and APR queues as one consumer in submit order: a submit takes a number from one sequence for both.
 // - A read of an APR stream is not issued while a mapper submit numbered below the stream still has a record to run
@@ -1586,257 +1594,6 @@ static double NowSeconds() {
 	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// KYTY_AMM_STATS=1 also prints "[u1-stats]" every 10 s from the AMM worker: submit-to-complete latency of the AMM and
-// APR queues, the time of one map record, map records per AMM submit and per run (a run: map records executed one
-// after another with no wait, write or event record between them, the unit U1 batches), the GEM_VA ioctls and
-// page-table waits per run, U1 batches, and the CPU of the AMM thread and of the process. Counters only: no
-// per-record output.
-static bool AmmStatsOn() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_AMM_STATS");
-		return v != nullptr && v[0] == '1';
-	}();
-	return on;
-}
-
-// KYTY_AMM_U1=1 (off by default): the AMM worker runs consecutive map records of a submit as one batch whose binds
-// wait for their page tables once, at the end of the batch, instead of once each. The batch ends before anything
-// can observe its maps: before the next record that is not a map (waits, completion writes, events), before the
-// submit completes, and before the APR queue is told the maps ran (QueueOrder) or poked. A map held by an earlier
-// APR read ends it too. KYTY_AMM_U1_MAX (1-256, default 32): map records per batch at most.
-static bool U1On() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_AMM_U1");
-		const bool  r = v != nullptr && v[0] == '1';
-		std::fprintf(stderr, "[u1] AMM map batching %s (max %s)\n", r ? "ON (KYTY_AMM_U1=1)" : "off",
-		             std::getenv("KYTY_AMM_U1_MAX") != nullptr ? std::getenv("KYTY_AMM_U1_MAX") : "32");
-		return r;
-	}();
-	return on;
-}
-
-// c955d5b0's AMM map batches: on unless KYTY_AMM_VA_BATCH=0, and never together with U1.
-static bool AmmVaBatchOn() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
-	static const bool on = !U1On() && Libs::Graphics::NativeGpu::GemBacking::VaBatchSyncWanted();
-	return on;
-#else
-	return false;
-#endif
-}
-static uint32_t U1Max() {
-	static const uint32_t n = [] {
-		const char*         v = std::getenv("KYTY_AMM_U1_MAX");
-		const unsigned long x = v != nullptr ? std::strtoul(v, nullptr, 0) : 0ul;
-		return x >= 1 && x <= 256 ? static_cast<uint32_t>(x) : 32u;
-	}();
-	return n;
-}
-
-// Microseconds, 3 buckets per octave up to ~2^21 us.
-struct U1LogHist {
-	std::array<std::atomic<uint64_t>, 64> b {};
-	void Add(double us) {
-		const int i = us <= 0 ? 0 : std::min(63, static_cast<int>(3.0 * std::log2(1.0 + us)));
-		b[static_cast<size_t>(i)].fetch_add(1, std::memory_order_relaxed);
-	}
-	// Takes and clears the window: the count, and the upper bounds (ms) of the buckets holding p50/p90/p99 and the max.
-	void Take(uint64_t* n, double* p50, double* p90, double* p99, double* max) {
-		std::array<uint64_t, 64> h {};
-		uint64_t                 total = 0;
-		for (size_t i = 0; i < h.size(); i++) {
-			h[i] = b[i].exchange(0, std::memory_order_relaxed);
-			total += h[i];
-		}
-		*n                  = total;
-		const auto upper    = [](size_t i) { return (std::exp2(static_cast<double>(i + 1) / 3.0) - 1.0) / 1000.0; };
-		const auto quantile = [&](double q) {
-			uint64_t acc = 0;
-			for (size_t i = 0; i < h.size(); i++) {
-				acc += h[i];
-				if (static_cast<double>(acc) >= q * static_cast<double>(total)) {
-					return upper(i);
-				}
-			}
-			return 0.0;
-		};
-		*p50 = total != 0 ? quantile(0.5) : 0;
-		*p90 = total != 0 ? quantile(0.9) : 0;
-		*p99 = total != 0 ? quantile(0.99) : 0;
-		*max = 0;
-		for (size_t i = h.size(); i-- > 0;) {
-			if (h[i] != 0) {
-				*max = upper(i);
-				break;
-			}
-		}
-	}
-};
-// Exact values 0..64, 65 = more.
-struct U1CountHist {
-	std::array<std::atomic<uint64_t>, 66> b {};
-	void Add(uint64_t v) { b[std::min<uint64_t>(v, 65)].fetch_add(1, std::memory_order_relaxed); }
-	void Take(uint64_t* n, uint64_t* sum, uint64_t* p50, uint64_t* p90, uint64_t* max) {
-		std::array<uint64_t, 66> h {};
-		*n = *sum = *p50 = *p90 = *max = 0;
-		for (size_t i = 0; i < h.size(); i++) {
-			h[i] = b[i].exchange(0, std::memory_order_relaxed);
-			*n += h[i];
-			*sum += h[i] * i;
-			if (h[i] != 0) {
-				*max = i;
-			}
-		}
-		uint64_t acc   = 0;
-		bool     got50 = false;
-		for (size_t i = 0; i < h.size() && *n != 0; i++) {
-			acc += h[i];
-			if (!got50 && acc * 2 >= *n) {
-				*p50  = i;
-				got50 = true;
-			}
-			if (acc * 10 >= *n * 9) {
-				*p90 = i;
-				break;
-			}
-		}
-	}
-};
-struct U1Stats {
-	U1LogHist             amm_latency, apr_latency, map_time, run_time, flush_time;
-	U1CountHist           maps_per_submit, runs_per_submit, maps_per_run, gemva_per_run, waits_per_run, batch_maps;
-	std::atomic<uint64_t> run_wait_us {0};
-	std::atomic<uint64_t> runs {0};
-};
-static U1Stats g_u1;
-
-// The map records of an AMM submit and its runs of consecutive map records, as submitted (the batching opportunity).
-static void U1NoteSubmit(const std::vector<CommandBufferState::Command>& commands) {
-	uint64_t maps = 0, runs = 0, run = 0;
-	for (const auto& c: commands) {
-		if (std::holds_alternative<CommandBufferState::AmmMapCommand>(c.data)) {
-			maps++;
-			run++;
-		} else if (run != 0) {
-			runs++;
-			run = 0;
-		}
-	}
-	runs += run != 0 ? 1 : 0;
-	g_u1.maps_per_submit.Add(maps);
-	g_u1.runs_per_submit.Add(runs);
-}
-
-// A counter the BC-250 amdgpu exports as a module parameter; -1 when this kernel has none.
-static int64_t U1KernelCounter(const char* name) {
-	char path[128];
-	std::snprintf(path, sizeof(path), "/sys/module/amdgpu/parameters/%s", name);
-	FILE* f = std::fopen(path, "re");
-	if (f == nullptr) {
-		return -1;
-	}
-	long long v = -1;
-	if (std::fscanf(f, "%lld", &v) != 1) {
-		v = -1;
-	}
-	std::fclose(f);
-	return v;
-}
-
-// "[u1-kernel]": per-second rates of the kernel's counters (all processes): page-table jobs (SDMA jobs or CPU
-// commits), TLB flushes, GEM_VA2 ioctls/ops/refusals/fallbacks, K1 in-place REPLACEs. n/a: not in this kernel.
-static void U1KernelCountersLine(double span, bool first) {
-	static const char* const names[] = {"bc250_pt_jobs",         "bc250_tlb_flushes",   "bc250_va2_ioctls",
-	                                    "bc250_va2_ops",         "bc250_va2_rejected",  "bc250_va2_fallbacks",
-	                                    "bc250_replace_inplace_count"};
-	static const char* const labels[] = {"pt-jobs", "tlb-flushes", "va2-ioctls", "va2-ops", "va2-refused", "va2-fallbacks",
-	                                     "k1-inplace"};
-	constexpr size_t         kN       = sizeof(names) / sizeof(names[0]);
-	static int64_t           prev[kN];
-	char                     line[600];
-	int                      o = std::snprintf(line, sizeof(line), "[u1-kernel] %.1fs", span);
-	for (size_t i = 0; i < kN; i++) {
-		const int64_t v = U1KernelCounter(names[i]);
-		if (!first && o >= 0 && static_cast<size_t>(o) < sizeof(line)) {
-			if (v < 0 || prev[i] < 0) {
-				o += std::snprintf(line + o, sizeof(line) - static_cast<size_t>(o), " %s n/a;", labels[i]);
-			} else {
-				o += std::snprintf(line + o, sizeof(line) - static_cast<size_t>(o), " %s %.0f/s;", labels[i],
-				                   static_cast<double>(v - prev[i]) / span);
-			}
-		}
-		prev[i] = v;
-	}
-	if (!first) {
-		std::fprintf(stderr, "%s\n", line);
-	}
-}
-
-// From the AMM worker, unlocked: one line per 10 s.
-static void U1StatsMaybePrint() {
-	static double   since = 0, cpu_thread0 = 0, cpu_proc0 = 0;
-	const double    now   = NowSeconds();
-	if (since != 0 && now - since < 10.0) {
-		return;
-	}
-	struct timespec ts {};
-	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-	const double  cpu_thread = static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
-	struct rusage ru {};
-	getrusage(RUSAGE_SELF, &ru);
-	const double cpu_proc = static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
-	                        static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1e-6;
-	if (since == 0) {
-		since       = now;
-		cpu_thread0 = cpu_thread;
-		cpu_proc0   = cpu_proc;
-		U1KernelCountersLine(0.0, true);
-		return;
-	}
-	const double span = now - since;
-	char         line[1600];
-	int          o    = 0;
-	const auto   put  = [&](const char* fmt, auto... a) {
-        if (o >= 0 && static_cast<size_t>(o) < sizeof(line)) {
-            o += std::snprintf(line + o, sizeof(line) - static_cast<size_t>(o), fmt, a...);
-        }
-	};
-	const auto lat = [&](const char* name, U1LogHist& h) {
-		uint64_t n;
-		double   p50, p90, p99, mx;
-		h.Take(&n, &p50, &p90, &p99, &mx);
-		put(" %s n=%llu p50<%.2f p90<%.2f p99<%.2f max<%.1f ms;", name, static_cast<unsigned long long>(n), p50, p90, p99, mx);
-	};
-	const auto cnt = [&](const char* name, U1CountHist& h) {
-		uint64_t n, sum, p50, p90, mx;
-		h.Take(&n, &sum, &p50, &p90, &mx);
-		put(" %s n=%llu avg %.2f p50 %llu p90 %llu max %llu%s;", name, static_cast<unsigned long long>(n),
-		    n != 0 ? static_cast<double>(sum) / static_cast<double>(n) : 0.0, static_cast<unsigned long long>(p50),
-		    static_cast<unsigned long long>(p90), static_cast<unsigned long long>(mx), mx == 65 ? "+" : "");
-	};
-	const uint64_t runs    = g_u1.runs.exchange(0, std::memory_order_relaxed);
-	const uint64_t wait_us = g_u1.run_wait_us.exchange(0, std::memory_order_relaxed);
-	put("[u1-stats] %.1fs u1=%d runs %.0f/s page-table wait %.2f ms/s;", span, U1On() ? 1 : 0, static_cast<double>(runs) / span,
-	    static_cast<double>(wait_us) / 1000.0 / span);
-	lat("amm-submit", g_u1.amm_latency);
-	lat("apr-submit", g_u1.apr_latency);
-	lat("map-record", g_u1.map_time);
-	lat("run", g_u1.run_time);
-	lat("flush", g_u1.flush_time);
-	cnt("maps/submit", g_u1.maps_per_submit);
-	cnt("runs/submit", g_u1.runs_per_submit);
-	cnt("maps/run", g_u1.maps_per_run);
-	cnt("gemva/run", g_u1.gemva_per_run);
-	cnt("waits/run", g_u1.waits_per_run);
-	cnt("maps/batch", g_u1.batch_maps);
-	put(" cpu amm-thread %.1f%% process %.2f cores", (cpu_thread - cpu_thread0) * 100.0 / span, (cpu_proc - cpu_proc0) / span);
-	std::fprintf(stderr, "%s\n", line);
-	U1KernelCountersLine(span, false);
-	since       = now;
-	cpu_thread0 = cpu_thread;
-	cpu_proc0   = cpu_proc;
-}
-
 static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
 	const uint64_t value = wait.is_counter
 	                           ? g_counters[wait.source].load(std::memory_order_acquire)
@@ -1877,8 +1634,7 @@ public:
 
 	CommandEngine(size_t priorities, uint32_t workers, const char* name, bool mapper)
 	    : m_mapper(mapper), m_queues(priorities), m_pieces(priorities) {
-
-		(void)s_cross.Get(); // start the live reader before the engines, so it outlives their workers
+		s_engines[mapper ? 1 : 0] = this;
 		for (uint32_t i = 0; i < workers; i++) {
 			m_workers.emplace_back([this, name](std::stop_token stop) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
@@ -1889,51 +1645,50 @@ public:
 				Run(stop);
 			});
 		}
-		s_wake.Attach(mapper, m_signal);
 	}
 
 	~CommandEngine() {
-		s_wake.Detach(m_mapper);
 		{
 			std::scoped_lock lock(m_mutex);
 			for (auto& w: m_workers) {
 				w.request_stop();
 			}
 		}
-		m_signal.workers.notify_all();
-		m_signal.sleepers.notify_all();
-		m_workers.clear(); // join before any worker-visible member goes away
+		m_cv.notify_all();
 	}
 
 	void Submit(uint32_t priority, Submission submission) {
 		std::scoped_lock lock(m_mutex);
 		submission.priority = priority;
 		m_queues[priority].push_back(std::move(submission));
-		m_signal.Notify();
+		m_events.fetch_add(1, std::memory_order_release);
+		m_cv.notify_one();
+	}
+
+	// Something this engine may wait on moved in the other one: a counter written, a read done, a map run, a submit
+	// complete. Lock-free (the other engine calls it under its own mutex): the event count makes a worker that is about to
+	// sleep see it. Nobody is woken when nothing here waits: the pokes come with every read and every map.
+	void Poke() {
+		m_events.fetch_add(1);
+		if (m_watchers.load() != 0) {
+			m_cv.notify_one();
+		}
 	}
 
 private:
-	// Adapted from Superkeka #68. One fast address poller, other workers retain
-	// the local 2 ms safety poll. The existing registry protects lifetime.
-	static bool OnePoller() {
-		static const bool on = [] { const char* v=std::getenv("KYTY_APR_ONE_POLLER"); return v && v[0]=='1'; }();
-		return on;
-	}
-	void HandPoll() {
-		if (OnePoller() && !m_polling) m_signal.sleepers.notify_one();
-	}
 	static constexpr size_t kNone = std::numeric_limits<size_t>::max();
 
-	// The fork always poked. Preserve that default when no override is supplied.
-	inline static const Common::Live::Int s_cross {"KYTY_AMPR_CROSS_WAKE", 1};
-	inline static Common::AmprWake s_wake;
-	Common::AmprSignal m_signal;
+	inline static CommandEngine* s_engines[2] = {}; // APR, AMM
+	std::atomic<uint64_t>        m_events {0};      // submits and the other engine's pokes, for sleeping workers
+	std::atomic<uint32_t>        m_watchers {0};    // workers asleep with a timer because a submission waits
+	bool                         m_polling = false; // under m_mutex: one of them polls an address
 
 	struct Piece {
 		Submission* s;
 		size_t      read; // command index
 		uint64_t    offset;
 		uint64_t    size;
+		uint64_t    maps; // g_maps_made as the read was issued
 	};
 
 	static bool IsRead(const Submission& s, size_t index) {
@@ -1943,13 +1698,7 @@ private:
 		return std::get<CommandBufferState::ReadFileCommand>(s.commands[index].data);
 	}
 
-	void Complete(Submission& submission, int result, uint32_t error_offset) {
-		if (AmmStatsOn()) {
-			CloseSeg(submission);
-			if (submission.submitted != 0) {
-				(m_mapper ? g_u1.amm_latency : g_u1.apr_latency).Add((NowSeconds() - submission.submitted) * 1e6);
-			}
-		}
+	void Complete(const Submission& submission, int result, uint32_t error_offset) {
 		g_queue_order.Done(m_mapper, submission.seq);
 		PokeOther();
 		AprShared::WriteResult(submission.result, result, error_offset);
@@ -1962,45 +1711,8 @@ private:
 		}
 	}
 
-	// KYTY_AMM_STATS: the run of map records of `s` ends (a record that is not a map, a retired wait, the end).
-	static void CloseSeg(Submission& s) {
-		if (s.seg_maps == 0) {
-			return;
-		}
-		g_u1.maps_per_run.Add(s.seg_maps);
-		g_u1.gemva_per_run.Add(s.seg_gemva);
-		g_u1.waits_per_run.Add(s.seg_waits);
-		g_u1.run_time.Add((NowSeconds() - s.seg_t0) * 1e6);
-		g_u1.run_wait_us.fetch_add(static_cast<uint64_t>(s.seg_wait_s * 1e6), std::memory_order_relaxed);
-		g_u1.runs.fetch_add(1, std::memory_order_relaxed);
-		s.seg_maps = s.seg_gemva = s.seg_waits = 0;
-		s.seg_wait_s = s.seg_t0 = 0;
-	}
-
-	// Runs a record outside m_mutex; a map record under KYTY_AMM_STATS is timed and counted into the run of `s`.
-	static int RunRecord(Submission& s, const CommandBufferState::Command& command, bool map) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-		if (map && AmmStatsOn()) {
-			const auto   h0 = Libs::Graphics::NativeGpu::t_host_calls;
-			const double t0 = NowSeconds();
-			const int    r  = ExecuteCommand(command);
-			const auto&  h1 = Libs::Graphics::NativeGpu::t_host_calls;
-			using K         = Libs::Graphics::NativeGpu::HostCallTimes;
-			g_u1.map_time.Add((NowSeconds() - t0) * 1e6);
-			if (s.seg_maps == 0) {
-				s.seg_t0 = t0;
-			}
-			s.seg_maps++;
-			s.seg_gemva += static_cast<uint32_t>(h1.n[K::GemVa] - h0.n[K::GemVa]);
-			s.seg_waits += static_cast<uint32_t>(h1.n[K::VaWait] - h0.n[K::VaWait]);
-			s.seg_wait_s += h1.s[K::VaWait] - h0.s[K::VaWait];
-			return r;
-		}
-#endif
-		(void)s;
-		(void)map;
-		return ExecuteCommand(command);
-	}
+	// Nothing left to issue or run: the last command is past, or one failed.
+	static bool Ended(const Submission& s) { return s.error_index != kNone || s.cursor == s.commands.size(); }
 
 	static void Fail(Submission& s, size_t index, int result) {
 		if (index < s.error_index) {
@@ -2011,11 +1723,7 @@ private:
 
 	// Under m_mutex: issues the reads at the cursor that may go, as pieces. False when the read at the cursor waits
 	// (the pending limits, an overlap) or failed.
-	// The current dev queue contract stays intact. Only read-only tails or terminal
-	// counter/event completions may be passed; address writes, waits, maps and failures
-	// remain barriers. Aggregate pending work is bounded across lookahead submissions.
-	bool IssueReads(Submission& s, std::deque<Piece>& pieces, bool* waiting,
-	                const std::deque<Submission>* q = nullptr, size_t before = 0, size_t retire = kNone) {
+	bool IssueReads(Submission& s, std::deque<Piece>& pieces, bool* waiting) {
 		while (s.cursor < s.commands.size() && IsRead(s, s.cursor)) {
 			const auto& r = Read(s, s.cursor);
 			if (s.in_flight.size() >= kMaxPendingReads || (s.pending_bytes != 0 && s.pending_bytes + r.size > kMaxPendingBytes)) {
@@ -2026,32 +1734,11 @@ private:
 				*waiting = true;
 				return false;
 			}
-			const auto overlaps = [&](const Submission& other) {
-				for (size_t k: other.in_flight) {
-					const auto& o = Read(other, k);
-					if (r.size != 0 && o.size != 0 && r.destination < o.destination + o.size &&
-					    o.destination < r.destination + r.size) return true;
+			for (size_t k: s.in_flight) {
+				const auto& o = Read(s, k);
+				if (r.size != 0 && o.size != 0 && r.destination < o.destination + o.size && o.destination < r.destination + r.size) {
+					return false;
 				}
-				return false;
-			};
-			if (overlaps(s)) return false;
-            // Do not write across an earlier unretired completion-address write.
-            if (retire != kNone && r.size != 0) {
-                for (size_t j = retire; j < s.cursor; ++j) {
-                    const auto* w = std::get_if<CommandBufferState::WriteAddressCommand>(&s.commands[j].data);
-                    if (w && r.destination < w->address + 8 && w->address < r.destination + r.size) return false;
-                }
-            }
-			if (q != nullptr) {
-				size_t total_reads = s.in_flight.size();
-				uint64_t total_bytes = s.pending_bytes;
-				for (size_t j = 0; j < before; ++j) {
-					if (overlaps((*q)[j])) return false;
-					total_reads += (*q)[j].in_flight.size();
-					total_bytes += (*q)[j].pending_bytes;
-				}
-				if (total_reads >= 128 || (total_bytes && (r.size > (128ull << 20u) ||
-				    total_bytes > (128ull << 20u) - r.size))) return false;
 			}
 			if (s.reads.empty()) {
 				s.reads.resize(s.commands.size());
@@ -2075,138 +1762,45 @@ private:
 				s.cursor++;
 				continue;
 			}
+			const uint64_t maps = g_maps_made.load(std::memory_order_acquire);
 			for (uint64_t at = 0; at < r.size;) {
 				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
-				pieces.push_back({&s, s.cursor, at, next - at});
+				pieces.push_back({&s, s.cursor, at, next - at, maps});
 				state.pieces_left++;
 				at = next;
 			}
 			s.in_flight.push_back(s.cursor);
-			if (q != nullptr) {
-				static std::atomic<uint64_t> issued {0};
-				static const bool profile = [] { const char* v = std::getenv("KYTY_LOG_APR_IO"); return v && v[0] == 49; }();
-				if (profile) {
-					const auto n = issued.fetch_add(1, std::memory_order_relaxed) + 1;
-					if (n == 1 || n % 1024 == 0) std::fprintf(stderr, "APR lookahead: %llu reads issued ahead\n", static_cast<unsigned long long>(n));
-				}
-			}
 			s.pending_bytes += r.size;
 			s.cursor++;
 		}
 		return true;
 	}
 
-	// KYTY_APR_LOOKAHEAD: 0 = off; 1 = same-buffer reads past completion writes; 2 (default) = conservative cross-submission lookahead across up to
-	// 4 following submissions past counter/event tails; 3 = also look past already-satisfied waits.
-	static int LookaheadMode() {
-		static const int mode = [] {
-			const char* v = std::getenv("KYTY_APR_LOOKAHEAD");
-			int m = 2; // conservative mode 2 default on
-			if (v != nullptr && v[0] != '\0') {
-				if (std::strcmp(v, "0") == 0) {
-					m = 0;
-				} else if (std::strcmp(v, "3") == 0) {
-					m = 3;
-				} else if (std::strcmp(v, "1") == 0) {
-                    m = 1;
-                } else if (std::strcmp(v, "2") == 0) {
-					m = 2;
-				}
-			}
-			std::fprintf(stderr, "APR lookahead: mode=%d (%s)\n", m,
-			             m == 0 ? "disabled" : (m == 1 ? "same-submission completion lookahead" : (m == 3 ? "cross-submission + satisfied waits" : "conservative cross-submission")));
-			return m;
-		}();
-		return mode;
-	}
-
-	static bool SafeTail(const Submission& s, int mode) {
-		if (s.busy || s.error_index != kNone) {
-			return false;
-		}
-		for (size_t i = s.cursor; i < s.commands.size(); ++i) {
-			const auto& d = s.commands[i].data;
-			if (std::holds_alternative<CommandBufferState::WriteCounterCommand>(d) ||
-			    std::holds_alternative<CommandBufferState::KernelEventCommand>(d)) {
-				continue;
-			}
-			if (mode >= 3) {
-				if (const auto* w = std::get_if<CommandBufferState::WaitCommand>(&d); w != nullptr && IsWaitSatisfied(*w)) {
-					continue;
-				}
-			}
-			return false;
-		}
-		return true;
-	}
-
-	void IssueAhead(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
-		const int mode = LookaheadMode();
-		if (mode < 2) {
-			return;
-		}
-		for (size_t k = 1; k < q.size() && k <= 4; ++k) {
-			if (!SafeTail(q[k - 1], mode) || q[k].busy || q[k].error_index != kNone) {
-				return;
-			}
-			IssueReads(q[k], pieces, waiting, &q, k);
-		}
-	}
-
-    // MastaG mode 1 adapted to the local bounded APR engine. Never look past waits,
-    // maps, ordinary writes, or overlapping destinations. The independent cursor
-    // issues reads but all completion writes retire in original program order.
-    void IssueWithin(Submission& s, std::deque<Piece>& pieces, bool* waiting) {
-        s.issue = std::max(s.issue, s.cursor);
-        while (s.issue < s.commands.size() && s.error_index == kNone) {
-            if (!IsRead(s, s.issue)) {
-                if (!s.commands[s.issue].on_completion) return;
-                ++s.issue;
-                continue;
-            }
-            const size_t retire = s.cursor;
-            s.cursor = s.issue;
-            const bool ok = IssueReads(s, pieces, waiting, nullptr, 0, retire);
-            s.issue = s.cursor;
-            s.cursor = retire;
-            if (!ok) return;
-        }
-    }
-
 	// Under m_mutex: moves the priority's submissions on as far as they go without a worker; returns the submission
-	// whose command at the cursor (not a read) is ready to run, or nullptr. Sets `waiting` when one waits on a value
-	// (CPU and GPU fence writes do not notify the engine).
+	// whose command at the cursor (not a read) is ready to run, or whose end waits for maps to land (Ended), or nullptr.
+	// Sets `waiting` when one waits on a value (CPU and GPU fence writes do not notify the engine).
 	Submission* Advance(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting, bool* poll) {
 		while (!q.empty()) {
 			Submission& s = q.front();
 			if (s.busy) {
 				return nullptr;
 			}
-			if (!m_mapper && LookaheadMode() == 1) {
-                if (s.error_index == kNone) IssueWithin(s, pieces, waiting);
-                while (s.cursor < s.issue && s.cursor < s.error_index && IsRead(s, s.cursor) &&
-                       std::find(s.in_flight.begin(), s.in_flight.end(), s.cursor) == s.in_flight.end()) ++s.cursor;
-                if (s.error_index != kNone && s.cursor >= s.error_index) {
-                    if (!s.in_flight.empty()) return nullptr;
-                    Complete(s, s.error, static_cast<uint32_t>(s.commands[s.error_index].record_offset));
-                    q.pop_front();
-                    continue;
-                }
-                if (s.cursor < s.commands.size() && IsRead(s, s.cursor)) return nullptr;
-                // Later reads may still be in flight, but the earlier completion write may retire.
-            } else {
-                if (s.error_index == kNone) IssueReads(s, pieces, waiting);
+			if (s.error_index == kNone) {
+				IssueReads(s, pieces, waiting);
+			}
 			if (!s.in_flight.empty()) {
-				if (!m_mapper && s.error_index == kNone) IssueAhead(q, pieces, waiting);
 				return nullptr; // a barrier, the end or a failure waits for the reads before it
+			}
+			if (Ended(s) && !s.landed && !MapsLanded(g_maps_made.load(std::memory_order_acquire))) {
+				s.busy = true;
+				return &s; // Run waits for them without the lock
 			}
 			if (s.error_index != kNone) {
 				Complete(s, s.error, static_cast<uint32_t>(s.commands[s.error_index].record_offset));
 				q.pop_front();
-                continue;
-            }
-            }
-            if (s.cursor == s.commands.size()) {
+				continue;
+			}
+			if (s.cursor == s.commands.size()) {
 				Complete(s, OK, 0);
 				q.pop_front();
 				continue;
@@ -2215,24 +1809,11 @@ private:
 				return nullptr;
 			}
 			if (const auto* wait = std::get_if<CommandBufferState::WaitCommand>(&s.commands[s.cursor].data);
-			    wait != nullptr) {
-				if (!IsWaitSatisfied(*wait)) {
-					*waiting = true;
-					// A counter only the engines write: its writer pokes. An address the CPU or the GPU writes: polled.
-					*poll = *poll || !wait->is_counter;
-					return nullptr;
-				}
-				// Inline retirement of already-satisfied waits: avoids unlock/ExecuteCommand(no-op)/relock dispatch.
-				if (m_mapper && AmmStatsOn()) {
-					CloseSeg(s);
-				}
-				LogCommand(s.commands[s.cursor], OK, s.priority);
-				s.cursor++;
-				if (m_mapper) {
-					g_queue_order.MapperRan(s.seq, s.cursor);
-					PokeOther();
-				}
-				continue;
+			    wait != nullptr && !IsWaitSatisfied(*wait)) {
+				*waiting = true;
+				// A counter only the engines write: its writer pokes. An address the CPU or the GPU writes: polled.
+				*poll = *poll || !wait->is_counter;
+				return nullptr;
 			}
 			if (const auto* m = std::get_if<CommandBufferState::AmmMapCommand>(&s.commands[s.cursor].data);
 			    m_mapper && m != nullptr && m->size != 0 && QueueOrderOn() &&
@@ -2279,20 +1860,27 @@ private:
 
 	// The other engine, poked when this one moves on something it may wait for.
 	void PokeOther() const {
-		if (s_wake.PokeOther(m_mapper, s_cross.Get() == 1)) {
-			static const int first = std::fprintf(stderr, "[ampr] cross-engine wake delivered\n");
-			(void)first;
+		if (CommandEngine* other = s_engines[m_mapper ? 0 : 1]; other != nullptr) {
+			other->Poke();
+		}
+	}
+
+	// Under m_mutex: the caller is about to leave it for a while; with pieces queued the next worker wakes.
+	void WakeForPieces() {
+		if (std::any_of(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); })) {
+			m_events.fetch_add(1, std::memory_order_release); // a sleeper's predicate sees work
+			m_cv.notify_one();
 		}
 	}
 
 	// Workers wake one at a time: the one that finishes a piece or a command goes on itself, and one that takes a piece
 	// with more queued wakes the next. A submission waiting on a counter or on the other queue sleeps until the other
-	// engine pokes; only a wait on an address (written by the CPU or the GPU) is polled, every 100 us. A sleeper
-	// without a poll still looks every 2 ms.
+	// engine pokes; only a wait on an address (written by the CPU or the GPU) is polled, every 100 us. One sleeper
+	// watches for that, and without a poll still looks every 2 ms; the others sleep until there is work.
 	void Run(const std::stop_token& stop) {
 		std::unique_lock lock(m_mutex);
 		while (!stop.stop_requested()) {
-			const uint64_t seen    = m_signal.events.load(std::memory_order_acquire);
+			const uint64_t seen    = m_events.load(std::memory_order_acquire);
 			bool           waiting = false;
 			bool           poll    = false;
 			Submission*    barrier = nullptr;
@@ -2300,10 +1888,16 @@ private:
 				barrier = Advance(m_queues[p], m_pieces[p], &waiting, &poll);
 			}
 			if (barrier != nullptr) {
-				// c955d5b0 AMM map batches under one deferred page-table wait (KYTY_AMM_VA_BATCH, default on). Not with
-				// U1 (KYTY_AMM_U1=1), which batches the same commands its own way below.
-				if (m_mapper && AmmVaBatchOn() &&
-				    std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data)) {
+				if (Ended(*barrier)) {
+					WakeForPieces();
+					lock.unlock();
+					WaitMapsLanded(g_maps_made.load(std::memory_order_acquire));
+					lock.lock();
+					barrier->busy   = false;
+					barrier->landed = true;
+					continue;
+				}
+				if (m_mapper && std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data)) {
 					constexpr size_t kMaxAmmBatch = 64;
 					const size_t     start        = barrier->cursor;
 					size_t           end          = start + 1;
@@ -2318,8 +1912,7 @@ private:
 						}
 						end++;
 					}
-					HandPoll();
-				lock.unlock();
+					lock.unlock();
 					size_t failed_at = kNone;
 					int    failed_rc = OK;
 					size_t ran       = 0;
@@ -2329,7 +1922,7 @@ private:
 #endif
 						for (size_t i = start; i < end; i++) {
 							const auto& cmd = barrier->commands[i];
-							const int   rc  = RunRecord(*barrier, cmd, true);
+							const int   rc  = ExecuteCommand(cmd);
 							LogCommand(cmd, rc, barrier->priority);
 							ran++;
 							if (rc != OK) {
@@ -2339,18 +1932,8 @@ private:
 							}
 						}
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
-						const bool   stats    = AmmStatsOn();
-						const double flush_t0 = stats ? NowSeconds() : 0.0;
-						const auto   flush_h0 = stats ? Libs::Graphics::NativeGpu::t_host_calls : Libs::Graphics::NativeGpu::HostCallTimes {};
-						defer_va.Flush();
-						if (stats) {
-							const double flush_dt = NowSeconds() - flush_t0;
-							const auto&  flush_h1 = Libs::Graphics::NativeGpu::t_host_calls;
-							using K               = Libs::Graphics::NativeGpu::HostCallTimes;
-							g_u1.flush_time.Add(flush_dt * 1e6);
-							g_u1.batch_maps.Add(ran);
-							barrier->seg_waits += static_cast<uint32_t>(flush_h1.n[K::VaWait] - flush_h0.n[K::VaWait]);
-							barrier->seg_wait_s += flush_h1.s[K::VaWait] - flush_h0.s[K::VaWait];
+						if (const uint64_t maps = defer_va.Take(); maps != 0) {
+							g_maps_made.store(maps, std::memory_order_release);
 						}
 #endif
 					}
@@ -2362,27 +1945,20 @@ private:
 					barrier->cursor += ran;
 					g_queue_order.MapperRan(barrier->seq, barrier->cursor);
 					PokeOther();
-					if (AmmStatsOn()) {
-						HandPoll();
-				lock.unlock();
-						U1StatsMaybePrint();
-						lock.lock();
-					}
 					continue;
 				}
 				const auto& command = barrier->commands[barrier->cursor];
 				const bool  counter = std::holds_alternative<CommandBufferState::WriteCounterCommand>(command.data);
-				const bool  map     = m_mapper && std::holds_alternative<CommandBufferState::AmmMapCommand>(command.data);
-				if (m_mapper && !map && AmmStatsOn()) {
-					CloseSeg(*barrier);
+				const bool  seen    = std::holds_alternative<CommandBufferState::WriteAddressCommand>(command.data) ||
+				                  std::holds_alternative<CommandBufferState::KernelEventCommand>(command.data);
+				if (seen) {
+					WakeForPieces();
 				}
-				const bool batch = map && U1On();
-				if (batch) {
-					LibKernel::Memory::AmmBindBatchBegin();
-				}
-				HandPoll();
 				lock.unlock();
-				const int result = RunRecord(*barrier, command, map);
+				if (seen) {
+					WaitMapsLanded(g_maps_made.load(std::memory_order_acquire));
+				}
+				const int result = ExecuteCommand(command);
 				LogCommand(command, result, barrier->priority);
 				lock.lock();
 				barrier->busy = false;
@@ -2390,55 +1966,40 @@ private:
 					Fail(*barrier, barrier->cursor, result);
 				}
 				barrier->cursor++;
-				if (batch) {
-					RunBatch(*barrier, lock, result);
-				}
 				if (m_mapper) {
 					g_queue_order.MapperRan(barrier->seq, barrier->cursor);
 				}
 				if (counter || m_mapper) {
 					PokeOther();
 				}
-				if (m_mapper && AmmStatsOn()) {
-					HandPoll();
-				lock.unlock();
-					U1StatsMaybePrint();
-					lock.lock();
-				}
 				continue;
 			}
-			if (waiting && s_cross.Get() != 1) poll = true; // no peer notifications: use the 100 us fallback
 			auto queue = std::find_if(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); });
 			if (queue == m_pieces.end()) {
-				const auto moved = [&] { return stop.stop_requested() || m_signal.events.load(std::memory_order_acquire) != seen; };
-                if (waiting && poll && OnePoller()) {
-                    if (!m_polling) {
-                        static const int first = std::fprintf(stderr, "[ampr] single poller entered\n");
-                        (void)first;
-                        m_polling = true;
-                        m_signal.workers.wait_for(lock, std::chrono::microseconds(100), moved);
-                        m_polling = false;
-                    } else {
-                        m_signal.sleepers.wait_for(lock, std::chrono::microseconds(2000), [&] { return moved() || !m_polling; });
-                    }
-                } else if (waiting) {
-                    HandPoll();
-                    m_signal.workers.wait_for(lock, poll ? std::chrono::microseconds(100) : std::chrono::microseconds(2000), moved);
-                } else {
-                    HandPoll();
-                    m_signal.workers.wait(lock, moved);
-                }
+				const auto moved = [&] { return stop.stop_requested() || m_events.load() != seen; };
+				if (waiting && (m_watchers.load() == 0 || (poll && !m_polling))) {
+					m_watchers.fetch_add(1);
+					m_polling = m_polling || poll;
+					m_cv.wait_for(lock, poll ? std::chrono::microseconds(100) : std::chrono::microseconds(2000), moved);
+					m_polling = m_polling && !poll;
+					m_watchers.fetch_sub(1);
+				} else {
+					m_cv.wait(lock, moved);
+				}
 				continue;
 			}
 			const Piece piece = queue->front();
 			queue->pop_front();
-			if (std::any_of(m_pieces.begin(), m_pieces.end(), [](const auto& p) { return !p.empty(); })) {
-				m_signal.Notify();
+			if (poll && !m_polling) { // an address nobody watches meanwhile
+				m_events.fetch_add(1, std::memory_order_release); // a sleeper's predicate sees work
+				m_cv.notify_one();
+			} else {
+				WakeForPieces(); // more to read
 			}
 			const auto& r         = Read(*piece.s, piece.read);
 			const auto* host_file = piece.s->reads[piece.read].host_file;
-			HandPoll();
-				lock.unlock();
+			lock.unlock();
+			WaitMapsLanded(piece.maps);
 			uint64_t  bytes_read = 0;
 			const int result     = host_file != nullptr
 			                           ? ReadHostFileToGuest(r.file_id, host_file->path, r.file_offset + piece.offset,
@@ -2450,52 +2011,6 @@ private:
 				PokeOther(); // a map may wait for this read (QueueOrder)
 			}
 		}
-	}
-
-	// U1, under m_mutex, the batch's first map record already run (`result`): runs the submit's next records while
-	// they are maps not held by an earlier APR read (QueueOrder), up to U1Max(), then waits once for all their page
-	// tables (AmmBindBatchEnd) before returning. Until then no other record of this engine runs, the submit cannot
-	// complete, and the caller has not yet released the maps to the APR queue (MapperRan, PokeOther).
-	void RunBatch(Submission& s, std::unique_lock<std::mutex>& lock, int result) {
-		uint32_t n = 1;
-		while (result == OK && n < U1Max() && s.cursor < s.commands.size()) {
-			const auto& next = s.commands[s.cursor];
-			const auto* m    = std::get_if<CommandBufferState::AmmMapCommand>(&next.data);
-			if (m == nullptr || (m->size != 0 && QueueOrderOn() && g_queue_order.ReadHolds(s.seq, m->va, m->va + m->size) != 0)) {
-				break;
-			}
-			s.busy = true;
-			HandPoll();
-				lock.unlock();
-			result = RunRecord(s, next, true);
-			LogCommand(next, result, s.priority);
-			lock.lock();
-			s.busy = false;
-			if (result != OK) {
-				Fail(s, s.cursor, result);
-			}
-			s.cursor++;
-			n++;
-		}
-		s.busy = true;
-		HandPoll();
-				lock.unlock();
-		const double t0     = NowSeconds();
-		const bool   landed = LibKernel::Memory::AmmBindBatchEnd();
-		const double dt     = NowSeconds() - t0;
-		if (AmmStatsOn()) {
-			g_u1.flush_time.Add(dt * 1e6);
-			g_u1.batch_maps.Add(n);
-			s.seg_waits++;
-			s.seg_wait_s += dt;
-		}
-		if (!landed) {
-			EXIT("AMM U1: the page tables of %u batched map records did not land (fence timeout); stopping before the "
-			     "maps can be observed\n",
-			     n);
-		}
-		lock.lock();
-		s.busy = false;
 	}
 
 	// Under m_mutex: whether the command at the cursor of `s` (on [va, va + size)) waits for the submit `holder` of the
@@ -2563,7 +2078,7 @@ private:
 
 	const bool                          m_mapper;
 	std::mutex                          m_mutex;
-	bool                                m_polling = false; // under m_mutex
+	std::condition_variable             m_cv;
 	std::vector<std::deque<Submission>> m_queues;
 	std::vector<std::deque<Piece>>      m_pieces; // the pieces of each priority's reads, in order
 	std::vector<std::jthread>           m_workers;
@@ -2617,10 +2132,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	submission.commands  = std::move(state.commands);
 	submission.result    = result;
 	submission.id        = id;
-	submission.submitted = LogAmm() || AmmStatsOn() ? NowSeconds() : 0.0;
-	if (amm && AmmStatsOn()) {
-		U1NoteSubmit(submission.commands);
-	}
+	submission.submitted = LogAmm() ? NowSeconds() : 0.0;
 	(amm ? amm_engine : apr_engine).Submit(priority, std::move(submission));
 	return OK;
 }
@@ -2643,59 +2155,46 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) 
 }
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-static const Common::Live::Int g_apr_direct("KYTY_APR_DIRECT", 0);
-// KYTY_APR_DIRECT (live; off by default; superkeka ecdcf1e4 brought mode 1): APR reads of plain host files go from the
-// disk to the title's buffer without the page cache (O_DIRECT, common/directRead.h), as the PS5's APR does (device to
-// title memory; the console has no host cache). A big title keeps most of the BC-250's RAM resident, and a buffered
-// read path keeps refilling and evicting a page cache that cannot hold the title's re-reads anyway.
-//   0  buffered reads (pread into the guest's memory).
-//   1  every read lands in an aligned buffer of its APR thread and is copied to the destination: no page cache, one
-//      copy as before (out of a buffer that stays in the CPU's cache instead of out of the page cache).
-//   2  the whole blocks of a read go straight into the destination, without a copy; only its partial first and last
-//      blocks go through the thread's buffer. Reads that cannot go that way are done as in mode 1: a destination that
-//      is not aligned like the file offset, fewer than 32 KiB of whole blocks, and a destination the kernel cannot pin
-//      (EFAULT). With the GEM backing that last one is every block that is resident in a GPU buffer (a TTM mapping,
-//      VM_PFNMAP: get_user_pages does not work on it); only blocks still in the memfd take a read without a copy.
-//      The kernel writes such a read into the pages it pinned, past the page tables: GemBacking keeps block moves away
-//      for the time of the syscall (DirectWriteEnter), but a page write-protected after the read began (the GPU
-//      resource tracker's protection) gets the rest of the read without a fault.
-// The file system's alignment is asked per file (statx, else the block size). A file whose file system refuses
-// O_DIRECT, and a direct read that fails (EINVAL, an I/O error), are read buffered instead, the rest of that read
-// included; one stderr line the first time. Archive members stay buffered (KYTY_APR_HOST_ARCHIVE,
-// KYTY_APR_ARCHIVE_CACHE: they go through the archive reader).
-// What the other switches do with it: KYTY_APR_LOOKAHEAD only changes when the engine issues its reads, not how one is
-// read, and works the same. KYTY_APR_FADVISE sets the page cache's read-ahead of the buffered descriptor; a direct
-// read has no read-ahead (the kernel reads exactly the aligned span asked for, as FADVISE=random does), so it only
-// counts for reads that fall back. KYTY_APR_VIA_ALIAS is for buffered reads too: a direct read writes (mode 2) or
-// copies (mode 1) into the guest's own mapping.
+// KYTY_APR_DIRECT=1: APR reads go from the disk to the title's buffer without the page cache, as the PS5's
+// APR does (its reads are device to title memory; the console has no host cache). On the BC-250 a big title keeps
+// ~12 GiB resident and leaves the host ~3 GB, so a buffered read path kept refilling and evicting a page cache that
+// could not hold the title's re-reads anyway. O_DIRECT cannot read into the title's buffers (GPU buffer mappings
+// cannot be pinned), so each APR thread reads into an aligned buffer of its own and copies.
+static bool AprDirect() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_APR_DIRECT");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
 
 // The host files of APR reads, opened at their first read and kept open: a title's reads come by the thousand a second
 // from a few hundred files, and pread serves them from any thread. fd -1: an archive member or a file that did not open
-// (read the old way, which reports it). `direct`: a second descriptor with O_DIRECT, opened at the file's first read
-// with KYTY_APR_DIRECT on (-1: not yet, -2: the file system does not take it).
+// (read the old way, which reports it). `direct`: opened with O_DIRECT (AprDirect, where the file system takes it).
 struct AprFile {
-	int                       fd     = -1;
-	int                       direct = -1;
-	Common::DirectRead::Align align;
+	int  fd     = -1;
+	bool direct = false;
 };
-static AprFile AprHostFd(uint32_t file_id, const std::filesystem::path& host_path, bool want_direct) {
+static AprFile AprHostFd(uint32_t file_id, const std::filesystem::path& host_path) {
 	static std::mutex                            mutex;
 	static std::unordered_map<uint32_t, AprFile> fds;
 	std::scoped_lock                             lock(mutex);
-	auto                                         it = fds.find(file_id);
-	if (it == fds.end()) {
-		if (fds.size() >= 512 || Common::IsArchivePath(host_path)) {
-			return {};
-		}
-		AprFile f;
+	if (auto it = fds.find(file_id); it != fds.end()) {
+		return it->second;
+	}
+	if (fds.size() >= 512 || Common::IsArchivePath(host_path)) {
+		return {};
+	}
+	AprFile f;
+	if (AprDirect()) {
+		f.fd     = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+		f.direct = f.fd >= 0;
+	}
+	if (f.fd < 0) {
 		f.fd = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
-		if (f.fd < 0) {
-			return {};
-		}
-		// KYTY_APR_FADVISE=random (default) | normal | sequential: the access hint for the title's files. A title's
-		// streamer reads small pieces spread over huge files; the kernel's read-ahead (read_ahead_kb, often 1 MiB)
-		// then reads data nobody asked for. With RANDOM the disk reads only what the title asks (and what
-		// AprReadahead asks with WILLNEED, which still works). On the BC-250's PCIe 2.0 x2 M.2 that bandwidth counts.
+		// KYTY_APR_FADVISE=random (default) | normal | sequential: the access hint for a buffered file. The title's
+		// streamer reads small pieces spread over huge files, and the page cache's read-ahead (read_ahead_kb) then
+		// read data nobody asked for, where the PS5's APR reads only what is asked, from the device to memory.
 		static const int advice = [] {
 			const char* v = std::getenv("KYTY_APR_FADVISE");
 			if (v != nullptr && std::strcmp(v, "normal") == 0) {
@@ -2706,34 +2205,84 @@ static AprFile AprHostFd(uint32_t file_id, const std::filesystem::path& host_pat
 			}
 			return POSIX_FADV_RANDOM;
 		}();
-		if (advice != POSIX_FADV_NORMAL) {
+		if (f.fd >= 0 && advice != POSIX_FADV_NORMAL) {
 			::posix_fadvise(f.fd, 0, 0, advice);
 		}
-		it = fds.emplace(file_id, f).first;
 	}
-	if (want_direct && it->second.direct == -1) {
-		it->second.direct = Common::DirectRead::Open(host_path.c_str(), &it->second.align);
-		if (it->second.direct < 0) {
-			it->second.direct = -2;
-			static bool told = false;
-			if (!told) {
-				told = true;
-				std::fprintf(stderr, "APR: no O_DIRECT for %s (and maybe more files): read buffered\n", host_path.c_str());
-			}
-		}
+	if (f.fd >= 0) {
+		fds.emplace(file_id, f);
 	}
-	return it->second;
+	return f;
 }
 
-// Reads straight into guest memory; a destination the kernel cannot write (EFAULT: a page Kyty keeps protected) goes
+// O_DIRECT reads of [file_offset, file_offset + size) into the title's memory: whole 4 KiB blocks into this thread's
+// aligned buffer, the asked bytes copied out (a copy takes a fault on a page Kyty keeps protected the way a CPU store
+// does). False: the file system refused the direct read (EINVAL) before anything was read; the caller reads buffered.
+static bool PreadDirectToGuest(int fd, uint64_t file_offset, uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+	constexpr uint64_t kAlign = 4096;
+	constexpr uint64_t kSpan  = 4ull << 20u;
+	struct Aligned {
+		uint8_t* p = nullptr;
+		~Aligned() { std::free(p); }
+	};
+	static thread_local Aligned buffer;
+	if (buffer.p == nullptr) {
+		buffer.p = static_cast<uint8_t*>(std::aligned_alloc(kAlign, kSpan));
+		if (buffer.p == nullptr) {
+			return false;
+		}
+	}
+	while (*bytes_read < size) {
+		const uint64_t at   = file_offset + *bytes_read;
+		const uint64_t from = at & ~(kAlign - 1u);
+		const uint64_t head = at - from;
+		const uint64_t want = std::min<uint64_t>(kSpan, (head + (size - *bytes_read) + kAlign - 1u) & ~(kAlign - 1u));
+		const ssize_t  n    = ::pread(fd, buffer.p, static_cast<size_t>(want), static_cast<off_t>(from));
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n < 0) {
+			return !(errno == EINVAL && *bytes_read == 0);
+		}
+		if (static_cast<uint64_t>(n) <= head) {
+			return true; // end of file
+		}
+		const uint64_t take = std::min<uint64_t>(static_cast<uint64_t>(n) - head, size - *bytes_read);
+		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.p + head, static_cast<size_t>(take));
+		*bytes_read += take;
+		if (static_cast<uint64_t>(n) < want) {
+			return true; // a short read: end of file
+		}
+	}
+	return true;
+}
+
+// KYTY_APR_ALIAS=0: reads go to the title's own CPU mapping. By default they go to the backing's permanent alias: the
+// title's mapping of a streamed range lives for one read, and filling it cost a page fault for every few pages. Only with
+// the order between the AMM and APR queues (QueueOrder), which keeps the range mapped until its reads are done.
+static bool AprAlias() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_APR_ALIAS");
+		return (v == nullptr || v[0] != '0') && QueueOrderOn();
+	}();
+	return on;
+}
+
+// Reads into guest memory; a destination the kernel cannot write (EFAULT: a page Kyty keeps protected) goes
 // through a buffer, so the copy takes the fault the way a CPU store does.
 static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uint64_t size, uint64_t* bytes_read) {
 	static thread_local std::vector<uint8_t> buffer;
 	while (*bytes_read < size) {
 		const uint64_t left = size - *bytes_read;
 		const auto     at   = static_cast<off_t>(file_offset + *bytes_read);
-		ssize_t        n    = ::pread(fd, reinterpret_cast<void*>(destination + *bytes_read),
-		                              static_cast<size_t>(std::min<uint64_t>(left, 1ull << 30u)), at);
+		const uint64_t to   = destination + *bytes_read;
+		uint64_t       run  = 0;
+		void*          host = AprAlias() ? LibKernel::Memory::BeginDeviceWrite(to, left, &run) : nullptr;
+		ssize_t        n    = ::pread(fd, host != nullptr ? host : reinterpret_cast<void*>(to),
+		                              static_cast<size_t>(std::min<uint64_t>(host != nullptr ? run : left, 1ull << 30u)), at);
+		if (n > 0 && host != nullptr) {
+			LibKernel::Memory::EndDeviceWrite(to, static_cast<uint64_t>(n));
+		}
 		if (n < 0 && errno == EINTR) {
 			continue;
 		}
@@ -2742,11 +2291,9 @@ static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uin
 			if (buffer.size() < request) {
 				buffer.resize(request);
 			}
-			do {
-				n = ::pread(fd, buffer.data(), request, at);
-			} while (n < 0 && errno == EINTR);
+			n = ::pread(fd, buffer.data(), request, at);
 			if (n > 0) {
-				std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), static_cast<size_t>(n));
+				std::memcpy(reinterpret_cast<void*>(to), buffer.data(), static_cast<size_t>(n));
 			}
 		}
 		if (n <= 0) {
@@ -2770,96 +2317,74 @@ static int ReadHostFileToGuest(uint32_t file_id, const std::filesystem::path& ho
 	if (!AprShared::IsValidGuestRange(destination, size, true)) {
 		return LibKernel::KERNEL_ERROR_EFAULT;
 	}
-	const bool archive = Common::IsArchivePath(host_path);
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-	const int direct = g_apr_direct.Get();
-	if (const AprFile f = AprHostFd(file_id, host_path, direct != 0); f.fd >= 0) {
-		if (direct != 0 && f.direct >= 0) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
-			static const Common::DirectRead::Gate gate {
-			    [](void*) { return Libs::Graphics::NativeGpu::GemBacking::DirectWriteEnter(); },
-			    [](void*) { Libs::Graphics::NativeGpu::GemBacking::DirectWriteLeave(); }, nullptr};
-			const Common::DirectRead::Gate* const moves = &gate;
-#else
-			const Common::DirectRead::Gate* const moves = nullptr;
-#endif
-			if (Common::DirectRead::Read(f.direct, f.align, file_offset, reinterpret_cast<uint8_t*>(destination), size,
-			                             direct == 2 ? Common::DirectRead::Mode::Destination : Common::DirectRead::Mode::Bounce,
-			                             moves, bytes_read)) {
-				return OK;
-			}
-			static std::atomic<bool> told {false};
-			if (!told.exchange(true)) {
-				std::fprintf(stderr, "APR: a direct read of %s failed: read buffered (said once)\n", host_path.c_str());
+	if (const AprFile f = AprHostFd(file_id, host_path); f.fd >= 0) {
+		if (!f.direct || !PreadDirectToGuest(f.fd, file_offset, destination, size, bytes_read)) {
+			if (f.direct) {
+				// The file system refused O_DIRECT for this read: read it through a descriptor without it.
+				static std::mutex                        mutex;
+				static std::unordered_map<uint32_t, int> buffered;
+				int                                      fd = -1;
+				{
+					std::scoped_lock lock(mutex);
+					auto [it, fresh] = buffered.try_emplace(file_id, -1);
+					if (fresh) {
+						it->second = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
+					}
+					fd = it->second;
+				}
+				if (fd >= 0) {
+					PreadToGuest(fd, file_offset, destination, size, bytes_read);
+				}
+			} else {
+				PreadToGuest(f.fd, file_offset, destination, size, bytes_read);
 			}
 		}
-		// Buffered: the whole read, or what a failed direct read left.
-		PreadToGuest(f.fd, file_offset, destination, size, bytes_read);
 		return OK;
 	}
 #else
 	(void)file_id;
 #endif
 
-	// Worker-local archive handle cache keeps immutable ZArchiveReader instances and their 4 MiB
-	// block caches alive across APR pieces without sharing file cursors between workers.
-	static const bool cache_on = [] {
-		const char* v = std::getenv("KYTY_APR_ARCHIVE_CACHE");
-		return v == nullptr || v[0] != '0';
-	}();
-	static const bool copy_once = [] {
-		const char* v = std::getenv("KYTY_APR_ARCHIVE_COPY_ONCE");
-		return v == nullptr || v[0] != '0';
-	}();
-	Common::File  owned_file;
-	Common::File* file = nullptr;
-	if (archive && cache_on) {
-		static thread_local Common::AprArchiveCache archive_cache;
-		file = archive_cache.Get(file_id, host_path);
-	} else {
-		if (owned_file.Open(host_path, Common::File::Mode::Read)) {
-			file = &owned_file;
-		}
-	}
-	if (file == nullptr) {
+	Common::File file;
+	if (!file.Open(host_path, Common::File::Mode::Read)) {
 		LOGF("\tAPR read missing host file: %s\n", Common::PathToString(host_path).c_str());
 		return LibKernel::KERNEL_ERROR_ENOENT;
 	}
-	const auto file_size = file->Size();
+	const auto file_size = file.Size();
 	if (file_offset >= file_size) {
+		file.Close();
 		return OK;
 	}
-	if (!file->Seek(file_offset)) {
+	if (!file.Seek(file_offset)) {
+		file.Close();
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
 	const auto readable = std::min<uint64_t>(size, file_size - file_offset);
 	if (readable == 0) {
+		file.Close();
 		return OK;
 	}
 
-	// ArchiveFile::Read already decompresses into its host TLS buffer before copying to the target,
-	// so passing guest `target` directly eliminates the redundant outer 256 KiB staging copy.
-	const bool single_copy = archive && copy_once;
 	static thread_local std::vector<uint8_t> buffer;
 	const auto buffer_size = static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));
-	if (!single_copy && buffer.size() < buffer_size) {
+	if (buffer.size() < buffer_size) {
 		buffer.resize(buffer_size);
 	}
 	while (*bytes_read < readable) {
-		const auto request = static_cast<uint32_t>(std::min<uint64_t>(buffer_size, readable - *bytes_read));
-		auto*      target  = reinterpret_cast<uint8_t*>(destination + *bytes_read);
-		uint32_t   read    = 0;
-		file->Read(single_copy ? target : buffer.data(), request, &read);
+		const auto request =
+		    static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), readable - *bytes_read));
+		uint32_t read = 0;
+		file.Read(buffer.data(), request, &read);
 		if (read == 0) {
 			break;
 		}
-		if (!single_copy) {
-			std::memcpy(target, buffer.data(), read);
-		}
+		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), read);
 		*bytes_read += read;
 	}
 
+	file.Close();
 	return OK;
 }
 
@@ -3407,7 +2932,7 @@ static int KYTY_SYSV_ABI CommandBufferWaitOnCounter(void* command_buffer, uint8_
 }
 
 static int AppendWriteAddressCommand(void* command_buffer, volatile uint64_t* address,
-                                     uint64_t value, uint64_t record_size, bool on_completion = false) {
+                                     uint64_t value, uint64_t record_size) {
 	if (command_buffer == nullptr || address == nullptr ||
 	    (reinterpret_cast<uint64_t>(address) & 7) != 0) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
@@ -3415,7 +2940,7 @@ static int AppendWriteAddressCommand(void* command_buffer, volatile uint64_t* ad
 	return AppendCommandRecord(
 	           reinterpret_cast<uint64_t>(command_buffer),
 	           CommandBufferState::WriteAddressCommand {reinterpret_cast<uint64_t>(address), value},
-	           record_size, on_completion)
+	           record_size)
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
@@ -3432,7 +2957,7 @@ static int KYTY_SYSV_ABI CommandBufferWriteAddressOnCompletion(void*            
                                                                uint64_t           value) {
 	PRINT_NAME();
 
-	return AppendWriteAddressCommand(command_buffer, address, value, WriteAddressRecordSize(value), true);
+	return AppendWriteAddressCommand(command_buffer, address, value, WriteAddressRecordSize(value));
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteCounter(void* command_buffer, uint8_t index,
@@ -3471,7 +2996,7 @@ static int KYTY_SYSV_ABI CommandBufferWriteCounterOnCompletion(void* command_buf
 		return LibKernel::KERNEL_ERROR_EPERM;
 	}
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), CommandBufferState::WriteCounterCommand {index, value},
-	                           WriteCounterOnCompletionRecordSize(value), true)
+	                           WriteCounterOnCompletionRecordSize(value))
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
@@ -3931,7 +3456,7 @@ static int KYTY_SYSV_ABI AmmSubmitCommandBufferAndGetResult(void*    command_buf
 
 static int KYTY_SYSV_ABI AmmWaitCommandBufferCompletion(uint32_t submission_id) {
 	PRINT_NAME();
-	return AprShared::CompleteSubmission(submission_id, Kyty::CriticalPath::Wait::Amm) ? OK : LibKernel::KERNEL_ERROR_ESRCH;
+	return AprShared::CompleteSubmission(submission_id) ? OK : LibKernel::KERNEL_ERROR_ESRCH;
 }
 
 } // namespace Ampr

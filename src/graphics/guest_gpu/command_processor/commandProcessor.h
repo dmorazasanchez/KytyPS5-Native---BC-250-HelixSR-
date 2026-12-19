@@ -115,6 +115,13 @@ public:
 	[[nodiscard]] uint64_t VideoOutEopFlipOrder() const;
 	// Whether `address` is a VideoOut display buffer label (its WAIT_REG_MEM_64 is WaitFlipDone's).
 	[[nodiscard]] bool IsVideoOutBufferLabel(uint64_t address) const;
+	// 12-19 merge (Superkeka aab8ba4): libSceAgcDriver's WaitUntilSafeForRendering on the display buffer whose label is
+	// at `label` (see VideoOutDriver::IsSafeForRendering); False when `label` is no display buffer's label.
+	bool WaitSafeForRendering(uint64_t label, uint64_t eop_mark, bool* safe);
+	// The WaitUntilSafeForRendering wait at `packet`: the EOP flip order when it first reached it, kept while the wait
+	// holds the processor (a suspended packet runs again). UINT64_MAX once passed.
+	uint64_t WaitSafeMark(const uint32_t* packet);
+	void     WaitSafePassed() { m_wait_safe_packet = nullptr; }
 	void ProcessPssr(const Pssr::Request& request, const Pssr::Extension* ext);
 	void TriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address = 0);
 
@@ -170,6 +177,8 @@ private:
 	uint64_t       m_flip_watermark              = UINT64_MAX;
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
+	const uint32_t* m_wait_safe_packet = nullptr; // WaitSafeMark (12-19 merge, Superkeka aab8ba4)
+	uint64_t        m_wait_safe_mark   = UINT64_MAX;
 };
 
 } // namespace Libs::Graphics

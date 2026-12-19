@@ -13,7 +13,6 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
-#include <mutex>
 #include <span>
 #include <utility>
 
@@ -28,7 +27,7 @@ namespace Libs::Graphics::NativeGpu {
 // A KFD user-mode compute queue: a PM4 ring of our own in the GPU VM of the GemBacking's render-node
 // file, submitted by writing its write pointer to a doorbell, with no CS ioctl. This is how the PS5
 // kernel gives a title its compute queues (a hardware queue per queue, rung directly), and what the
-// translator's asynchronous compute buffers run on with KYTY_NATIVE_GPU_KFD_QUEUES=1.
+// forwarder's asynchronous compute buffers run on with KYTY_NATIVE_GPU_KFD_QUEUES=1.
 //
 // Every IB the queue runs is followed by an end-of-pipe RELEASE_MEM of its sequence number to the
 // queue's fence dword, so a submission is done once Fence() has reached it. The IB itself, and all
@@ -43,7 +42,8 @@ public:
 	static constexpr uint32_t kRingBytes = 64 * 1024; // the ring's default size
 
 	// `va` is a private GPU VA range of at least 64 MiB for the queue's own buffers.
-	// `priority` is KFD's queue priority, 0-15 (the CP_HQD_QUEUE_PRIORITY the scheduler gives it).
+	// `priority` is KFD's queue priority, 0-15. The v10 MQD manager turns it into the pipe priority alone
+	// (CP_HQD_PIPE_PRIORITY: 0-6 low, 7-10 medium, 11-15 high); CP_HQD_QUEUE_PRIORITY stays 0.
 	// `ring_bytes`: the ring's size, a power of two from 4 KiB to 1 MiB.
 	// `flush_tlb` invalidates the KFD VMIDs' TLBs once the queue's buffers are mapped. The stock amdgpu
 	// without the firmware scheduler never does: a process gets VMID 8 again, and its queue's CP read
@@ -70,7 +70,7 @@ public:
 		    !q->Alloc(&q->m_eop, va + 0x200000, 4096,
 		              KFD_IOC_ALLOC_MEM_FLAGS_VRAM | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
 		                  KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE) ||
-		    !q->SaveArea(va + 0x1000000, save, gtt)) {
+		    !q->Alloc(&q->m_save, va + 0x1000000, save, gtt)) {
 			std::fprintf(stderr, "KfdQueue: buffers for a queue failed (%u CUs, cwsr %u)\n", cu, cwsr);
 			delete q;
 			return nullptr;
@@ -91,7 +91,7 @@ public:
 		a.queue_priority           = priority;
 		a.eop_buffer_address       = q->m_eop.va;
 		a.eop_buffer_size          = 4096;
-		a.ctx_save_restore_address = q->m_save_va;
+		a.ctx_save_restore_address = q->m_save.va;
 		a.ctx_save_restore_size    = cwsr;
 		a.ctl_stack_size           = ctl;
 		int r = q->KfdIoctl(AMDKFD_IOC_CREATE_QUEUE, &a);
@@ -102,7 +102,6 @@ public:
 		}
 		q->m_queue_id    = a.queue_id;
 		q->m_has_queue   = true;
-		q->ApplyAcbCuCap();
 		constexpr uint64_t kSlice = 8192;
 		void* db = ::mmap(nullptr, kSlice, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(a.doorbell_offset & ~(kSlice - 1)));
 		if (db == MAP_FAILED) {
@@ -133,7 +132,6 @@ public:
 	}
 
 	~KfdQueue() {
-		KfdBusy::Remove(m_busy_slot);
 		if (m_has_queue) {
 			struct kfd_ioctl_destroy_queue_args d {};
 			d.queue_id = m_queue_id;
@@ -182,11 +180,10 @@ public:
 			::sched_yield();
 		}
 		const uint64_t s = ++m_seq;
-		KfdBusy::Note(m_busy_slot, s);
 		// Before every IB, what amdgpu puts before every IB of a CS (gfx_v10_0_emit_mem_sync): an ACQUIRE_MEM
 		// that writes back and invalidates GL2, GLM, GL1, GLV, GLK and GLI. GL2 caches guest memory (GTT,
 		// MTYPE NC) and does not see the title's CPU stores, so without it a dispatch read descriptors the
-		// title had rewritten since (My First Gran Turismo: SQC faults at garbage addresses once tracker
+		// title had rewritten since (SQC faults at garbage addresses once tracker
 		// stores stopped invalidating GL2); on the PS5 memory shared with the GPU is coherent. Once per
 		// submitted ACB, not at every label. KYTY_NATIVE_GPU_KFD_IB_SYNC=0 leaves it out, =1 also ends the
 		// IB with amdgpu's fence form.
@@ -239,7 +236,6 @@ public:
 	// EOP log (KfdEopLog) shows which hardware queue (me, pipe, queue) this queue runs on.
 	void RaiseCalibration(uint32_t ctx) {
 		const uint64_t s = ++m_seq;
-		KfdBusy::Note(m_busy_slot, s);
 		Push(Pkt3(0x49, 7));
 		Push(0x28u | (5u << 8u) | (3u << 25u)); // bottom of pipe, as Submit's fence
 		Push((1u << 29u) | (2u << 24u));        // 32-bit data, INT_SEL 2
@@ -264,14 +260,13 @@ public:
 			return false;
 		}
 		const uint64_t s = ++m_seq;
-		KfdBusy::Note(m_busy_slot, s);
 		Push(Pkt3(0x3c, 6));
 		Push(5u | (1u << 4u)); // greater or equal, memory
 		Push(static_cast<uint32_t>(va) & ~3u);
 		Push(static_cast<uint32_t>(va >> 32u));
 		Push(ref);
 		Push(0xffffffffu);
-		Push(4u); // poll interval, as the translator's waits
+		Push(4u); // poll interval, as the forwarder's waits
 		Push(Pkt3(0x49, 7));
 		Push(0x28u | (5u << 8u) | (3u << 25u)); // bottom of pipe, as Submit's fence
 		Push((1u << 29u) | (2u << 24u));        // 32-bit data, INT_SEL 2
@@ -287,13 +282,6 @@ public:
 		return true;
 	}
 
-	// A queue that runs the title's work: its unfinished submissions count for KfdBusy (the relay queue's do not: it
-	// waits on Kyty's own memory).
-	void TrackBusy() {
-		if (m_busy_slot < 0) {
-			m_busy_slot = KfdBusy::Add(reinterpret_cast<volatile const uint32_t*>(static_cast<uint8_t*>(m_ptrs.cpu) + kFenceOffset), m_seq);
-		}
-	}
 	// The last sequence number the queue has finished (32-bit wrap-around compare with Reached).
 	[[nodiscard]] uint32_t Fence() const { return *reinterpret_cast<volatile const uint32_t*>(static_cast<uint8_t*>(m_ptrs.cpu) + kFenceOffset); }
 	[[nodiscard]] bool     Reached(uint64_t seq) const { return static_cast<int32_t>(Fence() - static_cast<uint32_t>(seq)) >= 0; }
@@ -317,41 +305,6 @@ public:
 			nanosleep(&nap, nullptr);
 		}
 		return true;
-	}
-
-	// KYTY_NATIVE_GPU_ACB_CUS_PER_SH=N (experiment, off by default): the title's asynchronous compute runs on at most N
-	// CUs of each shader array (N even: gfx10 enables CUs in WGP pairs), graphics keeps every CU. 0 when unset. For the
-	// BC-250 question "does PPSA38500's async compute stop finishing above 30 CUs" (#15): 6 = the factory 24 CUs' share.
-	static uint32_t AcbCusPerSh() {
-		static const uint32_t n = [] {
-			const char* v = std::getenv("KYTY_NATIVE_GPU_ACB_CUS_PER_SH");
-			const long  x = v != nullptr ? std::strtol(v, nullptr, 0) : 0;
-			return x >= 2 && x <= 16 ? static_cast<uint32_t>(x & ~1L) : 0u;
-		}();
-		return n;
-	}
-	// The queue's default CU mask (what its dispatches use unless they set COMPUTE_STATIC_THREAD_MGMT_SE* themselves,
-	// which the ACB translator then ANDs with the same cap). KFD maps cu_mask bits symmetrically
-	// (mqd_symmetrically_map_cu_mask): on gfx10 two bits per WGP, WGP0 of every SE/SH first, then WGP1, ...; the
-	// bits are logical (the k-th active CU of an SH), so the lowest WGPs x arrays x 2 bits = N CUs per SH.
-	void ApplyAcbCuCap() {
-		const uint32_t n = AcbCusPerSh();
-		if (n == 0) {
-			return;
-		}
-		constexpr uint32_t kArrays = 4; // BC-250: 2 SEs x 2 SHs
-		const uint32_t     bits    = (n / 2u) * kArrays * 2u;
-		uint32_t           mask[2] = {0, 0};
-		for (uint32_t i = 0; i < bits && i < 64; i++) {
-			mask[i / 32u] |= 1u << (i % 32u);
-		}
-		struct kfd_ioctl_set_cu_mask_args a {};
-		a.queue_id    = m_queue_id;
-		a.num_cu_mask = 64; // a multiple of 32; KFD clamps it to the active CUs
-		a.cu_mask_ptr = reinterpret_cast<uintptr_t>(mask);
-		const int r   = KfdIoctl(AMDKFD_IOC_SET_CU_MASK, &a);
-		std::fprintf(stderr, "KfdQueue: queue %u CU mask 0x%08x%08x (%u CUs per shader array, KYTY_NATIVE_GPU_ACB_CUS_PER_SH): %s\n",
-		             m_queue_id, mask[1], mask[0], n, r == 0 ? "set" : std::strerror(-r));
 	}
 
 	// True when KFD sized its queues' wave save areas for more CUs than amdgpu counted at init (the
@@ -382,7 +335,6 @@ public:
 	// True when KFD never saves a queue's waves (amdgpu.cwsr_enable=0, a stock option): a preempted
 	// queue drains its waves instead, so the save area's size does not matter.
 	static bool WavesNeverSaved() {
-		static const bool never = [] {
 		int on = 1;
 		if (FILE* f = std::fopen("/sys/module/amdgpu/parameters/cwsr_enable", "re"); f != nullptr) {
 			if (std::fscanf(f, "%d", &on) != 1) {
@@ -391,8 +343,6 @@ public:
 			std::fclose(f);
 		}
 		return on == 0;
-		}();
-		return never;
 	}
 
 private:
@@ -431,35 +381,6 @@ private:
 			r = ::ioctl(m_kfd, request, arg);
 		} while (r == -1 && (errno == EINTR || errno == EAGAIN));
 		return r == -1 ? -errno : 0;
-	}
-
-	// The queue's context save area. KFD checks that one of exactly the node's size is mapped at the address it is
-	// given (kfd_queue_acquire_buffers), and only a queue with wave saving on (amdgpu.cwsr_enable=1) gets that address
-	// in its MQD. With saving off, the CP never writes the area: one, allocated by the first queue and kept for the
-	// process's lifetime, serves every queue (16 queues x 13.3 MiB on the BC-250 was ~200 MiB of RAM). The kernel
-	// counts each queue's reference to its mapping. With saving on, each queue has its own.
-	bool SaveArea(uint64_t va, uint64_t size, uint32_t flags) {
-		if (!WavesNeverSaved() || std::getenv("KYTY_NATIVE_GPU_KFD_OWN_SAVE_AREA") != nullptr) {
-			if (!Alloc(&m_save, va, size, flags)) return false;
-			m_save_va = m_save.va;
-			return true;
-		}
-		static std::mutex m;
-		static uint64_t   shared_va = 0, shared_size = 0;
-		std::lock_guard   lock(m);
-		if (shared_va == 0 || shared_size != size) {
-			Mem area {};
-			if (!Alloc(&area, va, size, flags)) return false; // (the flags a queue's own area has)
-			if (area.cpu != nullptr) {
-				::munmap(area.cpu, area.size); // (never read or written by the CPU)
-			}
-			shared_va   = area.va; // (kept: never freed)
-			shared_size = size;
-			std::fprintf(stderr, "KfdQueue: waves are never saved (amdgpu.cwsr_enable=0): one %llu KiB context save area for every queue\n",
-			             static_cast<unsigned long long>(size >> 10u));
-		}
-		m_save_va = shared_va;
-		return true;
 	}
 
 	bool Alloc(Mem* m, uint64_t va, uint64_t size, uint32_t flags) {
@@ -554,15 +475,13 @@ private:
 	int               m_drm = -1;
 	uint32_t          m_gpu = 0;
 	uint32_t          m_ring_dwords = kRingBytes / 4;
-	Mem               m_ring, m_ptrs, m_eop, m_save; // m_save: a queue's own save area only (SaveArea)
-	uint64_t          m_save_va = 0;
+	Mem               m_ring, m_ptrs, m_eop, m_save;
 	uint32_t          m_queue_id  = 0;
 	bool              m_has_queue = false;
 	void*             m_db_page   = nullptr;
 	volatile uint64_t* m_doorbell = nullptr;
 	uint64_t          m_wptr      = 0;
 	uint64_t          m_seq       = 0;
-	int               m_busy_slot = -1; // TrackBusy
 };
 
 // The end-of-pipe interrupt of the tracker's releases: a KFD signal event whose id they carry as
@@ -580,6 +499,31 @@ private:
 // before it looks is one whose point it sees, and one that comes after leaves the event set.
 class KfdEopEvent {
 public:
+	KfdEopEvent() = default;
+	~KfdEopEvent() { Reset(); }
+	KfdEopEvent(const KfdEopEvent&)            = delete;
+	KfdEopEvent& operator=(const KfdEopEvent&) = delete;
+
+	void Reset() {
+		if (m_kfd_fd >= 0 && m_event_id != 0) {
+			struct kfd_ioctl_destroy_event_args d {};
+			d.event_id = m_event_id;
+			int r      = -1;
+			do {
+				r = ::ioctl(m_kfd_fd, AMDKFD_IOC_DESTROY_EVENT, &d);
+			} while (r == -1 && (errno == EINTR || errno == EAGAIN));
+		}
+		if (m_page != nullptr) {
+			::munmap(const_cast<uint64_t*>(m_page), kPageBytes);
+		}
+		// Do not FREE_MEMORY_OF_GPU on a bound signal page handle: kfd_ioctl_free_memory_of_gpu
+		// rejects freeing p->signal_handle (-EBUSY) while the KFD process fd remains open.
+		m_kfd_fd   = -1;
+		m_event_id = 0;
+		m_page     = nullptr;
+		m_mailbox  = nullptr;
+	}
+
 	// True when amdgpu is the BC-250 build that signals it from every ring (bc250_gfx_eop_events 1,
 	// or 2: context id 0 from an IB goes to the EOP log too).
 	static bool FromEveryRing() {
@@ -594,25 +538,24 @@ public:
 	}
 
 	// The event's id, 0 when the kernel would not deliver it (stock amdgpu, or no KFD process).
-	static uint32_t Create(int kfd_fd) { return FromEveryRing() ? CreateEvent(kfd_fd, nullptr) : 0; }
+	static uint32_t Create(int kfd_fd) { return FromEveryRing() ? CreateEvent(kfd_fd, 0, nullptr, nullptr) : 0; }
+
+	// Creates a signal event for the patched amdgpu without arming its mailbox slot, while still
+	// providing the user-allocated 32 KiB GTT signal page required by Linux 7.3+ (kfd_kmap_event_page).
+	uint32_t OpenPatched(int kfd_fd, uint32_t gpu_id = 0, int drm_fd = -1, uint64_t signal_va = 0) {
+		return FromEveryRing() ? Init(kfd_fd, gpu_id, drm_fd, signal_va, false) : 0;
+	}
 
 	// The event on any amdgpu, signaled from KFD queues only unless FromEveryRing; `Arm` its mailbox
-	// before every wait. 0 without KFD.
-	uint32_t Stock(int kfd_fd) {
-		uint64_t offset = 0;
-		const uint32_t id = CreateEvent(kfd_fd, &offset);
-		if (id == 0 || offset == 0 || id >= kSlots) {
-			return 0;
-		}
-		void* page = ::mmap(nullptr, kSlots * 8, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(offset));
-		if (page == MAP_FAILED) {
-			std::fprintf(stderr, "KfdEopEvent: signal page mmap failed: %s\n", std::strerror(errno));
-			return 0;
-		}
-		m_mailbox = static_cast<volatile uint64_t*>(page) + id;
-		Arm();
-		return id;
+	// before every wait. 0 without KFD. Allocates a 32 KiB KFD GTT BO when `gpu_id`, `drm_fd` and
+	// `signal_va` are supplied so Linux 7.3+ (which removed legacy allocate_signal_page) succeeds
+	// via kfd_kmap_event_page, falling back to legacy event_page_offset == 0 when unavailable.
+	uint32_t Stock(int kfd_fd, uint32_t gpu_id = 0, int drm_fd = -1, uint64_t signal_va = 0) {
+		return Init(kfd_fd, gpu_id, drm_fd, signal_va, true);
 	}
+
+	// CPU mapping of the KFD signal page (4096 uint64_t slots) when user-allocated, else nullptr.
+	[[nodiscard]] volatile uint64_t* SignalPage() const { return m_page; }
 
 	// Writes the mailbox slot (anything but KFD's unsignaled value), so the next interrupt signals the event.
 	void Arm() {
@@ -638,26 +581,147 @@ public:
 	}
 
 private:
-	static constexpr uint32_t kSlots = 4096; // KFD_SIGNAL_EVENT_LIMIT
+	static constexpr uint32_t kSlots     = 4096; // KFD_SIGNAL_EVENT_LIMIT
+	static constexpr size_t   kPageBytes = static_cast<size_t>(kSlots) * sizeof(uint64_t);
 
-	static uint32_t CreateEvent(int kfd_fd, uint64_t* page_offset) {
+	static int KfdIoctl(int kfd_fd, unsigned long request, void* arg) {
+		int r = -1;
+		do {
+			r = ::ioctl(kfd_fd, request, arg);
+		} while (r == -1 && (errno == EINTR || errno == EAGAIN));
+		return r == -1 ? -errno : 0;
+	}
+
+	static void FreeKfdBo(int kfd_fd, uint64_t handle) {
+		if (handle == 0) {
+			return;
+		}
+		struct kfd_ioctl_free_memory_of_gpu_args f {};
+		f.handle = handle;
+		KfdIoctl(kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &f);
+	}
+
+	static void DestroyEvent(int kfd_fd, uint32_t id) {
+		if (id == 0) {
+			return;
+		}
+		struct kfd_ioctl_destroy_event_args d {};
+		d.event_id = id;
+		KfdIoctl(kfd_fd, AMDKFD_IOC_DESTROY_EVENT, &d);
+	}
+
+	static uint32_t CreateEvent(int kfd_fd, uint64_t in_page_offset, uint64_t* page_offset, uint32_t* slot_index,
+	                            bool log_error = true) {
 		if (kfd_fd < 0) {
 			return 0;
 		}
 		struct kfd_ioctl_create_event_args a {};
-		a.event_type = KFD_IOC_EVENT_SIGNAL;
-		a.auto_reset = 1;
-		if (::ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a) != 0) {
-			std::fprintf(stderr, "KfdEopEvent: CREATE_EVENT failed: %s\n", std::strerror(errno));
+		a.event_page_offset = in_page_offset;
+		a.event_type        = KFD_IOC_EVENT_SIGNAL;
+		a.auto_reset        = 1;
+		const int r         = KfdIoctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a);
+		if (r != 0) {
+			if (log_error) {
+				std::fprintf(stderr, "KfdEopEvent: CREATE_EVENT failed: %s\n", std::strerror(-r));
+			}
 			return 0;
 		}
 		if (page_offset != nullptr) {
 			*page_offset = a.event_page_offset;
 		}
+		if (slot_index != nullptr) {
+			*slot_index = a.event_slot_index;
+		}
 		return a.event_id;
 	}
 
-	volatile uint64_t* m_mailbox = nullptr;
+	uint32_t Init(int kfd_fd, uint32_t gpu_id, int drm_fd, uint64_t signal_va, bool arm_mailbox) {
+		Reset();
+		if (kfd_fd < 0) {
+			return 0;
+		}
+		// Modern KFD ABI (since Linux 4.18, mandatory on Linux 7.3+): allocate a 32 KiB coherent GTT
+		// buffer via AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, pass its handle in event_page_offset for
+		// kfd_kmap_event_page(), and mmap the buffer through the DRM render node.
+		if (gpu_id != 0 && drm_fd >= 0 && signal_va != 0) {
+			struct kfd_ioctl_alloc_memory_of_gpu_args alloc {};
+			alloc.va_addr = signal_va;
+			alloc.size    = kPageBytes;
+			alloc.gpu_id  = gpu_id;
+			alloc.flags   = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+			                KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT;
+			const int ar = KfdIoctl(kfd_fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc);
+			if (ar == 0 && alloc.handle != 0) {
+				uint32_t       slot = 0;
+				const uint32_t id   = CreateEvent(kfd_fd, alloc.handle, nullptr, &slot, /*log_error=*/false);
+				if (id != 0) {
+					const uint32_t idx = (slot != 0 && slot < kSlots) ? slot : id;
+					if (idx >= kSlots) {
+						DestroyEvent(kfd_fd, id);
+						return 0;
+					}
+					void* page = ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd,
+					                    static_cast<off_t>(alloc.mmap_offset));
+					if (page == MAP_FAILED) {
+						std::fprintf(stderr, "KfdEopEvent: user signal page mmap failed: %s\n", std::strerror(errno));
+						if (arm_mailbox) {
+							DestroyEvent(kfd_fd, id);
+							return 0;
+						}
+						m_kfd_fd   = kfd_fd;
+						m_event_id = id;
+						return id;
+					}
+					m_kfd_fd   = kfd_fd;
+					m_event_id = id;
+					m_page     = static_cast<volatile uint64_t*>(page);
+					if (arm_mailbox) {
+						m_mailbox = m_page + idx;
+						Arm();
+					}
+					return id;
+				}
+				// CREATE_EVENT rejected the BO before binding p->signal_page; free it before fallback.
+				FreeKfdBo(kfd_fd, alloc.handle);
+			} else if (ar != 0) {
+				std::fprintf(stderr, "KfdEopEvent: signal page alloc failed: %s\n", std::strerror(-ar));
+			}
+		}
+		// Legacy fallback for older kernels with kernel-allocated KFD_MMAP_TYPE_EVENTS signal page.
+		uint64_t       offset = 0;
+		uint32_t       slot   = 0;
+		const uint32_t id     = CreateEvent(kfd_fd, 0, &offset, &slot);
+		if (id == 0) {
+			return 0;
+		}
+		if (!arm_mailbox) {
+			m_kfd_fd   = kfd_fd;
+			m_event_id = id;
+			return id;
+		}
+		const uint32_t idx = (slot != 0 && slot < kSlots) ? slot : id;
+		if (offset == 0 || idx >= kSlots) {
+			DestroyEvent(kfd_fd, id);
+			return 0;
+		}
+		void* page = ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(offset));
+		if (page == MAP_FAILED) {
+			std::fprintf(stderr, "KfdEopEvent: signal page mmap failed: %s\n", std::strerror(errno));
+			DestroyEvent(kfd_fd, id);
+			return 0;
+		}
+		m_kfd_fd   = kfd_fd;
+		m_event_id = id;
+		m_page     = static_cast<volatile uint64_t*>(page);
+		m_mailbox  = m_page + idx;
+		Arm();
+		return id;
+	}
+
+	int                m_kfd_fd   = -1;
+	uint32_t           m_event_id = 0;
+	volatile uint64_t* m_page     = nullptr;
+	volatile uint64_t* m_mailbox  = nullptr;
 };
 
 // The patched amdgpu's EOP log (kfd_bc250_eop_log): every end-of-pipe interrupt of this VM whose
@@ -670,18 +734,28 @@ public:
 	static constexpr uint32_t kEventBit = 1u << 27u;
 
 	// True once the log is registered; false on a kernel without it (ENOTTY) or without KFD.
-	bool Open(int kfd_fd, void* user_signal_page=nullptr) {
+	// When `shared_page` is supplied (from KfdEopEvent::SignalPage on Linux 7.3+), reuse that CPU
+	// mapping instead of mmapping /dev/kfd.
+	bool Open(int kfd_fd, volatile uint64_t* shared_page = nullptr) {
 		struct kfd_ioctl_create_event_args a {};
 		a.event_type = KFD_IOC_EVENT_SIGNAL;
 		a.auto_reset = 1;
-		if (kfd_fd < 0 || ::ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a) != 0 || a.event_page_offset == 0) {
+		if (kfd_fd < 0 || ::ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a) != 0) {
 			return false;
 		}
-		void* page = user_signal_page != nullptr ? user_signal_page :
-            ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(a.event_page_offset));
-		if (page == MAP_FAILED) {
-			std::fprintf(stderr, "KfdEopLog: signal page mmap failed: %s\n", std::strerror(errno));
-			return false;
+		volatile uint64_t* slots     = shared_page;
+		void*              mapped    = nullptr;
+		if (slots == nullptr) {
+			if (a.event_page_offset == 0) {
+				return false;
+			}
+			mapped = ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd,
+			                static_cast<off_t>(a.event_page_offset));
+			if (mapped == MAP_FAILED) {
+				std::fprintf(stderr, "KfdEopLog: signal page mmap failed: %s\n", std::strerror(errno));
+				return false;
+			}
+			slots = static_cast<volatile uint64_t*>(mapped);
 		}
 		struct {
 			uint32_t event_id;
@@ -691,14 +765,14 @@ public:
 			if (errno != ENOTTY) {
 				std::fprintf(stderr, "KfdEopLog: registering the log failed: %s\n", std::strerror(errno));
 			}
-			if(user_signal_page==nullptr) ::munmap(page,kPageBytes);
+			if (mapped != nullptr) {
+				::munmap(mapped, kPageBytes);
+			}
 			return false;
 		}
 		m_fd    = kfd_fd;
 		m_event = a.event_id;
-		m_slots = static_cast<volatile uint64_t*>(page);
-        std::fprintf(stderr,"KFD_EOP_LOG: registered event %u, head=%llu tail=%llu dropped=%llu\n",m_event,
-          (unsigned long long)m_slots[kHead],(unsigned long long)m_slots[kTail],(unsigned long long)m_slots[kDropped]);
+		m_slots = slots;
 		return true;
 	}
 

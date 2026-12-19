@@ -1,8 +1,8 @@
-// The plugin's own page, in four tabs: the games, the settings for every game, Kyty itself (Setup) and
-// the other Decky plugins. Each game has a page of its own (game.tsx), also reached from the game's
-// page in Steam.
+// The plugin's own page: tabs for the games and the display. Each game has a page of its own
+// (game.tsx); the system side (version, updates, kernel config) is in the side panel.
 import {
   DialogBody,
+  DialogButton,
   DialogControlsSection,
   DialogControlsSectionHeader,
   DropdownItem,
@@ -18,26 +18,22 @@ import {
   PluginView,
   State,
   gigabytes,
-  setAudioDefault,
   setGamesDir,
   setHdr,
   setPluginKeep,
   setVblankDefault,
+  setVideo,
   toast,
   usePlugin,
 } from "./api";
-import { openFlags, openGame } from "./routes";
-import { Action, SetupRows } from "./setup";
-import { setTrophiesInSteam, showTrophies } from "./trophies";
+import { openGame } from "./routes";
 
 // Under Steam's header, by the size Steam sets for it. A page that scrolls by itself also ends above
 // Steam's footer (the button hints): a row under it could not be scrolled into view. Tabs leave that
-// room on their own. Clipped: Tabs slide the next tab in from the right, and R1 pressed inside a tab
-// put the focus on a row still outside the screen, so Steam scrolled its whole window sideways to it.
-export const Screen = ({ children, tabs }: { children: ReactNode; tabs?: boolean }) => (
+// room on their own.
+const Screen = ({ children, tabs }: { children: ReactNode; tabs?: boolean }) => (
   <div
     style={{
-      overflow: "clip",
       marginTop: "var(--basicui-header-height, 40px)",
       height: tabs
         ? "calc(100% - var(--basicui-header-height, 40px))"
@@ -47,11 +43,22 @@ export const Screen = ({ children, tabs }: { children: ReactNode; tabs?: boolean
     {children}
   </div>
 );
-export const Scroll = ({ children }: { children: ReactNode }) => (
+const Scroll = ({ children }: { children: ReactNode }) => (
   <div style={{ height: "100%", overflowY: "auto", padding: "0 2.8vw 2em", boxSizing: "border-box" }}>
     <DialogBody>{children}</DialogBody>
   </div>
 );
+
+// A row with its action on a button at the right.
+function Action(props: { label: string; description?: string; button: string; disabled?: boolean; onClick: () => void }) {
+  return (
+    <Field label={props.label} description={props.description} childrenContainerWidth="fixed">
+      <DialogButton disabled={props.disabled} onClick={props.onClick} style={{ minWidth: "11em" }}>
+        {props.button}
+      </DialogButton>
+    </Field>
+  );
+}
 
 function GamesTab({ view, state }: { view: PluginView; state: State }) {
   const total = state.games.reduce((sum, g) => sum + g.size, 0);
@@ -65,7 +72,7 @@ function GamesTab({ view, state }: { view: PluginView; state: State }) {
               ? `${state.games.length} ${state.games.length === 1 ? "game" : "games"}, ${gigabytes(total)}`
               : "Games"}
         </DialogControlsSectionHeader>
-        {!state.kyty_installed && <Field label="Install KytyPS5-Native first" description="On the Setup tab" focusable />}
+        {!state.kyty_installed && <Field label="Install KytyPS5-Native first" description="In the plugin's side panel" focusable />}
         {state.games.map((g) => (
           <Field
             key={g.title_id}
@@ -121,16 +128,7 @@ const VBLANK_RATES: [string, string][] = [
   ["120", "120 Hz"],
 ];
 
-// The audio output's channels offered for every game: [what the wrapper takes, its name here].
-const AUDIO_MODES: [string, string][] = [
-  ["auto", "Auto (the output device)"],
-  ["2", "Stereo"],
-  ["6", "5.1"],
-  ["8", "7.1"],
-];
-
-// The settings for every game; a game's own page can set some of them for that game.
-function SettingsTab({ view, state }: { view: PluginView; state: State }) {
+function DisplayTab({ view, state }: { view: PluginView; state: State }) {
   const { busy, run } = view;
   return (
     <Scroll>
@@ -166,62 +164,22 @@ function SettingsTab({ view, state }: { view: PluginView; state: State }) {
         />
       </DialogControlsSection>
       <DialogControlsSection>
-        <DialogControlsSectionHeader>Audio</DialogControlsSectionHeader>
-        <DropdownItem
-          label="Output channels"
-          description={
-            "How many speakers games are told the output has, for every game (a game's page can set its own). " +
-            "Auto follows the output device, so Steam's 5.1 or 7.1 setting. Applies from the next game start"
-          }
-          rgOptions={AUDIO_MODES.map(([data, label]) => ({ data, label }))}
-          selectedOption={state.audio}
-          disabled={!!busy}
-          onChange={(option) =>
-            run("Audio", async () => {
-              const r = await setAudioDefault(option.data);
-              if (!r.ok) toast(r.log || "failed");
-            })
-          }
-        />
-      </DialogControlsSection>
-      <DialogControlsSection>
-        <DialogControlsSectionHeader>Kyty</DialogControlsSectionHeader>
-        <Action
-          label="Flags"
-          description="Kyty's switches for every game, by area, each with what it does. A game's page sets its own"
-          button="Open"
-          onClick={() => openFlags()}
-        />
-      </DialogControlsSection>
-      <DialogControlsSection>
-        <DialogControlsSectionHeader>Steam</DialogControlsSectionHeader>
-        <ToggleField
-          label="Trophies in Steam"
-          description={
-            "A game's PS5 trophies on its shortcut's achievement pages, from the game's trophy list and what Kyty " +
-            "has unlocked. On by default"
-          }
-          checked={state.trophies_in_steam}
-          disabled={!!busy}
-          onChange={(on) =>
-            run("Trophies", async () => {
-              const r = await setTrophiesInSteam(on);
-              if (!r.ok) toast("failed");
-              else showTrophies(on);
-            })
-          }
-        />
-      </DialogControlsSection>
-    </Scroll>
-  );
-}
-
-function SetupTab({ view, state }: { view: PluginView; state: State }) {
-  return (
-    <Scroll>
-      <DialogControlsSection>
-        <DialogControlsSectionHeader>KytyPS5-Native</DialogControlsSectionHeader>
-        <SetupRows view={view} state={state} />
+        <DialogControlsSectionHeader>Animations</DialogControlsSectionHeader>
+        {(["boot", "exit"] as const).map((kind) => (
+          <ToggleField
+            key={kind}
+            label={kind === "boot" ? "Boot animation" : "Exit animation"}
+            description={kind === "boot" ? "Before the game starts" : "When you leave the game"}
+            checked={state.videos[kind]}
+            disabled={!!busy}
+            onChange={(on) =>
+              run("Video", async () => {
+                const r = await setVideo(kind, on);
+                if (!r.ok) toast(r.log || "failed");
+              })
+            }
+          />
+        ))}
       </DialogControlsSection>
     </Scroll>
   );
@@ -262,12 +220,10 @@ function PluginsTab({ view, state }: { view: PluginView; state: State }) {
   );
 }
 
-const TAB_IDS = ["games", "settings", "setup", "plugins"];
-
 export function Page() {
   const view = usePlugin();
   const asked = useParams<{ tab?: string }>().tab;
-  const [tab, setTab] = useState(asked && TAB_IDS.includes(asked) ? asked : "games");
+  const [tab, setTab] = useState(asked === "display" ? asked : "games");
   const state = view.state;
   if (!state)
     return (
@@ -284,8 +240,7 @@ export function Page() {
         onShowTab={setTab}
         tabs={[
           { id: "games", title: "Games", content: <GamesTab view={view} state={state} /> },
-          { id: "settings", title: "Settings", content: <SettingsTab view={view} state={state} /> },
-          { id: "setup", title: "Setup", content: <SetupTab view={view} state={state} /> },
+          { id: "display", title: "Display", content: <DisplayTab view={view} state={state} /> },
           { id: "plugins", title: "Decky plugins", content: <PluginsTab view={view} state={state} /> },
         ]}
       />

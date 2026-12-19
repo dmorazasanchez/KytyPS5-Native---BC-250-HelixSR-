@@ -1,7 +1,6 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GPUMAPPINGINDEX_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GPUMAPPINGINDEX_H_
 
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <iterator>
@@ -21,7 +20,7 @@ public:
 		uint64_t begin;
 		uint64_t end;
 		bool     writable;
-        uint64_t wait_point = 0;
+		uint64_t backing = 0; // Direct: where the first byte lies in the backing
 	};
 	struct Answer {
 		uint64_t begin    = 0;
@@ -29,8 +28,6 @@ public:
 		bool     backed   = false;
 		bool     mapped   = false;
 		bool     writable = false;
-        bool ready = false; // no outstanding tracked fence; independent of permissions
-        uint64_t wait_point = 0;
 	};
 
 	void Replace(Kind kind, Range range) {
@@ -59,49 +56,30 @@ public:
 		if (const auto* r = Find(m_direct, address)) {
 			// Match GemBacking: a CPU view counts as mapped, but becomes GPU-writable only at
 			// BindView.
-			return {r->begin, r->end, true, true, r->writable, r->writable && Ready(r->wait_point), r->wait_point};
+			return {r->begin, r->end, true, true, r->writable};
 		}
 		if (const auto* r = Find(m_external, address)) {
-			return {r->begin, r->end, false, true, r->writable, Ready(r->wait_point), r->wait_point};
+			return {r->begin, r->end, false, true, r->writable};
 		}
 		return {};
+	}
+
+	// The direct range holding `address`, in `out`. False when there is none, or a writer is replacing it.
+	[[nodiscard]] bool LookupDirect(uint64_t address, Range* out) const {
+		std::lock_guard lock(m_mutex);
+		const auto*     r = Find(m_direct, address);
+		if (r == nullptr) {
+			return false;
+		}
+		*out = *r;
+		return true;
 	}
 
 	[[nodiscard]] uint64_t Generation() const {
 		return m_generation.load(std::memory_order_acquire);
 	}
 
-	[[nodiscard]] bool ContainsReadyRange(uint64_t begin, uint64_t size) const {
-		if (!size || size > UINT64_MAX - begin) {
-			return false;
-		}
-		const uint64_t end = begin + size;
-		std::lock_guard lock(m_mutex);
-		while (begin < end) {
-			if (const auto* direct = Find(m_direct, begin)) {
-				if (!direct->writable || !Ready(direct->wait_point)) {
-					return false;
-				}
-				begin = direct->end;
-			} else {
-				const auto* external = Find(m_external, begin);
-				if (!external || !Ready(external->wait_point)) {
-					return false;
-				}
-				const auto next = m_direct.upper_bound(begin);
-				begin = next == m_direct.end() ? external->end : std::min(external->end, next->first);
-			}
-		}
-		return true;
-	}
-
-    void Confirm(uint64_t point) const {
-        auto old=m_completed.load(std::memory_order_acquire);
-        while(old<point && !m_completed.compare_exchange_weak(old,point,std::memory_order_acq_rel)) {}
-    }
-
 private:
-    bool Ready(uint64_t point) const { return point<=m_completed.load(std::memory_order_acquire); }
 	using Ranges = std::map<uint64_t, Range>;
 	static const Range* Find(const Ranges& ranges, uint64_t address) {
 		auto it = ranges.upper_bound(address);
@@ -127,10 +105,10 @@ private:
 			it      = ranges.erase(it);
 			changed = true;
 			if (old.begin < begin) {
-				ranges.emplace(old.begin, Range {old.begin, begin, old.writable,old.wait_point});
+				ranges.emplace(old.begin, Range {old.begin, begin, old.writable, old.backing});
 			}
 			if (old.end > end) {
-				ranges.emplace(end, Range {end, old.end, old.writable,old.wait_point});
+				ranges.emplace(end, Range {end, old.end, old.writable, old.backing + (end - old.begin)});
 			}
 		}
 		return changed;
@@ -140,7 +118,6 @@ private:
 	Ranges                m_direct;
 	Ranges                m_external;
 	std::atomic<uint64_t> m_generation {0};
-    mutable std::atomic<uint64_t> m_completed{0};
 };
 
 } // namespace Libs::Graphics::NativeGpu

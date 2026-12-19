@@ -487,7 +487,9 @@ PYJITTER
             default_hlx_despeckle=0
         fi
         export KYTY_HLX_EARLY_GUIDES=1 KYTY_HLX_DESPECKLE="${user_hlx_despeckle:-$default_hlx_despeckle}" KYTY_UPSCALER_COMPOSITE_KEEP_TAA=0
-        export KYTY_APR_FADVISE="$apr_fadvise" KYTY_ZAR_FADVISE=random KYTY_DUALSENSE_BT_HAPTICS=0
+        # 12-19 merge: no forced KYTY_DUALSENSE_BT_HAPTICS=0 any more. On Bluetooth that turned the DualSense's HD haptics into
+        # plain rumble and silenced its speaker; Superkeka's default (haptics and speaker over report 0x39) held on this link.
+        export KYTY_APR_FADVISE="$apr_fadvise" KYTY_ZAR_FADVISE=random
         # Keep the corrections available if native frame generation is enabled in the PS menu later.
         export KYTY_FRAMEGEN_EDGE="$fg_edge" KYTY_FRAMEGEN_LOCAL="$fg_local"
         export KYTY_FRAMEGEN_PG="$fg_pg" KYTY_FRAMEGEN_STEADY="$fg_steady"

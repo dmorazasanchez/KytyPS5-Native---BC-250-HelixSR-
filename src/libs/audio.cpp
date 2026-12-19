@@ -147,8 +147,8 @@ public:
 private:
 	struct PortOut {
 		bool        used        = false;
-		int         user_id = -1;
 		int         type        = 0;
+		int         user_id     = -1; // the PS5 user a pad port belongs to (-1: player 1's pad)
 		uint32_t    samples_num = 0;
 		uint32_t    freq        = 0;
 		Format      format      = Format::Unknown;
@@ -685,6 +685,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 		if (port.haptics != nullptr) {
 			// Keep the stream alive against close and volume changes.
 			Common::LockGuard lock(m_mutex);
+			// The pad of the player whose port this is: each Steam Controller (2026) plays its own player's haptics.
 			controller_queued_us = Controller::DualSenseHaptics::Queue(
 			    port.haptics, Controller::GetActiveControllerIdForUser(port.user_id), params[i].data, port.samples_num,
 			    static_cast<uint32_t>(port.channels_num), FormatIsFloat(port.format), port.volume,

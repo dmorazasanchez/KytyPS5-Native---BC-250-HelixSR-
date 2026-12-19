@@ -13,9 +13,6 @@
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 #include "loader/x64InstructionEmulator.h"
-#if defined(__linux__)
-#include "graphics/native_gpu/gemWinMap.h"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -30,8 +27,6 @@
 #include <cstring>
 #include <filesystem>
 #include <semaphore>
-#include <set>
-#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -2161,6 +2156,17 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
 	      "TryReadBacking should resolve an aliased physical offset");
 	Check(test, backing_read == backing_write,
 	      "backing reads and writes should preserve direct-memory aliasing");
+	constexpr uint64_t device_write = 0x4445564943455752ull; // "DEVICEWR"
+	uint64_t           run          = 0;
+	void* device = Libs::LibKernel::Memory::BeginDeviceWrite(base + SceKernelPageSize - 8, 3 * SceKernelPageSize, &run);
+	Check(test, device != nullptr && device != reinterpret_cast<void*>(base + SceKernelPageSize - 8) &&
+	                run == 3 * SceKernelPageSize,
+	      "a device write should get the whole contiguous range at once");
+	std::memcpy(device, &device_write, sizeof(device_write));
+	Libs::LibKernel::Memory::EndDeviceWrite(base + SceKernelPageSize - 8, sizeof(device_write));
+	Check(test, *reinterpret_cast<const uint64_t*>(base + SceKernelPageSize - 8) == device_write &&
+	                *reinterpret_cast<const uint64_t*>(alias_base + SceKernelPageSize - 8) == device_write,
+	      "a device write should show in every mapping of its bytes");
 
 	auto info = Query(test, base);
 	ExpectRange(test, info, base, base + SceKernelPageSize * 4, SceKernelProtCpuRw, 0, 1, 0, 1,
@@ -2171,6 +2177,11 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
 	        Libs::LibKernel::Memory::KernelMunmap(base + SceKernelPageSize, SceKernelPageSize),
 	        "KernelMunmap(direct middle page)");
 	ExpectUnmapped(test, base + SceKernelPageSize);
+	Check(test, Libs::LibKernel::Memory::BeginDeviceWrite(base + 64, 3 * SceKernelPageSize, &run) != nullptr &&
+	                run == SceKernelPageSize - 64,
+	      "a device write should stop at an unmapped span");
+	Check(test, Libs::LibKernel::Memory::BeginDeviceWrite(base + SceKernelPageSize, 64, &run) == nullptr,
+	      "a device write should not reach an unmapped page");
 
 	constexpr uint64_t transaction_sentinel = 0x5452414e53414354ull; // "TRANSACT"
 	constexpr uint64_t sparse_write         = 0x4e4f504152544941ull; // "NOPARTIA"
@@ -3988,119 +3999,82 @@ void TestAutomaticMemoryResidentPackingAndDemotion() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
-// KYTY_AMM_FAST_RESERVE: the per-block index must pick exactly what the legacy walk picks, across random
-// reserves, restores, maps, unmaps, releases, residency flips and demotion scans (block sizes 1 MiB and 2 MiB).
-void TestAutomaticFastReserveIndex() {
+// Thousands of maps and unmaps in any order: each map lands on the lowest address where it fits inside one resident
+// block, as a walk over all the free pages finds it.
+void TestAutomaticMemoryLowestResidentFit() {
 	using namespace Libs::LibKernel::Memory;
-	const char* test      = "AutomaticFastReserveMatchesLegacy";
-	uint64_t    fast_hits = 0;
-	uint64_t    reserves  = 0;
-	for (uint64_t seed = 1; seed <= 24; ++seed) {
-		std::string error;
-		const uint64_t block = (seed % 2 == 0 ? 0x200000ull : 0x100000ull);
-		Check(test, TestAutomaticFastReserveMatchesLegacy(seed, 4000, block, &error, &fast_hits, &reserves), error);
-	}
-	char coverage[128];
-	std::snprintf(coverage, sizeof(coverage), "the index took only %" PRIu64 " of %" PRIu64 " reserves", fast_hits,
-	              reserves);
-	Check(test, fast_hits > reserves / 4, coverage);
-	double legacy_ns = 0;
-	double fast_ns   = 0;
-	size_t ranges    = 0;
-	TestAutomaticFastReserveBench(0x1000000, 128, 0x20000, 2000, &legacy_ns, &fast_ns, &ranges);
-	std::printf("[host]    %-48s ok (%" PRIu64 " of %" PRIu64 " reserves by the index; %zu free ranges, "
-	            "128 KiB reserve+restore: legacy %.0f ns, index %.0f ns)\n",
-	            test, fast_hits, reserves, ranges, legacy_ns, fast_ns);
-}
-
-void TestDemotableDirectScratchBlocks() {
-	using namespace Libs::LibKernel::Memory;
-	const char*        test       = "DemotableDirectScratchBlocks";
-	constexpr uint64_t block      = 0x200000ull; // 2 MiB synthetic backing block
-	constexpr uint64_t half       = block / 2;
-	constexpr uint64_t page       = 0x4000ull;
-	const uint64_t     direct_end = KernelGetDirectMemorySize();
-
-	// Place a contiguous window of 6 blocks:
-	//   b0: [0, half) non-owned direct + [half, block) owned shared
-	//   b1: wholly owned shared
-	//   b2: [0, half) owned shared + [half, block) owned context
-	//   b3: [0, half) owned context + [half, block) unallocated tail (then optionally another direct alloc)
-	//   b4: automatic pool (must never be eligible even if passed)
-	int64_t other_phys = -1, shared_phys = -1, ctx_phys = -1, auto_phys = -1;
-	CheckOk(test, KernelAllocateDirectMemory(0, static_cast<int64_t>(direct_end), half, block, SceKernelMtypeC, &other_phys),
-	        "alloc non-owned prefix");
-	const uint64_t base_phys = static_cast<uint64_t>(other_phys);
-	Check(test, (base_phys % block) == 0, "expected block-aligned prefix");
-	CheckOk(test,
-	        KernelAllocateDirectMemory(static_cast<int64_t>(base_phys + half), static_cast<int64_t>(base_phys + 3 * block),
-	                                   2 * block, half, SceKernelMtypeC, &shared_phys),
-	        "alloc owned shared");
-	Check(test, static_cast<uint64_t>(shared_phys) == base_phys + half, "shared contiguous after prefix");
-	CheckOk(test,
-	        KernelAllocateDirectMemory(static_cast<int64_t>(base_phys + 2 * block + half),
-	                                   static_cast<int64_t>(base_phys + 4 * block), block, half, SceKernelMtypeC, &ctx_phys),
-	        "alloc owned context");
-	Check(test, static_cast<uint64_t>(ctx_phys) == base_phys + 2 * block + half, "context contiguous after shared");
-	CheckOk(test,
-	        AllocateDirectMemory(static_cast<int64_t>(base_phys + 4 * block), static_cast<int64_t>(base_phys + 5 * block),
-	                             block, block, SceKernelMtypeC, &auto_phys, true),
-	        "alloc automatic block");
-
-	static uint64_t s_base_block = 0;
-	static uint64_t s_res_mask   = 0;
-	s_base_block                 = base_phys / block;
-	s_res_mask                   = 0x1Full; // b0..b4 all resident
-	TestSetAutomaticResidencyHook(block, [](uint64_t b) {
-		if (b < s_base_block || b - s_base_block >= 5) return false;
-		return (s_res_mask & (1ull << (b - s_base_block))) != 0;
+	const char*        test   = "AutomaticMemoryLowestResidentFit";
+	constexpr uint64_t block  = 0x200000;
+	constexpr uint64_t unit   = 0x10000;
+	constexpr uint32_t blocks = 12;
+	constexpr uint32_t per    = block / unit;
+	constexpr uint64_t base   = kExtendedMemoryBase + 0x28000000;
+	const auto         end    = static_cast<int64_t>(KernelGetDirectMemorySize());
+	int64_t            phys   = -1;
+	CheckOk(test, AllocateDirectMemory(0, end, block * blocks, block, 0, &phys, true), "allocate the pool");
+	const auto      phys_u   = static_cast<uint64_t>(phys);
+	static uint64_t s_first  = 0;
+	static uint64_t s_mask   = 0;
+	s_first                  = phys_u / block;
+	s_mask                   = 0xb5bull; // some blocks in the middle are not resident
+	TestSetAutomaticResidencyHook(block, [](uint64_t idx) {
+		return idx >= s_first && idx - s_first < blocks && ((s_mask >> (idx - s_first)) & 1ull) != 0;
 	});
-
-	const std::pair<uint64_t, uint64_t> shared_only[1] {{static_cast<uint64_t>(shared_phys), 2 * block}};
-	std::vector<uint64_t>               blocks;
-	TestCollectDemotableDirectBlocks(shared_only, 1, &blocks);
-	// b0 straddles non-owned prefix; b2 straddles unowned context -> only b1 eligible.
-	Check(test, blocks == std::vector<uint64_t> {s_base_block + 1}, "shared-only should pick only b1");
-
-	const std::pair<uint64_t, uint64_t> both[2] {
-	    {static_cast<uint64_t>(shared_phys), 2 * block},
-	    {static_cast<uint64_t>(ctx_phys), block},
+	struct Live {
+		uint64_t vaddr, size, offset;
 	};
-	TestCollectDemotableDirectBlocks(both, 2, &blocks);
-	// b1, b2 (straddling shared|context), and b3 (context + unallocated tail) are eligible; b0 still excluded.
-	Check(test, blocks == std::vector<uint64_t> {s_base_block + 1, s_base_block + 2, s_base_block + 3},
-	      "shared+context should pick b1, b2, b3");
-
-	// Mapping even one page inside b2 must disqualify b2 immediately.
-	void* map_addr = nullptr;
-	CheckOk(test, KernelMapDirectMemory(&map_addr, page, SceKernelProtCpuRw, 0, static_cast<int64_t>(base_phys + 2 * block), page),
-	        "map page in b2");
-	TestCollectDemotableDirectBlocks(both, 2, &blocks);
-	Check(test, blocks == std::vector<uint64_t> {s_base_block + 1, s_base_block + 3},
-	      "mapped page in b2 must exclude b2");
-	CheckOk(test, KernelMunmap(reinterpret_cast<uint64_t>(map_addr), page), "unmap page in b2");
-
-	// An unrelated allocation in the unallocated tail of b3 must disqualify b3.
-	int64_t tail_phys = -1;
-	CheckOk(test,
-	        KernelAllocateDirectMemory(static_cast<int64_t>(base_phys + 3 * block + half),
-	                                   static_cast<int64_t>(base_phys + 4 * block), half, half, SceKernelMtypeC, &tail_phys),
-	        "alloc unrelated tail in b3");
-	TestCollectDemotableDirectBlocks(both, 2, &blocks);
-	Check(test, blocks == std::vector<uint64_t> {s_base_block + 1, s_base_block + 2},
-	      "unrelated tail allocation in b3 must exclude b3");
-	CheckOk(test, KernelCheckedReleaseDirectMemory(tail_phys, half), "release unrelated tail");
-
-	// Passing an Automatic block as owned must never select it.
-	const std::pair<uint64_t, uint64_t> auto_only[1] {{static_cast<uint64_t>(auto_phys), block}};
-	TestCollectDemotableDirectBlocks(auto_only, 1, &blocks);
-	Check(test, blocks.empty(), "automatic allocation must never be selected");
-
+	std::vector<bool> used(size_t {blocks} * per, false);
+	std::vector<Live> live;
+	uint64_t          seed = 0x9e3779b97f4a7c15ull;
+	auto              next = [&](uint64_t below) {
+        seed ^= seed << 13u;
+        seed ^= seed >> 7u;
+        seed ^= seed << 17u;
+        return seed % below;
+	};
+	uint64_t placed = 0;
+	for (uint32_t step = 0; step < 6000; step++) {
+		if (step % 500 == 499) {
+			s_mask ^= 1ull << next(blocks); // a block becomes resident, or leaves
+		}
+		const uint64_t units  = next(8) == 0 ? 1 + next(per) : 1 + next(4);
+		int64_t        expect = -1;
+		for (uint32_t b = 0; b < blocks && expect < 0; b++) {
+			uint32_t run = 0;
+			for (uint32_t u = 0; u < per && ((s_mask >> b) & 1ull) != 0 && expect < 0; u++) {
+				run = used[size_t {b} * per + u] ? 0 : run + 1;
+				if (run == units) {
+					expect = static_cast<int64_t>(b * per + u + 1 - units);
+				}
+			}
+		}
+		if (expect >= 0 && next(100) < 60) {
+			const uint64_t vaddr = base + uint64_t {step} * block;
+			CheckOk(test, MapAutomaticMemory(vaddr, units * unit, SceKernelMtypeC, SceKernelProtCpuRw), "map");
+			const uint64_t offset = Query(test, vaddr).offset;
+			Check(test, offset == phys_u + static_cast<uint64_t>(expect) * unit, "a map missed the lowest place in a resident block");
+			for (uint64_t u = 0; u < units; u++) {
+				used[static_cast<size_t>(expect) + u] = true;
+			}
+			live.push_back({vaddr, units * unit, offset});
+			placed++;
+		} else if (!live.empty()) {
+			const size_t at = next(live.size());
+			const Live   l  = live[at];
+			live[at]        = live.back();
+			live.pop_back();
+			CheckOk(test, UnmapAmmMemory(l.vaddr, l.size), "unmap");
+			for (uint64_t u = 0; u < l.size / unit; u++) {
+				used[(l.offset - phys_u) / unit + u] = false;
+			}
+		}
+	}
+	Check(test, placed > 2000, "too few maps to tell");
+	for (const auto& l: live) {
+		CheckOk(test, UnmapAmmMemory(l.vaddr, l.size), "last unmaps");
+	}
 	TestSetAutomaticResidencyHook(0, nullptr);
-	CheckOk(test, KernelCheckedReleaseDirectMemory(auto_phys, block), "release auto block");
-	CheckOk(test, KernelCheckedReleaseDirectMemory(ctx_phys, block), "release context");
-	CheckOk(test, KernelCheckedReleaseDirectMemory(shared_phys, 2 * block), "release shared");
-	CheckOk(test, KernelCheckedReleaseDirectMemory(other_phys, half), "release prefix");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(phys, block * blocks), "release the pool");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -6035,369 +6009,6 @@ void TestSmallFiberStacksAndMigration() {
 }
 #endif
 
-#if defined(__linux__)
-// KYTY_AMM_WINMAP (graphics/native_gpu/gemWinMap.h): the window bookkeeping, with a fake DRM_IOCTL_AMDGPU_BC250_WINMAP
-// (no GPU needed). A kernel without the ioctl sets nothing up; one with it gets adjacent windows of the size QUERY gives;
-// ranges split at window edges; a batch interrupted after some ops is sent again from ops_done with the next timeline
-// point; a refused batch reports how far it got; the piece table splits, protects and erases as the kernel's does.
-void TestAmmWinMapBookkeeping() {
-	namespace WM        = Libs::Graphics::NativeGpu::WinMap;
-	const char*    test = "AmmWinMapBookkeeping";
-	const uint64_t gib  = 1ull << 30u;
-	const uint64_t base = 0x080000000000ull;
-	char           why[256] {};
-
-	WM::Windows none([](unsigned long, void*) { return -EINVAL; });
-	Check(test, !none.Open(base, 128 * gib, false, -1, why, sizeof(why)) && none.Count() == 0 && std::strstr(why, "QUERY") != nullptr,
-	      "a kernel without the ioctl must set nothing up");
-
-	struct Fake {
-		uint32_t              next_id = 7;
-		int                   fail    = 0; // 1: EINTR after two ops, 2: ENOSPC at op 1
-		uint32_t              batches = 0;
-		uint32_t              destroyed = 0;
-		std::vector<WM::Uapi::Op> applied;
-		std::vector<uint64_t> points;
-	} fake;
-	WM::Windows w([&fake](unsigned long request, void* arg) -> int {
-		if (request != WM::Uapi::Request()) {
-			return -ENOTTY;
-		}
-		auto* a = static_cast<WM::Uapi::Args*>(arg);
-		switch (a->op) {
-			case WM::Uapi::kOpQuery:
-				a->u.query             = {};
-				a->u.query.version     = 1;
-				a->u.query.enabled     = 1;
-				a->u.query.max_windows = 16;
-				a->u.query.max_ops     = 4096;
-				a->u.query.max_size    = 64ull << 30u;
-				return 0;
-			case WM::Uapi::kOpCreate: a->u.create.window = fake.next_id++; return 0;
-			case WM::Uapi::kOpDestroy: fake.destroyed++; return 0;
-			case WM::Uapi::kOpBatch: {
-				fake.batches++;
-				fake.points.push_back(a->u.batch.vm_timeline_point);
-				const auto* ops = reinterpret_cast<const WM::Uapi::Op*>(a->u.batch.ops);
-				if (fake.fail == 1) {
-					fake.fail = 0;
-					fake.applied.insert(fake.applied.end(), ops, ops + 2);
-					a->u.batch.ops_done   = 2;
-					a->u.batch.fail_index = 2;
-					return -EINTR;
-				}
-				if (fake.fail == 2) {
-					a->u.batch.ops_done   = 0;
-					a->u.batch.fail_index = 1;
-					return -ENOSPC;
-				}
-				fake.applied.insert(fake.applied.end(), ops, ops + a->u.batch.num_ops);
-				a->u.batch.ops_done = a->u.batch.num_ops;
-				return 0;
-			}
-			default: return -EINVAL;
-		}
-	});
-	Check(test, w.Open(base, 128 * gib, false, -1, why, sizeof(why)), why);
-	Check(test, w.Count() == 2 && w.At(0).id == 7 && w.At(1).id == 8 && w.Find(base) == 0 && w.Find(base + 64 * gib) == 1 &&
-	                w.Find(base - 1) == -1 && w.Find(base + 128 * gib) == -1 && !w.At(0).cpu.load(),
-	      "the windows are not where QUERY's size puts them");
-	Check(test, w.Covers(base + 64 * gib - 0x4000, 0x8000) && !w.Covers(base - 0x4000, 0x8000) && w.Overlaps(base - 0x4000, 0x8000) &&
-	                !w.Overlaps(base - 0x8000, 0x8000),
-	      "Covers/Overlaps disagree with the window range");
-	std::vector<std::tuple<int, uint64_t, uint64_t, uint64_t>> parts;
-	const auto collect = [&](int i, uint64_t va, uint64_t len, uint64_t delta) { parts.emplace_back(i, va, len, delta); };
-	w.Split(base + 64 * gib - 0x4000, 0xc000, collect);
-	w.Split(base - 0x4000, 0x8000, collect);
-	const std::vector<std::tuple<int, uint64_t, uint64_t, uint64_t>> want_parts {
-	    {0, base + 64 * gib - 0x4000, 0x4000, 0}, {1, base + 64 * gib, 0x8000, 0x4000}, {-1, base - 0x4000, 0x4000, 0}, {0, base, 0x4000, 0x4000}};
-	Check(test, parts == want_parts, "Split did not cut at the window edges");
-
-	std::vector<WM::Uapi::Op> ops;
-	for (uint64_t k = 0; k < 5; k++) {
-		ops.push_back({base + k * 0x4000, 0x4000, 0, 0, WM::Uapi::kUnmap, WM::Uapi::kSkipCpu, WM::Uapi::kGpuPrt});
-	}
-	uint64_t next  = 10;
-	uint64_t point = 0;
-	uint32_t done  = 0;
-	uint32_t fail  = ~0u;
-	fake.fail      = 1;
-	int r          = w.Submit(0, ops.data(), 5, 0, 3, &next, &point, &done, &fail, true);
-	Check(test, r == 0 && done == 5 && point == 12 && fake.batches == 2 && fake.applied.size() == 5 && fake.applied[2].va == base + 0x8000 &&
-	                fake.points == std::vector<uint64_t> {11, 12} && w.stats.retries.load() == 1 && w.stats.gpu_ops.load() == 5,
-	      "an interrupted batch was not sent again from ops_done with the next point");
-	fake.fail = 2;
-	r         = w.Submit(0, ops.data(), 5, 0, 0, nullptr, &point, &done, &fail, false);
-	Check(test, r == -ENOSPC && done == 0 && fail == 1 && point == 0 && w.stats.cpu_batches.load() == 1,
-	      "a refused batch must report the op at fault and nothing applied");
-
-	Check(test, WM::CpuProt(PROT_NONE) == 0 && WM::CpuProt(PROT_EXEC) == (WM::Uapi::kCpuRead | WM::Uapi::kCpuExec) &&
-	                WM::CpuProt(PROT_WRITE) == (WM::Uapi::kCpuRead | WM::Uapi::kCpuWrite) &&
-	                WM::HostProt(WM::Uapi::kCpuRead | WM::Uapi::kCpuWrite) == (PROT_READ | PROT_WRITE),
-	      "the CPU protection bits are wrong");
-
-	WM::PieceTable t;
-	WM::Piece      p;
-	p.backing     = 0x100000;
-	p.inner       = 0x10000;
-	p.bo_size     = 16ull << 20u;
-	p.mmap_offset = 0x9000;
-	p.handle      = 5;
-	p.prot        = WM::Uapi::kCpuRead | WM::Uapi::kCpuWrite;
-	t.Set(base, 0x10000, p);
-	std::vector<std::pair<uint64_t, WM::Piece>> seen;
-	t.Protect(base + 0x4000, 0x8000, WM::Uapi::kCpuRead, [&](uint64_t start, const WM::Piece& q) { seen.emplace_back(start, q); });
-	Check(test, seen.size() == 1 && seen[0].first == base + 0x4000 && seen[0].second.end == base + 0xc000 && seen[0].second.backing == 0x104000 &&
-	                seen[0].second.inner == 0x14000 && seen[0].second.prot == WM::Uapi::kCpuRead && t.Size() == 3,
-	      "Protect did not split the piece at the range");
-	t.Erase(base + 0x8000, 0x4000);
-	Check(test, t.Size() == 3 && !t.RefersTo(0x108000, 0x4000) && t.RefersTo(0x10c000, 0x1000) && t.RefersTo(0x104000, 0x1000),
-	      "Erase did not cut out exactly the range");
-	t.Set(base, 0x10000, p);
-	Check(test, t.Size() == 1, "Set did not replace what was there");
-
-	w.Close();
-	Check(test, w.Count() == 0 && fake.destroyed == 2, "Close did not destroy the windows");
-	std::printf("[host]    %-48s ok\n", test);
-}
-#endif
-
-#if defined(__linux__)
-// KYTY_DMEM_WINMAP (graphics/native_gpu/gemWinMap.h): several separate window ranges in one object, with a fake
-// DRM_IOCTL_AMDGPU_BC250_WINMAP. The AMM range takes 8 windows first; explicit ranges and apertures then share what is
-// left of the budget of 16: lookup over separate ranges, gaps split out as index -1, Covers false across a gap, parts
-// already in windows skipped, the budget running out (the rest reported for the old path), a CREATE failure, a window
-// whose range is not empty getting the GPU side only, lock-free lookups while another thread adds windows, and the
-// KYTY_DMEM_WINMAP_RANGES parser and its bounds. Then real CPU sides (mmap of a memfd standing in for the render node)
-// over small windows: the CPU side opens only where the check says the range is empty.
-bool DmemWinMapsMemfdAt(uint64_t addr) {
-	FILE* f = std::fopen("/proc/self/maps", "r");
-	if (f == nullptr) {
-		return false;
-	}
-	char line[512];
-	bool memfd = false;
-	while (std::fgets(line, sizeof(line), f) != nullptr) {
-		unsigned long long s = 0;
-		unsigned long long e = 0;
-		if (std::sscanf(line, "%llx-%llx", &s, &e) == 2 && addr >= s && addr < e) {
-			memfd = std::strstr(line, "memfd:") != nullptr;
-			break;
-		}
-	}
-	std::fclose(f);
-	return memfd;
-}
-
-void TestDmemWinMapRanges() {
-	namespace WM        = Libs::Graphics::NativeGpu::WinMap;
-	const char*    test = "DmemWinMapRanges";
-	const uint64_t gib  = 1ull << 30u;
-	const uint64_t amm  = 0x080000000000ull;
-	char           why[256] {};
-
-	struct Fake {
-		uint32_t              next_id   = 1;
-		uint32_t              destroyed = 0;
-		uint64_t              fail_va   = ~0ull; // CREATE at this va fails with EINVAL
-		uint64_t              max_size  = 64ull << 30u;
-		uint32_t              max_win   = 16;
-		std::vector<std::pair<uint64_t, uint64_t>> created;
-	};
-	const auto make = [](Fake* fake) {
-		return [fake](unsigned long request, void* arg) -> int {
-			if (request != WM::Uapi::Request()) {
-				return -ENOTTY;
-			}
-			auto* a = static_cast<WM::Uapi::Args*>(arg);
-			switch (a->op) {
-				case WM::Uapi::kOpQuery:
-					a->u.query             = {};
-					a->u.query.version     = 1;
-					a->u.query.enabled     = 1;
-					a->u.query.max_windows = fake->max_win;
-					a->u.query.max_ops     = 4096;
-					a->u.query.max_size    = fake->max_size;
-					return 0;
-				case WM::Uapi::kOpCreate:
-					if (a->u.create.va == fake->fail_va) {
-						return -EINVAL;
-					}
-					for (const auto& [va, size]: fake->created) { // the kernel refuses overlapping windows (EEXIST)
-						if (a->u.create.va < va + size && va < a->u.create.va + a->u.create.size) {
-							return -EEXIST;
-						}
-					}
-					fake->created.emplace_back(a->u.create.va, a->u.create.size);
-					a->u.create.window      = fake->next_id++;
-					a->u.create.mmap_offset = static_cast<uint64_t>(fake->created.size() - 1) * fake->max_size;
-					return 0;
-				case WM::Uapi::kOpDestroy: fake->destroyed++; return 0;
-				default: return -EINVAL;
-			}
-		};
-	};
-
-	Fake        fake;
-	WM::Windows w(make(&fake));
-	Check(test, w.Open(amm, 512 * gib, false, -1, why, sizeof(why)) && w.Count() == 8 && w.Limit() == 16, why);
-
-	// A range with a mapping in it: the check says no, so GPU side only, with the check's reason.
-	const int memfd = ::memfd_create("dmemwin-test", 0);
-	Check(test, memfd >= 0, "memfd_create failed");
-	uint32_t                   asked = 0;
-	const WM::Windows::CpuCheck not_empty = [&](uint64_t, uint64_t, char* reason, size_t n) {
-		asked++;
-		std::snprintf(reason, n, "range not empty: 1 guest mapping(s)");
-		return false;
-	};
-	WM::Windows::Added added;
-	const uint64_t     saros = 0x1000000000ull;
-	w.AddRange(saros, 192 * gib, not_empty, memfd, &added);
-	Check(test, added.count == 3 && asked == 3 && w.Count() == 11 && added.left_size == 0 && !added.budget && added.error == 0 &&
-	                !added.windows[0].cpu && std::strstr(added.windows[0].why, "not empty") != nullptr && added.windows[2].va == saros + 128 * gib &&
-	                added.windows[2].size == 64 * gib,
-	      "the Saros range did not get three GPU-only windows of 64 GiB");
-	Check(test, w.Find(amm) == 0 && w.Find(saros) == 8 && w.Find(saros + 192 * gib - 1) == 10 && w.Find(saros + 192 * gib) == -1 &&
-	                w.Find(saros - 1) == -1 && w.NextStart(saros + 192 * gib) == amm && w.NextStart(amm + 512 * gib) == ~0ull,
-	      "lookup over separate ranges is wrong");
-	Check(test, w.Covers(saros + 64 * gib - 0x4000, 0x8000) && !w.Covers(saros + 192 * gib - 0x4000, 0x8000) &&
-	                w.Overlaps(saros + 192 * gib - 0x4000, 0x8000) && !w.Overlaps(saros + 192 * gib, 0x8000),
-	      "Covers/Overlaps disagree across the gap after a range");
-	std::vector<std::tuple<int, uint64_t, uint64_t, uint64_t>> parts;
-	w.Split(saros + 192 * gib - 0x4000, 0xc000, [&](int i, uint64_t va, uint64_t len, uint64_t delta) { parts.emplace_back(i, va, len, delta); });
-	w.Split(amm - 0x4000, 0x8000, [&](int i, uint64_t va, uint64_t len, uint64_t delta) { parts.emplace_back(i, va, len, delta); });
-	const std::vector<std::tuple<int, uint64_t, uint64_t, uint64_t>> want {{10, saros + 192 * gib - 0x4000, 0x4000, 0},
-	                                                                       {-1, saros + 192 * gib, 0x8000, 0x4000},
-	                                                                       {-1, amm - 0x4000, 0x4000, 0},
-	                                                                       {0, amm, 0x4000, 0x4000}};
-	Check(test, parts == want, "Split did not report the gaps as -1");
-
-	// Lock-free readers while windows are added: an index Find returns always holds the address.
-	std::atomic<bool>     stop {false};
-	std::atomic<uint64_t> bad {0};
-	std::atomic<uint64_t> looks {0};
-	std::thread           reader([&] {
-		const uint64_t probe[] = {amm, saros + 5 * gib, 0x8000000000ull + 10 * gib, 0xc000000000ull + gib, 0x5000000000ull};
-		while (!stop.load(std::memory_order_acquire)) {
-			for (const uint64_t va: probe) {
-				const int i = w.Find(va);
-				if (i >= 0 && (va < w.At(static_cast<uint32_t>(i)).va || va >= w.At(static_cast<uint32_t>(i)).va + w.At(static_cast<uint32_t>(i)).size)) {
-					bad.fetch_add(1);
-				}
-				looks.fetch_add(1, std::memory_order_relaxed);
-			}
-		}
-	});
-	while (looks.load(std::memory_order_relaxed) < 1000) { // the reader runs before and while windows are added
-		std::this_thread::yield();
-	}
-	// Yotei's range: 4 windows (15 of 16).
-	const uint64_t yotei = 0x8000000000ull;
-	w.AddRange(yotei, 256 * gib, WM::Windows::CpuCheck(), memfd, &added);
-	Check(test, added.count == 4 && w.Count() == 15 && !added.windows[0].cpu && std::strstr(added.windows[0].why, "GPU side only") != nullptr,
-	      "the Yotei range did not get four GPU-side-only windows");
-	// An aperture overlapping it: the part already in windows is skipped, one window over the rest (16 of 16).
-	const uint64_t ap = 0x8fc0000000ull;
-	w.AddRange(ap, 256 * gib, not_empty, memfd, &added);
-	Check(test, added.count == 1 && w.Count() == 16 && added.already == yotei + 256 * gib - ap && added.windows[0].va == yotei + 256 * gib &&
-	                added.windows[0].size == ap + 256 * gib - (yotei + 256 * gib) && added.left_size == 0,
-	      "an overlapping range did not skip the part already in windows");
-	// The budget is used up: nothing opens, the whole range is reported for the old path.
-	w.AddRange(0x5000000000ull, 64 * gib, not_empty, memfd, &added);
-	Check(test, added.count == 0 && added.budget && added.left_va == 0x5000000000ull && added.left_size == 64 * gib && w.Count() == 16,
-	      "a range without budget must open nothing and report all of it");
-	// A range wholly in windows: nothing to do, no budget needed.
-	w.AddRange(saros, 192 * gib, not_empty, memfd, &added);
-	Check(test, added.count == 0 && !added.budget && added.already == 192 * gib && added.left_size == 0, "a range already in windows must be skipped");
-	for (const uint64_t seen = looks.load(); looks.load(std::memory_order_relaxed) < seen + 1000;) {
-		std::this_thread::yield();
-	}
-	stop.store(true, std::memory_order_release);
-	reader.join();
-	Check(test, bad.load() == 0, "a lock-free lookup saw an index whose window does not hold the address");
-	std::set<uint32_t> ids;
-	for (uint32_t i = 0; i < w.Count(); i++) {
-		ids.insert(w.At(i).id);
-	}
-	Check(test, ids.size() == 16, "window ids are not unique");
-	w.Close();
-	Check(test, w.Count() == 0 && fake.destroyed == 16, "Close did not destroy every window of every range");
-
-	// A CREATE failure stops the range there and reports the rest.
-	Fake        f2;
-	WM::Windows w2(make(&f2));
-	Check(test, w2.Init(why, sizeof(why)), why);
-	f2.fail_va = saros + 64 * gib;
-	w2.AddRange(saros, 192 * gib, WM::Windows::CpuCheck(), -1, &added);
-	Check(test, added.count == 1 && added.error == -EINVAL && added.left_va == saros + 64 * gib && added.left_size == 128 * gib && w2.Count() == 1,
-	      "a failed CREATE must stop and report the rest");
-	// Open (all or nothing, the AMM range) when the budget left is too small destroys only its own windows.
-	f2.fail_va = ~0ull;
-	f2.max_win = 16;
-	Check(test, !w2.Open(amm, 16 * 64 * gib, false, -1, why, sizeof(why)) && w2.Count() == 1 && std::strstr(why, "windows of") != nullptr,
-	      "Open of a range larger than the budget left must fail and keep the windows opened before");
-	w2.Close();
-
-	// The KYTY_DMEM_WINMAP_RANGES parser.
-	std::array<WM::Range, WM::kMaxRanges> r {};
-	Check(test, WM::ParseRanges("0x1000000000+192G, 0x8000000000+256GiB", &r, why, sizeof(why)) == 2 && r[0].base == saros && r[0].size == 192 * gib &&
-	                r[1].base == yotei && r[1].size == 256 * gib,
-	      "the two proposed ranges did not parse");
-	Check(test, WM::ParseRanges("1T+64K", &r, why, sizeof(why)) == 1 && r[0].base == (1ull << 40u) && r[0].size == 0x10000, "units did not parse");
-	Check(test, WM::ParseRanges(nullptr, &r, why, sizeof(why)) == 0 && WM::ParseRanges("", &r, why, sizeof(why)) == 0, "no ranges must give 0");
-	Check(test, WM::ParseRanges("0x1000+0x10000", &r, why, sizeof(why)) == -1 && std::strstr(why, "64 KiB") != nullptr, "an unaligned base must fail");
-	Check(test, WM::ParseRanges("0x10000+0", &r, why, sizeof(why)) == -1, "a size of 0 must fail");
-	Check(test, WM::ParseRanges("0xffffffffffff0000+0x20000", &r, why, sizeof(why)) == -1, "an overflowing range must fail");
-	Check(test, WM::ParseRanges("0x10000", &r, why, sizeof(why)) == -1 && WM::ParseRanges("abc+1G", &r, why, sizeof(why)) == -1 &&
-	                WM::ParseRanges("0x10000+64K;", &r, why, sizeof(why)) == -1 && WM::ParseRanges("0x10000+99999999999T", &r, why, sizeof(why)) == -1,
-	      "malformed input must fail");
-	for (const char* bad: {"0+64K", "64K+64K,", "64K+64K,,128K+64K", "18446744073709551616+64K", "64K+64K\n"}) {
-		Check(test, WM::ParseRanges(bad, &r, why, sizeof(why)) == -1, "invalid DMEM range accepted");
-	}
-	std::string nine;
-	for (int k = 0; k < 9; k++) {
-		nine += (k != 0 ? "," : "") + std::to_string((k + 1) * 0x10000000ull) + "+64K";
-	}
-	Check(test, WM::ParseRanges(nine.c_str(), &r, why, sizeof(why)) == -1 && std::strstr(why, "more than") != nullptr, "more than 8 ranges must fail");
-
-	// Real CPU sides over small windows (2 MiB, budget 4): a memfd stands in for the render node's window mapping.
-	Fake f3;
-	f3.max_size = 2ull << 20u;
-	f3.max_win  = 4;
-	Check(test, ::ftruncate(memfd, 8ll << 20) == 0, "ftruncate failed");
-	const uint64_t res_len = 18ull << 20u;
-	void*          res     = ::mmap(nullptr, res_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-	Check(test, res != MAP_FAILED, "reserve failed");
-	const uint64_t base = (reinterpret_cast<uint64_t>(res) + (2ull << 20u) - 1) & ~((2ull << 20u) - 1);
-	{
-		WM::Windows w3(make(&f3));
-		Check(test, w3.Init(why, sizeof(why)) && w3.Chunk() == (2ull << 20u) && w3.Limit() == 4, why);
-		const WM::Windows::CpuCheck empty = [](uint64_t, uint64_t, char*, size_t) { return true; };
-		w3.AddRange(base, 4ull << 20u, empty, memfd, &added);
-		Check(test, added.count == 2 && added.windows[0].cpu && added.windows[1].cpu && w3.At(0).cpu.load() && DmemWinMapsMemfdAt(base) &&
-		                DmemWinMapsMemfdAt(base + (3ull << 20u)),
-		      "an empty range did not get its CPU side");
-		*reinterpret_cast<volatile uint32_t*>(base + (2ull << 20u) + 8) = 0x5a5a1234u; // window 2 maps file offset 2 MiB
-		uint32_t back = 0;
-		Check(test, ::pread(memfd, &back, 4, (2ll << 20) + 8) == 4 && back == 0x5a5a1234u, "a store through the CPU side did not reach the file");
-		w3.AddRange(base + (6ull << 20u), 2ull << 20u, not_empty, memfd, &added);
-		Check(test, added.count == 1 && !added.windows[0].cpu && !w3.At(2).cpu.load() && !DmemWinMapsMemfdAt(base + (6ull << 20u)),
-		      "a range that is not empty must keep its placeholder (GPU side only)");
-		w3.AddRange(base + (10ull << 20u), 6ull << 20u, empty, memfd, &added);
-		Check(test, added.count == 1 && added.budget && w3.Count() == 4 && added.left_va == base + (12ull << 20u) && added.left_size == (4ull << 20u) &&
-		                DmemWinMapsMemfdAt(base + (10ull << 20u)) && !DmemWinMapsMemfdAt(base + (12ull << 20u)),
-		      "the budget did not stop at 4 windows with the rest left as placeholder");
-		w3.Close();
-		Check(test, !DmemWinMapsMemfdAt(base) && !DmemWinMapsMemfdAt(base + (10ull << 20u)) && f3.destroyed == 4,
-		      "Close did not put the placeholders back");
-	}
-	::munmap(res, res_len);
-	::close(memfd);
-	std::printf("[host]    %-48s ok\n", test);
-}
-#endif
-
 } // namespace
 
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -6476,8 +6087,7 @@ int main(int argc, char** argv) {
 		RunTest(TestAutomaticMemoryReuseAndAliases);
 		RunTest(TestAutomaticMemoryFragmentedMap);
 		RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
-		RunTest(TestAutomaticFastReserveIndex);
-		RunTest(TestDemotableDirectScratchBlocks);
+		RunTest(TestAutomaticMemoryLowestResidentFit);
 		RunTest(TestFragmentedMemoryPoolBacking);
 		RunTest(TestMemoryPoolMiddleDecommitAndReuse);
 		RunTest(TestMemoryPoolMultiRangeDecommit);
@@ -6642,8 +6252,7 @@ int main(int argc, char** argv) {
 	RunTest(TestAutomaticMemoryReuseAndAliases);
 	RunTest(TestAutomaticMemoryFragmentedMap);
 	RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
-	RunTest(TestAutomaticFastReserveIndex);
-	RunTest(TestDemotableDirectScratchBlocks);
+	RunTest(TestAutomaticMemoryLowestResidentFit);
 	RunTest(TestMemoryPoolReserveInsideReservation);
 	RunTest(TestMemoryPoolAlignmentContracts);
 	RunTest(TestProsperoSampleMemoryPoolExpandCommit);
@@ -6657,10 +6266,6 @@ int main(int argc, char** argv) {
 	RunTest(TestModuleSegmentsUseFlexibleMemory);
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestTlsStubsPreserveFlags);
-#endif
-#if defined(__linux__)
-	RunTest(TestAmmWinMapBookkeeping);
-	RunTest(TestDmemWinMapRanges);
 #endif
 	// Memory callbacks remain registered for the rest of the process.
 	RunTest(TestAsanShadowLifetimeAcrossRangeEdits);

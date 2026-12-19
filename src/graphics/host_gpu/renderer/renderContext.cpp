@@ -141,56 +141,45 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
-	const std::pair<uint64_t, uint64_t> range {vaddr, size};
-	UnmapMemoryBatch(std::span(&range, 1));
-}
-
-void RenderContext::UnmapMemoryBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
-	if (ranges.empty()) return;
 	if (CommandScheduler::InDeferredOperation()) {
-		EXIT("unsupported memory unmap from an asynchronous GPU completion\n");
+		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
+		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+		     vaddr, size);
 	}
-	// Superkeka's native AMM fast path: no renderer caches in this window.
+	// The AMM window under native rendering: draws, dispatches and DMA of the title run on the GPU natively, so
+	// Kyty's own caches never take ranges there, and an unmap does not wait for the GPU thread (it may be busy
+	// with a whole frame's tail: AMM unmaps, and AMM maps, which clear their target first, waited 20-60 ms each,
+	// behind them the title's whole APR ring).
+	// KYTY_AMM_UNMAP_SYNC=1 sends these through the GPU thread as before.
 	static const bool unmap_sync = [] {
 		const char* v = std::getenv("KYTY_AMM_UNMAP_SYNC");
-		return v && v[0] == '1';
+		return v != nullptr && v[0] == '1';
 	}();
-	if (!unmap_sync && NativeGpu::PrimaryRendering() &&
-	    std::all_of(ranges.begin(), ranges.end(), [](const auto& r) {
-		    return r.first >= LibKernel::Memory::kExtendedMemoryBase &&
-		           r.first + r.second <= LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize;
-	    })) {
+	if (!unmap_sync && NativeGpu::PrimaryRendering() && vaddr >= LibKernel::Memory::kExtendedMemoryBase &&
+	    vaddr + size <= LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize) {
 		std::lock_guard lock(m_mapped_ranges_mutex);
-		for (const auto& [vaddr, size]: ranges) m_mapped_ranges.Subtract(vaddr, size);
+		m_mapped_ranges.Subtract(vaddr, size);
 		return;
 	}
-	static const bool isolate = [] {
-		const char* v = std::getenv("KYTY_AMM_SKIP_PRESENT_DRAIN");
-		return v && v[0] == '1';
-	}();
-	const auto unmap = [this, ranges] {
-		for (const auto& [vaddr, size]: ranges) {
-			const bool active = m_command_scheduler.Active();
-			const bool registered = active && (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
-			                                    m_texture_cache.IsRegionRegistered(vaddr, size));
-			const bool pending = active && m_command_scheduler.HasPendingPriorityOperations();
-			// MastaG: only classified host-presentation callbacks on native
-			// primary, uncached ranges may avoid draining. Unknown or memory
-			// callbacks retain the original lifetime barrier.
-			const bool drain = pending && (!isolate || !NativeGpu::PrimaryRendering() ||
-			                               registered || m_command_scheduler.HasPendingMemoryPriorityOperations());
-			if (registered || drain) {
-				const auto tick = m_command_scheduler.CurrentTick();
-				m_command_scheduler.Finish();
-				m_command_scheduler.WaitPriorityOperations(tick);
-			}
-			m_buffer_cache.InvalidateMemory(vaddr, size);
-			m_texture_cache.UnmapMemory(vaddr, size);
-			m_image_heap.UnmapMemory(vaddr, size);
-			std::lock_guard lock(m_mapped_ranges_mutex);
-			m_mapped_ranges.Subtract(vaddr, size);
+	const auto unmap = [this, vaddr, size] {
+		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
+		// access a range with no cached data, so they must finish before it is unmapped.
+		if (m_command_scheduler.Active() &&
+		    (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
+		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
+		     m_command_scheduler.HasPendingPriorityOperations())) {
+			const auto tick = m_command_scheduler.CurrentTick();
+			m_command_scheduler.Finish();
+			m_command_scheduler.WaitPriorityOperations(tick);
 		}
+		m_buffer_cache.InvalidateMemory(vaddr, size);
+		m_texture_cache.UnmapMemory(vaddr, size);
+		m_image_heap.UnmapMemory(vaddr, size);
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.Subtract(vaddr, size);
 	};
+	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
+	// longer accepts external work. Use the guest GPU's state for the teardown route.
 	if (m_gpu == nullptr || m_gpu->IsStopping()) {
 		unmap();
 		return;
@@ -248,16 +237,43 @@ void RenderContext::DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, in
 	m_interrupt_eqs.erase(it);
 }
 
-// Every guest end-of-pipe interrupt, from Kyty's command processor or the native tracker, passes the
-// PS5 kernel's dispatch here first. A context with bit 27 set belongs to the kernel: an EOP flip's
-// (sceVideoOutSubmitEopFlip) submits that flip, and any other kernel-internal one is not the title's
-// either. Only the rest reach the title's event queues.
+// Every guest end-of-pipe interrupt, from Kyty's command processor or the native tracker, is sorted
+// here first. A context with bit 27 set is the system's, by its category in
+// bits 20-26: 0 is an EOP flip's (sceVideoOutSubmitEopFlip), which submits that flip; 2 goes to the
+// title as event 0x87 + (context & 0xfffff) when that is below 3; the others are the system's own.
+// Only the rest reach the title's event queues under their own id.
+// The data of a GPU event as a title gets it: the interrupt context in bits 16 and up, 0xff for
+// the class and VMID, then the ring the interrupt came from (queue | pipe << 3 | me << 5). The graphics
+// ring is ME 0 (queue 1 for a context with bits 28-30 set); a compute queue 0x20..0x57 is one hardware queue of ME 1
+// and 2 in order.
+static uint64_t InterruptEventData(int event_id, uint32_t context_id) {
+	uint32_t ring = 0;
+	if (event_id >= 0x20 && event_id < 0x58) {
+		const auto i    = static_cast<uint32_t>(event_id - 0x20);
+		const uint32_t me    = 1u + i / 32u;
+		const uint32_t pipe  = (i % 32u) / 8u;
+		const uint32_t queue = i % 8u;
+		ring                 = queue | (pipe << 3u) | (me << 5u);
+	} else if ((context_id & 0x70000000u) != 0) {
+		ring = 1;
+	}
+	return (static_cast<uint64_t>(context_id & 0x0fffffffu) << 16u) | 0xff00u | ring;
+}
+
 void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
+	const int ring_event = event_id; // the ring the interrupt came from, for the event's data
 	if ((context_id & 0x08000000u) != 0) {
-		if (m_video_out != nullptr && m_gpu != nullptr) {
-			(void)m_video_out->EopFlip(context_id);
+		const uint32_t category = (context_id >> 20u) & 0x7fu;
+		if (category == 0) {
+			if (m_video_out != nullptr && m_gpu != nullptr) {
+				(void)m_video_out->EopFlip(context_id);
+			}
+			return;
 		}
-		return;
+		if (category != 2 || (context_id & 0xfffffu) >= 3) {
+			return;
+		}
+		event_id = static_cast<int>(0x87u + (context_id & 0xfffffu));
 	}
 
 	std::vector<InterruptEqRegistration> registrations;
@@ -274,7 +290,7 @@ void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
 		const auto result = LibKernel::EventQueue::KernelTriggerEvent(
 		    registration.eq, static_cast<uintptr_t>(registration.event_id),
 		    LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS,
-		    reinterpret_cast<void*>(static_cast<uintptr_t>(context_id)));
+		    reinterpret_cast<void*>(static_cast<uintptr_t>(InterruptEventData(ring_event, context_id))));
 		if (result == LibKernel::KERNEL_ERROR_EBADF || result == LibKernel::KERNEL_ERROR_ENOENT) {
 			DeleteInterruptEq(registration.eq, registration.event_id);
 			continue;

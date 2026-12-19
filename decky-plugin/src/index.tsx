@@ -1,85 +1,271 @@
-import { ButtonItem, Field, PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
+import { ButtonItem, ConfirmModal, DropdownItem, Field, PanelSection, PanelSectionRow, showModal, staticClasses } from "@decky/ui";
 import { definePlugin, routerHook } from "@decky/api";
 import { FaPlaystation } from "react-icons/fa";
-import { getShortcuts, pretty, usePlugin } from "./api";
-import { watchAddons } from "./addons";
-import { FlagsPage } from "./flags";
+import {
+  Channel,
+  KernelItem,
+  autoSync,
+  installKyty,
+  kernelApply,
+  kernelRevert,
+  latestRelease,
+  reboot,
+  rollbackKyty,
+  setChannel,
+  pretty,
+  short,
+  tagChannel,
+  toast,
+  updatePlugin,
+  usePlugin,
+} from "./api";
 import { GamePage } from "./game";
-import { patchGameInfo } from "./gameinfo";
-import { patchLibraryMenu, setMenuGames } from "./menu";
-import { showTrophies, trophiesInSteam } from "./trophies";
+import { patchLibraryMenu } from "./menu";
 import { Page } from "./page";
-import { FLAGS_PAGE, GAME_PAGE, PAGE_ROUTE, openPage } from "./routes";
-import { kytyFrom, modeText, setupNeeds } from "./setup";
+import { GAME_PAGE, PAGE_ROUTE, openPage } from "./routes";
 
-// The side panel: which Kyty runs, what needs doing (each opens the Setup tab), and the way to the
-// plugin's page. A game's settings are on its own page; the panel is not there during a game, as
-// Steam is unloaded then.
+const confirm = (title: string, text: string, ok: string, action: () => void) =>
+  showModal(<ConfirmModal strTitle={title} strDescription={text} strOKButtonText={ok} onOK={action} />);
+
+// The side panel: KytyPS5-Native itself (version, kernel config, updates) and the way to the plugin's
+// page, where the games and the display settings are.
 function Content() {
-  const { state, syncing } = usePlugin();
+  const { state, release, setRelease, busy, syncing, run } = usePlugin();
 
   if (!state) return <PanelSection><PanelSectionRow><Field label="Loading..." /></PanelSectionRow></PanelSection>;
 
+  const kytyUpdate = !!release?.kyty_url && release.tag !== state.kyty_version;
+  const pluginUpdate = !!release?.plugin_url && !!state.plugin_release && release.tag !== state.plugin_release;
+  // Switching the channel reads its release: any tag other than the installed one is offered, an older one too.
+  const channelRow = (
+    <PanelSectionRow>
+      <DropdownItem
+        label="Channel"
+        disabled={!!busy}
+        rgOptions={(["stable", "nightly"] as Channel[]).map((c) => ({ data: c, label: c }))}
+        selectedOption={release?.channel ?? state.channel}
+        onChange={(option) =>
+          run("Channel", async () => {
+            const r = await setChannel(option.data);
+            setRelease(r);
+            if (r.error) toast(`No ${option.data} release: ${r.error}`);
+          })
+        }
+      />
+    </PanelSectionRow>
+  );
+  const kernelText = (it: KernelItem) =>
+    it.reverting ? "on until reboot" : it.ok ? "on" : it.pending ? "after reboot" : it.configured ? `set to ${it.configured}` : "off";
+
   return (
-    <PanelSection>
-      <PanelSectionRow>
-        <Field label="KytyPS5-Native" description={state.kyty_installed ? `${kytyFrom(state)}. ${modeText(state)}` : undefined}>
-          <span style={{ whiteSpace: "nowrap" }}>{state.kyty_installed ? pretty(state.kyty_version) || "installed" : "not installed"}</span>
-        </Field>
-      </PanelSectionRow>
-      {setupNeeds(state).map(([what, why]) => (
-        <PanelSectionRow key={what}>
-          <ButtonItem layout="below" description={why} onClick={() => openPage("setup")}>
-            {what}
+    <>
+      <PanelSection>
+        <PanelSectionRow>
+          <Field
+            label="Version"
+            description={[
+              state.kyty_installed && tagChannel(state.kyty_version),
+              !state.ps5_apu ? "Vulkan path (native mode needs the PS5's APU)" : state.helper ? "Native mode, root helper running" : "Root helper not running",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          >
+            <span style={{ whiteSpace: "nowrap" }}>{state.kyty_installed ? pretty(state.kyty_version) || "installed" : "not installed"}</span>
+          </Field>
+        </PanelSectionRow>
+        {!state.kyty_installed && channelRow}
+        {!state.kyty_installed && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={!!busy || state.game_running || !release?.kyty_url}
+              onClick={() =>
+                run("Installing KytyPS5-Native", async () => {
+                  const r = await installKyty(release!.kyty_url!, release!.tag);
+                  toast(r.ok ? `Installed ${short(release!.tag)}` : r.log || "failed");
+                })
+              }
+            >
+              {busy === "Installing KytyPS5-Native" ? "Installing..." : "Install"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {state.ps5_apu && (
+          <PanelSectionRow>
+            {state.kernel.method === "unsupported" ? (
+              <ButtonItem layout="below" description="Not supported on this OS: set it by hand (README)" disabled>
+                Kernel config
+              </ButtonItem>
+            ) : state.kernel.reboot ? (
+              <ButtonItem
+                layout="below"
+                description="Reboot to apply the new config"
+                onClick={() => confirm("Reboot", "Reboot now for the kernel config to take effect?", "Reboot", () => reboot())}
+              >
+                Kernel config
+              </ButtonItem>
+            ) : !state.kernel.all_ok ? (
+              <ButtonItem
+                layout="below"
+                description="Recommended config is off. Press to apply it"
+                disabled={!!busy}
+                onClick={() =>
+                  confirm(
+                    "Recommended kernel config",
+                    "Kernel options only, the kernel stays the same: GTT 14 GiB (ttm.pages_limit, big games need it) and " +
+                      "amdgpu sched_policy=2 vm_update_mode=0 cwsr_enable=0 (the GPU queues PS5 games use). " +
+                      "Now: " + state.kernel.items.map((it) => `${it.label} ${kernelText(it)}`).join(", ") + ". " +
+                      (state.kernel.method === "rpm-ostree"
+                        ? "Set as kernel arguments with rpm-ostree kargs (a new deployment). "
+                        : state.kernel.method === "limine"
+                          ? "Set as kernel arguments in /etc/limine-entry-tool.d/kytyps5-native.conf, then limine-update. "
+                          : "Files: /etc/default/grub.d/kytyps5-native.cfg, /etc/modprobe.d/kytyps5-native.conf. ") +
+                      "Takes effect after a reboot; Revert removes them.",
+                    "Apply",
+                    () =>
+                      run("Kernel", async () => {
+                        const r = await kernelApply();
+                        toast(r.ok ? ["Applied, reboot to use it", r.log].filter(Boolean).join(". ") : r.log || "failed");
+                      }),
+                  )
+                }
+              >
+                Kernel config
+              </ButtonItem>
+            ) : state.kernel.ours ? (
+              <ButtonItem
+                layout="below"
+                description="Recommended config is on. Press to revert it"
+                disabled={!!busy}
+                onClick={() =>
+                  confirm("Revert", "Remove the kernel options this plugin added (only those)? Takes effect after a reboot.", "Revert", () =>
+                    run("Kernel", async () => {
+                      const r = await kernelRevert();
+                      toast(r.ok ? ["Reverted, reboot to finish", r.log].filter(Boolean).join(". ") : r.log || "failed");
+                    }),
+                  )
+                }
+              >
+                Kernel config
+              </ButtonItem>
+            ) : (
+              <Field label="Kernel config" description="Recommended (set by hand)" focusable />
+            )}
+          </PanelSectionRow>
+        )}
+        {state.kyty_installed && channelRow}
+        {state.kyty_installed && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              description={
+                kytyUpdate || pluginUpdate
+                  ? `${pretty(release!.tag, true)} is out: press to update`
+                  : release && !release.error
+                    ? "Up to date"
+                    : "Press to check"
+              }
+              disabled={!!busy || ((kytyUpdate || pluginUpdate) && state.game_running)}
+              onClick={() =>
+                kytyUpdate || pluginUpdate
+                  ? run("Update", async () => {
+                      if (kytyUpdate) {
+                        const r = await installKyty(release!.kyty_url!, release!.tag);
+                        if (!r.ok) {
+                          toast(r.log || "failed");
+                          return;
+                        }
+                        toast(`${pretty(release!.tag, true)} installed`);
+                      }
+                      if (pluginUpdate) await updatePlugin(release!);
+                    })
+                  : run("Check", async () => {
+                      const r = await latestRelease();
+                      setRelease(r);
+                      const kyty = !!r.kyty_url && r.tag !== state.kyty_version;
+                      const plugin = !!r.plugin_url && !!state.plugin_release && r.tag !== state.plugin_release;
+                      toast(r.error ? `No connection to GitHub: ${r.error}` : kyty || plugin ? `${pretty(r.tag, true)} is out` : "Up to date");
+                    })
+              }
+            >
+              {busy === "Update" ? "Updating..." : busy === "Check" ? "Checking..." : "Updates"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {state.kyty_installed && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              description={state.kyty_previous ? `Back to ${pretty(state.kyty_previous, true)}` : "No previous version kept yet"}
+              disabled={!!busy || !state.kyty_previous || state.game_running}
+              onClick={() =>
+                confirm(
+                  "Previous version",
+                  `Go back to ${pretty(state.kyty_previous, true)}? The one installed now (${pretty(state.kyty_version, true)}) is kept as the previous.`,
+                  "Go back",
+                  () =>
+                    run("Rollback", async () => {
+                      const r = await rollbackKyty();
+                      toast(r.ok ? `${pretty(r.tag || state.kyty_previous, true)} restored` : r.log || "failed");
+                      setRelease(await latestRelease());
+                    }),
+                )
+              }
+            >
+              {busy === "Rollback" ? "Restoring..." : "Previous version"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {release?.error && (
+          <PanelSectionRow>
+            <Field label="No connection to GitHub" description={release.error} />
+          </PanelSectionRow>
+        )}
+      </PanelSection>
+
+      <PanelSection title="Games">
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            description={
+              !state.kyty_installed
+                ? "Install KytyPS5-Native first"
+                : syncing
+                  ? "Adding to Steam..."
+                  : `${state.games.length} ${state.games.length === 1 ? "game" : "games"} in the library: each one's menu, the games folder`
+            }
+            onClick={() => openPage()}
+          >
+            Games
           </ButtonItem>
         </PanelSectionRow>
-      ))}
-      <PanelSectionRow>
-        <ButtonItem
-          layout="below"
-          description={
-            syncing
-              ? "Adding to Steam..."
-              : `${state.games.length} ${state.games.length === 1 ? "game" : "games"}; settings for every game, setup, Decky plugins`
-          }
-          onClick={() => openPage()}
-        >
-          Open
-        </ButtonItem>
-      </PanelSectionRow>
-    </PanelSection>
+        <PanelSectionRow>
+          <ButtonItem layout="below" description="HDR, boot and exit animations" onClick={() => openPage("display")}>
+            Display
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+    </>
   );
 }
 
 export default definePlugin(() => {
-  // Nothing runs on its own: shortcuts are made when the plugin's panel or page is opened, a game's
-  // add-ons are looked for when its shortcut is opened or launched. The library's menu only needs the
-  // shortcuts the settings know.
-  getShortcuts()
-    .then(setMenuGames)
-    .catch((e) => console.error("KytyPS5-Native shortcuts", e));
-  const stopAddons = watchAddons();
-  trophiesInSteam()
-    .then(showTrophies)
-    .catch((e) => console.error("KytyPS5-Native trophies", e));
+  const auto = () => autoSync().catch((e) => console.error("KytyPS5-Native sync", e));
+  setTimeout(auto, 15000);
+  const timer = setInterval(auto, 10 * 60 * 1000);
   routerHook.addRoute(PAGE_ROUTE, Page, { exact: true });
   routerHook.addRoute(GAME_PAGE, GamePage, { exact: true });
-  routerHook.addRoute(FLAGS_PAGE, FlagsPage, { exact: true });
   const unpatchMenu = patchLibraryMenu();
-  const unpatchGameInfo = patchGameInfo();
   return {
     name: "KytyPS5-Native",
     titleView: <div className={staticClasses.Title}>KytyPS5-Native</div>,
     content: <Content />,
     icon: <FaPlaystation />,
     onDismount() {
-      stopAddons();
-      showTrophies(false);
+      clearInterval(timer);
       unpatchMenu();
-      unpatchGameInfo();
       routerHook.removeRoute(PAGE_ROUTE);
       routerHook.removeRoute(GAME_PAGE);
-      routerHook.removeRoute(FLAGS_PAGE);
     },
   };
 });

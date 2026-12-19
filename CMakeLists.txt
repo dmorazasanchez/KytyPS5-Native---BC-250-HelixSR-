@@ -747,6 +747,7 @@ endforeach()
 add_kyty_full_emulator_test(agc_reset_table_cp_tests "${KYTY_TESTS_DIR}/AgcResetTableCpTests.cpp")
 add_kyty_full_emulator_test(agc_workload_inactive_tests "${KYTY_TESTS_DIR}/AgcWorkloadInactiveTests.cpp")
 target_compile_definitions(agc_workload_inactive_tests PRIVATE KYTY_AGC_WORKLOAD_CONTRACT_TEST)
+add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
 
 add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp")
 add_library(kyty_test_gtest STATIC EXCLUDE_FROM_ALL

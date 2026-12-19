@@ -61,7 +61,7 @@ float* Blocks(size_t samples) {
 // `filter_blocks` blocks of impulse response over a ring of `ring_blocks`, `steps` blocks of input; a job is recorded
 // and its batch started for each. The output must be the convolution, block for block, times the gain. `reuse`: the
 // title clears its descriptors' pointers once a job is recorded, before the batch starts, and sets them again after it.
-void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uint32_t steps, float gain, bool reuse = false, bool churn = false) {
+void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uint32_t steps, float gain, bool reuse = false) {
 	std::mt19937                          rng(block * 31u + filter_blocks);
 	std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 	std::vector<float>                    h(static_cast<size_t>(filter_blocks) * block), x(static_cast<size_t>(steps) * block);
@@ -78,31 +78,14 @@ void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uin
 	std::memcpy(time_taps, h.data(), h.size() * sizeof(float));
 
 	// The impulse response goes through sceAcm_FFT block by block, as a title prepares it.
-	// Independent output precedes the filter's first block in this FFT batch.
-	float* unrelated = Blocks(block);
-	std::vector<const void*> fft_in(filter_blocks + 1);
-	std::vector<void*>       fft_out(filter_blocks + 1);
-	fft_in[0] = time_taps;
-	fft_out[0] = unrelated;
+	std::vector<const void*> fft_in(filter_blocks);
+	std::vector<void*>       fft_out(filter_blocks);
 	for (uint32_t k = 0; k < filter_blocks; k++) {
-		fft_in[k + 1]  = time_taps + static_cast<size_t>(k) * block;
-		fft_out[k + 1] = taps + static_cast<size_t>(k) * block;
+		fft_in[k]  = time_taps + static_cast<size_t>(k) * block;
+		fft_out[k] = taps + static_cast<size_t>(k) * block;
 	}
-	Check(Acm::AcmFft(nullptr, static_cast<int>(2 * block), static_cast<int>(filter_blocks + 1), 0, fft_in.data(), 1, fft_out.data(), 1) == 0,
+	Check(Acm::AcmFft(nullptr, static_cast<int>(2 * block), static_cast<int>(filter_blocks), 0, fft_in.data(), 1, fft_out.data(), 1) == 0,
 	      "AcmFft");
-
-    // The title can prepare many independent filters while an earlier one remains live.
-    // These identities are not a disposable cache.
-    std::vector<float> later;
-    if (churn) {
-        constexpr size_t slots = 1100;
-        later.resize(slots * block);
-        std::vector<const void*> inputs(slots, time_taps);
-        std::vector<void*> outputs(slots);
-        for (size_t i = 0; i < slots; ++i) outputs[i] = later.data() + i * block;
-        Check(Acm::AcmFft(nullptr, static_cast<int>(2 * block), static_cast<int>(slots), 0,
-                          inputs.data(), 1, outputs.data(), 1) == 0, "FFT identity churn");
-    }
 
 	ReverbBuffer        history {ring, nullptr};
 	const ReverbBuffer* history_p = &history;
@@ -159,135 +142,133 @@ void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uin
 	std::free(fresh);
 	std::free(transform);
 	std::free(time_taps);
-	std::free(unrelated);
 }
 
-uint16_t Half(double v) {
-	if (v == 0.0) {
-		return 0;
-	}
-	int          e    = 0;
-	const double m    = std::frexp(std::fabs(v), &e); // [0.5, 1)
-	int          exp  = e - 1 + 15;
-	auto         mant = static_cast<uint32_t>(std::lround((m * 2.0 - 1.0) * 1024.0));
-	if (mant == 1024) {
-		mant = 0;
-		exp++;
-	}
-	if (exp <= 0) {
-		return 0;
-	}
-	Check(exp < 31, "half range");
-	return static_cast<uint16_t>((v < 0.0 ? 0x8000u : 0u) | (static_cast<uint32_t>(exp) << 10u) | mant);
-}
-double FromHalf(uint16_t h) {
-	const double v = std::ldexp(static_cast<double>((h & 1023u) | 1024u), static_cast<int>((h >> 10u) & 31u) - 25);
-	return (h & 0x7fffu) == 0 ? 0.0 : (h & 0x8000u) != 0 ? -v : v;
-}
-
-// A filter the title made itself: packed blocks of half-float spectra, the last ones short (their length in the
-// buffer's metadata), never through sceAcm_FFT. The output must be the convolution with the samples those spectra hold.
-void ConvolvesTitleSpectra(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uint32_t steps, float gain, bool fft_first = false) {
-	std::mt19937                          rng(block * 17u + filter_blocks);
+// A response of a room's length, with what happens to one in play. `joined`: the ring holds that many blocks before the
+// first job. At a third of the steps the title changes one block of the response (`patched`), at half of them it clears
+// the ring, at two thirds it puts another response into the same buffer. The output stays the convolution throughout;
+// a single changed block may take up to eight jobs to show.
+void LongConvolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uint32_t steps, uint32_t joined = 0, bool changes = false) {
+	std::mt19937                          rng(block * 7u + filter_blocks * 3u + joined);
 	std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-	std::vector<double>                   h(static_cast<size_t>(filter_blocks) * block);
-	std::vector<float>                    x(static_cast<size_t>(steps) * block);
-	for (auto& v: h) v = dist(rng) * 0.1;
+	const size_t                          taps_size = static_cast<size_t>(filter_blocks) * block;
+	float*                                ring      = Blocks(static_cast<size_t>(ring_blocks) * block);
+	float*                                taps      = Blocks(taps_size);
+	float*                                fresh     = Blocks(block);
+	float*                                played    = Blocks(block);
+	const auto fill = [&] {
+		for (size_t i = 0; i < taps_size; i++) {
+			taps[i] = dist(rng) * 0.2f * std::exp(-3.0f * static_cast<float>(i) / static_cast<float>(taps_size));
+		}
+	};
+	fill();
+	std::vector<float> x(static_cast<size_t>(joined) * block); // all the input so far
 	for (auto& v: x) v = dist(rng);
-	const uint32_t n  = 2 * block;
-	const double   pi = 3.14159265358979323846;
-
-	std::vector<uint16_t> meta(static_cast<size_t>(filter_blocks) * 2);
-	std::vector<uint16_t> packed;
-	std::vector<double>   held(h.size(), 0.0); // (the samples the packed spectra hold)
-	for (uint32_t k = 0; k < filter_blocks; k++) {
-		const uint32_t bins = k + 2 >= filter_blocks ? block / (k + 1 == filter_blocks ? 4 : 2) : block;
-		meta[2 * k] = meta[2 * k + 1] = static_cast<uint16_t>(bins * 4);
-		std::vector<double> re(block, 0.0), im(block, 0.0);
-		for (uint32_t bin = 0; bin < bins; bin++) {
-			double sr = 0.0, si = 0.0;
-			for (uint32_t i = 0; i < block; i++) {
-				const double a = -2.0 * pi * bin * i / n;
-				sr += h[static_cast<size_t>(k) * block + i] * std::cos(a);
-				si += h[static_cast<size_t>(k) * block + i] * std::sin(a);
-			}
-			const uint16_t hr = Half(sr), hi = bin == 0 ? 0 : Half(si);
-			packed.push_back(hr);
-			packed.push_back(hi);
-			re[bin] = FromHalf(hr);
-			im[bin] = FromHalf(hi);
-		}
-		for (uint32_t i = 0; i < block; i++) {
-			double v = re[0];
-			for (uint32_t bin = 1; bin < block; bin++) {
-				const double a = 2.0 * pi * bin * i / n;
-				v += 2.0 * (re[bin] * std::cos(a) - im[bin] * std::sin(a));
-			}
-			held[static_cast<size_t>(k) * block + i] = v / n;
-		}
+	for (uint32_t age = 0; age < joined; age++) { // the newest of them in slot 0, older ones after it
+		std::memcpy(ring + static_cast<size_t>(age) * block, x.data() + static_cast<size_t>(joined - 1 - age) * block, block * sizeof(float));
 	}
-	// (noise behind the packed blocks, where blocks of a fixed size would be read)
-	const size_t used = packed.size();
-	packed.resize(static_cast<size_t>(filter_blocks) * block * 2 + 64, 0x7c00);
-	for (size_t i = used; i < packed.size(); i++) packed[i] = static_cast<uint16_t>(0x5000u + (i * 7919u) % 0x2000u);
-
-	if (fft_first) {
-		// The memory held sceAcm_FFT output before (a buffer the title used for another filter, freed and given out again):
-		// the title's own spectra written over it later are still the title's spectra, not samples.
-		const std::vector<uint16_t> spectra = packed;
-		std::vector<float>          earlier(static_cast<size_t>(filter_blocks) * block, 0.25f);
-		std::vector<const void*>    fft_in(filter_blocks);
-		std::vector<void*>          fft_out(filter_blocks);
-		for (uint32_t k = 0; k < filter_blocks; k++) {
-			fft_in[k]  = earlier.data() + static_cast<size_t>(k) * block;
-			fft_out[k] = packed.data() + static_cast<size_t>(k) * block * 2;
-		}
-		Check(Acm::AcmFft(nullptr, static_cast<int>(2 * block), static_cast<int>(filter_blocks), 0, fft_in.data(), 1, fft_out.data(), 1) == 0,
-		      "AcmFft before the title's spectra");
-		packed = spectra; // (same storage: the vector keeps its buffer)
-	}
-
-	float* ring      = Blocks(static_cast<size_t>(ring_blocks) * block);
-	float* fresh     = Blocks(block);
-	float* transform = Blocks(2 * static_cast<size_t>(block));
-	float* played    = transform + block;
-
 	ReverbBuffer        history {ring, nullptr};
 	const ReverbBuffer* history_p = &history;
 	const void*         fresh_p   = fresh;
-	ReverbInput         input {block, ring_blocks, 1, 1, 0, 0, &history_p, &fresh_p};
-	ReverbBuffer        tap_buffer {packed.data(), meta.data()};
+	ReverbInput         input {block, ring_blocks, 1, 1, 0, joined, &history_p, &fresh_p};
+	ReverbBuffer        tap_buffer {taps, nullptr};
 	const ReverbBuffer* tap_p = &tap_buffer;
 	ReverbFilter        filter {block, filter_blocks, 1, 1, nullptr, &tap_p};
-	void*               transform_p = transform;
-	void*               played_p    = played;
-	ReverbOutput        output {block, 1, &transform_p, &played_p};
+	void*               played_p = played;
+	ReverbOutput        output {block, 1, &played_p, &played_p};
 	const void*         filters[1] = {&filter};
 	void*               outputs[1] = {&output};
-
-	double worst = 0.0, peak = 0.0;
-	for (uint32_t s = 0; s < steps; s++) {
-		std::memcpy(fresh, x.data() + static_cast<size_t>(s) * block, block * sizeof(float));
+	const float         gain       = 0.75f;
+	double              worst = 0.0, peak = 0.0;
+	uint32_t            settle = 0; // the steps a changed block may still take to show
+	for (uint32_t n = 0; n < steps; n++) {
+		if (changes && n == steps / 3) {
+			for (uint32_t i = 0; i < block; i++) taps[static_cast<size_t>(filter_blocks - 3) * block + i] = dist(rng) * 0.2f;
+			settle = 8;
+		}
+		if (changes && n == steps / 2) {
+			input.current_block    = 0;
+			input.available_blocks = 0;
+			x.clear();
+		}
+		if (changes && n == steps * 2 / 3) {
+			fill();
+		}
+		const bool silence = n % 40 >= 30; // (longer than a group)
+		for (uint32_t i = 0; i < block; i++) fresh[i] = silence ? 0.0f : dist(rng);
+		x.insert(x.end(), fresh, fresh + block);
 		Check(Acm::AcmConvReverbSharedInput(nullptr, 1, &input, 1, filters, &gain, outputs) == 0, "AcmConvReverbSharedInput");
 		Acm::AcmBatchId batch = 0;
 		Check(Acm::AcmBatchStartBuffers(1, 0, nullptr, nullptr, &batch) == 0, "AcmBatchStartBuffers");
 		Check(Acm::AcmBatchWait(1, batch, 0) == 0, "AcmBatchWait");
-		for (uint32_t i = 0; i < block; i++) {
-			const size_t t      = static_cast<size_t>(s) * block + i;
+		if (settle != 0) {
+			settle--;
+			continue;
+		}
+		for (uint32_t i = 0; i < block; i += 5) {
+			const size_t t      = x.size() - block + i;
 			double       expect = 0.0;
-			for (size_t m = 0; m < held.size() && m <= t; m++) expect += held[m] * x[t - m];
+			for (size_t m = 0; m < taps_size && m <= t; m++) expect += static_cast<double>(taps[m]) * x[t - m];
 			expect *= gain;
 			worst = std::max(worst, std::fabs(expect - played[i]));
 			peak  = std::max(peak, std::fabs(expect));
 		}
 	}
-	std::printf("title spectra: block %u, ring %u, filter %u blocks, %u steps: peak %.3f, worst error %.3g\n", block, ring_blocks,
-	            filter_blocks, steps, peak, worst);
-	Check(peak > 0.1 && peak < 100.0, "the reference is sound");
-	Check(worst < 1e-3 * peak, "the output is the convolution with the spectra's samples");
+	std::printf("long: block %u, ring %u (%u held), filter %u blocks, %u steps%s: peak %.3f, worst error %.3g\n", block, ring_blocks, joined,
+	            filter_blocks, steps, changes ? ", changed in play" : "", peak, worst);
+	Check(peak > 0.1, "the reference is not silent");
+	Check(worst < 1e-4 * peak, "the output is the convolution");
 	std::free(ring);
+	std::free(taps);
 	std::free(fresh);
-	std::free(transform);
+	std::free(played);
+}
+
+void EvictionKeepsConvolutionExact() {
+	// Exercise >256 unique history/filter addresses so LRU eviction runs and verify recomputation stays exact.
+	constexpr uint32_t block  = 128;
+	constexpr uint32_t blocks = 2;
+	float*             fresh  = Blocks(block);
+	float*             out_buf = Blocks(2 * block);
+	float*             played  = out_buf + block;
+	for (uint32_t i = 0; i < block; ++i) {
+		fresh[i] = (i == 0) ? 1.0f : 0.0f;
+	}
+	std::vector<float*> rings;
+	std::vector<float*> taps_list;
+	rings.reserve(300);
+	taps_list.reserve(300);
+	for (uint32_t n = 0; n < 300; ++n) {
+		float* ring = Blocks(static_cast<size_t>(blocks) * block);
+		float* taps = Blocks(static_cast<size_t>(blocks) * block);
+		taps[0]     = 0.5f;
+		rings.push_back(ring);
+		taps_list.push_back(taps);
+
+		ReverbBuffer        history {ring, nullptr};
+		const ReverbBuffer* history_p = &history;
+		const void*         fresh_p   = fresh;
+		ReverbInput         input {block, blocks, 1, 1, 0, 0, &history_p, &fresh_p};
+		ReverbBuffer        tap_buffer {taps, nullptr};
+		const ReverbBuffer* tap_p = &tap_buffer;
+		ReverbFilter        filter {block, blocks, 1, 1, nullptr, &tap_p};
+		void*               transform_p = out_buf;
+		void*               played_p    = played;
+		ReverbOutput        output {block, 1, &transform_p, &played_p};
+		const void*         filters[1] = {&filter};
+		void*               outputs[1] = {&output};
+		const float         gain       = 1.0f;
+		Check(Acm::AcmConvReverbSharedInput(nullptr, 1, &input, 1, filters, &gain, outputs) == 0,
+		      "eviction AcmConvReverbSharedInput");
+		Acm::AcmBatchId batch = 0;
+		Check(Acm::AcmBatchStartBuffers(1, 0, nullptr, nullptr, &batch) == 0, "eviction AcmBatchStartBuffers");
+		Check(Acm::AcmBatchWait(1, batch, 0) == 0, "eviction AcmBatchWait");
+		Check(std::fabs(played[0] - 0.5f) < 1e-4f, "eviction impulse response mismatch");
+	}
+	for (float* p: rings) std::free(p);
+	for (float* p: taps_list) std::free(p);
+	std::free(fresh);
+	std::free(out_buf);
 }
 
 } // namespace
@@ -298,10 +279,13 @@ int main() {
 	Convolves(128, 16, 3, 50, 0.25f); // (another block size)
 	Convolves(512, 4, 4, 12, 1.0f);
 	Convolves(256, 8, 5, 40, 0.5f, true); // (the descriptors cleared between the job and its batch)
-	ConvolvesTitleSpectra(128, 12, 6, 30, 0.5f);
-	ConvolvesTitleSpectra(256, 80, 70, 90, 1.0f); // (long enough for the two-level path)
-	Convolves(256, 8, 5, 40, 0.5f, false, true); // live identity survives >1024 later outputs
-	ConvolvesTitleSpectra(128, 12, 6, 30, 0.5f, true); // upstream reuse fixture
+	LongConvolves(256, 48, 48, 130);
+	LongConvolves(256, 70, 37, 110);          // (the last group of the filter is not whole)
+	LongConvolves(128, 61, 61, 200, 0, true); // (nor is the ring a whole number of groups)
+	LongConvolves(256, 48, 40, 120, 48);      // (a full ring from before the first job)
+	LongConvolves(256, 50, 40, 150, 13, true);
+	LongConvolves(1024, 26, 26, 70);
+	EvictionKeepsConvolutionExact();
 	std::printf("AcmConvReverbTests: ok\n");
 	return 0;
 }

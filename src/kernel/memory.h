@@ -1,14 +1,12 @@
 #ifndef EMULATOR_INCLUDE_EMULATOR_KERNEL_MEMORY_H_
 #define EMULATOR_INCLUDE_EMULATOR_KERNEL_MEMORY_H_
 
+#include <utility>
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
-#include <utility>
-
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
-#include <string>
 #include <vector>
 #endif
 
@@ -141,10 +139,6 @@ int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t size, 
                          int memory_type, int64_t* phys_addr_out, bool automatic = false);
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
-// U1 (KYTY_AMM_U1=1, AMM engine thread only): binds between the two calls defer their page-table fence wait to
-// AmmBindBatchEnd(), which waits once and publishes them. False: the fence did not land (fail closed).
-void AmmBindBatchBegin();
-bool AmmBindBatchEnd();
 int ReserveAmmMemory(uint64_t vaddr, size_t size);
 int CommitAmmMemory(uint64_t vaddr, size_t size, int type, int prot);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
@@ -152,6 +146,12 @@ bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size)
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
+// A device's write to guest memory goes through the backing's alias, without the title's CPU mapping: where the bytes at
+// `vaddr` are, and in *length how many of the next `size` follow in one piece. nullptr: write to `vaddr` itself (the
+// range has no backing, or a cached copy waits for a store there). The caller keeps the range mapped meanwhile and calls
+// EndDeviceWrite with what it wrote.
+[[nodiscard]] void*    BeginDeviceWrite(uint64_t vaddr, uint64_t size, uint64_t* length);
+void                   EndDeviceWrite(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
@@ -234,12 +234,6 @@ bool     ProtectGuestMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode);
 bool FreeGuestMemory(uint64_t vaddr, uint64_t size);
 
-// Demotes resident GemBacking blocks wholly covered by caller-owned, unmapped direct allocations
-// (e.g. PSML scratch ranges that Helix never touches). Returns demoted bytes.
-size_t DemoteUnmappedDirectBlocks(const std::pair<uint64_t, uint64_t>* ranges, size_t count);
-// Runs the unused-AMM block demoter (urgent=true uses tighter cooldown/spare limits).
-void   DemoteUnusedAutomaticBlocks(bool urgent);
-
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 void     TestSetGpuRangeCallback(void (*callback)(bool mapped, uint64_t addr, size_t size));
 void     TestBeforeNextBackingMap(callback_func_t callback);
@@ -258,13 +252,11 @@ void     TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(
 void     TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms,
                                              size_t keep_spare, size_t max_demote,
                                              std::vector<uint64_t>* out_blocks);
-void     TestCollectDemotableDirectBlocks(const std::pair<uint64_t, uint64_t>* ranges, size_t count,
-                                          std::vector<uint64_t>* out_blocks);
-bool     TestAutomaticFastReserveMatchesLegacy(uint64_t seed, int steps, uint64_t block, std::string* error,
-                                               uint64_t* fast_hits, uint64_t* reserves);
-void     TestAutomaticFastReserveBench(uint64_t block, uint64_t blocks, uint64_t size, int iterations,
-                                       double* legacy_ns, double* fast_ns, size_t* free_ranges);
 #endif
+
+// 12-19 merge stand-ins (our pre-merge AMM demotion, used by the PSSR pool and HelixSR): no-ops until step 3.
+size_t DemoteUnmappedDirectBlocks(const std::pair<uint64_t, uint64_t>* ranges, size_t count);
+void   DemoteUnusedAutomaticBlocks(bool urgent);
 
 } // namespace Libs::LibKernel::Memory
 
