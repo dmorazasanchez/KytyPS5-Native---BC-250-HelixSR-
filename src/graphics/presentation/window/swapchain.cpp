@@ -26,6 +26,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/directPresent.h"
 #include "graphics/presentation/window/frameGen.h"
+#include "graphics/presentation/window/framePoolPolicy.h"
 #include "graphics/presentation/window/makoRuntime.h"
 #include "graphics/presentation/window/windowInternal.h"
 
@@ -79,7 +80,10 @@ struct Presenter::Frame {
 // KYTY_FRAMEPOOL_GROW=1 (from superkeka's dev, e642d23b, txjc #58): Acquire takes the free frame whose presentation
 // is the oldest, and while that presentation is still on the GPU it allocates another frame (up to kGrowCap in the
 // pool) instead of waiting for it. Off by default on the bc250 line until measured on its titles; off, Acquire takes
-// the first compatible free frame and waits for its presentation, and the pool grows only when no frame is free.
+// the oldest compatible free frame and waits for its presentation, and the pool grows only when no frame is free.
+// Ignored while frame generation is on: growing moved the GPU backpressure onto PresentThread::AcquireNextImage
+// (5.8-16.4 ms late VRR vblanks under 2x FSR 3 FG) and its any-size fallback took 4K real-frame slots for 1440p
+// generated output, so FG keeps the default pool (FramePool::GrowActive).
 static bool FramePoolGrowEnabled() {
 	static const bool enabled = [] {
 		const char* v = std::getenv("KYTY_FRAMEPOOL_GROW");
@@ -126,36 +130,33 @@ public:
 	}
 
 	Presenter::Frame* Acquire(vk::Extent2D extent, vk::Format format, bool ahead = false) {
+		namespace Policy = FramePoolPolicy;
+		const auto compatible = [&](const Presenter::Frame* f) {
+			return f->image.extent.width == extent.width && f->image.extent.height == extent.height &&
+			       f->image.format == format;
+		};
+		const auto tick_of = [](const Presenter::Frame* f) { return f->present_tick; };
 		m_mutex.Lock();
 		if (ahead && m_free.empty()) {
 			m_mutex.Unlock();
 			return nullptr;
 		}
 		std::vector<Presenter::Frame*>::iterator pick;
-		if (!ahead && FramePoolGrowEnabled()) {
+		if (!ahead && GrowActive()) {
 			constexpr size_t kGrowCap = 5;
-			// Prefer the oldest compatible free frame (smallest present_tick) so GuestGpu reuses a
-			// frame whose presentation already completed rather than stalling behind PresentThread.
-			auto pick_oldest = [&](bool only_compatible) {
-				auto best = m_free.end();
-				for (auto it = m_free.begin(); it != m_free.end(); ++it) {
-					const auto* f = *it;
-					if (only_compatible &&
-					    (f->image.extent.width != extent.width ||
-					     f->image.extent.height != extent.height || f->image.format != format)) {
-						continue;
-					}
-					if (best == m_free.end() || f->present_tick < (*best)->present_tick) {
-						best = it;
-					}
-				}
-				return best;
-			};
-			pick = pick_oldest(true);
+			// The oldest compatible free frame (smallest present_tick): GuestGpu reuses a frame whose presentation
+			// already completed rather than stalling behind PresentThread.
+			pick = Policy::PickOldest(m_free.begin(), m_free.end(), compatible, tick_of);
 			if (pick == m_free.end()) {
-				pick = pick_oldest(false);
+				// No free frame of this size: an imageless one (freed idle) costs no other size its slot.
+				pick = std::ranges::find_if(m_free, [](const auto* f) { return f->image.image == nullptr; });
 			}
-			// If every free frame's presentation is still in flight on the GPU, allocate another frame
+			if (pick == m_free.end() && m_frames.size() >= kGrowCap) {
+				// At the cap only: reconfigure the oldest free frame of another size. Below it a fresh frame is
+				// allocated instead, so alternating sizes do not thrash each other's images.
+				pick = Policy::PickOldest(m_free.begin(), m_free.end(), [](const auto*) { return true; }, tick_of);
+			}
+			// If the picked frame's presentation is still in flight on the GPU, allocate another frame
 			// (up to kGrowCap) instead of blocking GuestGpu for 16-50 ms on m_scheduler.Wait.
 			if (pick != m_free.end() && !m_scheduler.IsFree((*pick)->present_tick) &&
 			    m_frames.size() < kGrowCap) {
@@ -175,11 +176,12 @@ public:
 				m_free.push_back(frame.get());
 				m_frames.push_back(std::move(frame));
 			}
-			pick = std::ranges::find_if(m_free, [&](const auto* frame) {
-				return frame->image.extent.width == extent.width &&
-				       frame->image.extent.height == extent.height && frame->image.format == format &&
-				       (!ahead || m_scheduler.IsFree(frame->present_tick));
-			});
+			// The oldest compatible free frame, so frames rotate evenly through completed presentations instead of
+			// waiting behind a busy slot while a finished one of the same size is free.
+			pick = Policy::PickOldest(
+			    m_free.begin(), m_free.end(),
+			    [&](const Presenter::Frame* f) { return compatible(f) && (!ahead || m_scheduler.IsFree(f->present_tick)); },
+			    tick_of);
 			if (ahead && pick == m_free.end()) {
 				m_mutex.Unlock();
 				return nullptr;
@@ -203,13 +205,26 @@ public:
 		frame->fg_generated = false;
 		frame->fg_detail    = nullptr;
 		frame->last_acquire = ++m_acquisitions;
-		// Idle frames of another size or format (the startup's blank frames in the swapchain's format, a mode the
-		// title left) give their image back after ~2 s unused: each is a whole frame of GPU memory, which is RAM here.
+		// Idle frames of a size or format nobody acquired for ~2 s (the startup's blank frames in the swapchain's
+		// format, a mode the title left) give their image back: each is a whole frame of GPU memory, which is RAM
+		// here. A size still in use is kept even when this free frame of it is idle: under 2x frame generation the
+		// 4K real frames and 1440p generated ones alternate, and freeing one cost a CreateImage stall mid-play.
+		// The frame just handed out counts as the requested size (Configure is about to give it that).
 		std::vector<Presenter::Frame*> stale;
 		for (auto* f: m_free) {
-			if (f->image.image != nullptr && m_acquisitions - f->last_acquire > 120 &&
-			    (f->image.format != format || f->image.extent.width != extent.width || f->image.extent.height != extent.height) &&
-			    m_scheduler.IsFree(f->present_tick)) {
+			if (f->image.image == nullptr || !Policy::IdleFor(m_acquisitions, f->last_acquire) || compatible(f) ||
+			    !m_scheduler.IsFree(f->present_tick)) {
+				continue;
+			}
+			const auto same_key = [&](const std::unique_ptr<Presenter::Frame>& o) {
+				if (o.get() == frame) {
+					return false; // the requested size, which f is not (compatible(f) was skipped above)
+				}
+				return o->image.image != nullptr && o->image.extent.width == f->image.extent.width &&
+				       o->image.extent.height == f->image.extent.height && o->image.format == f->image.format;
+			};
+			if (!Policy::KeyRecentlyAcquired(m_frames, m_acquisitions, same_key,
+			                                 [](const std::unique_ptr<Presenter::Frame>& o) { return o->last_acquire; })) {
 				stale.push_back(f);
 			}
 		}
@@ -236,6 +251,9 @@ public:
 	}
 
 private:
+	// KYTY_FRAMEPOOL_GROW=1 applies only while frame generation is off (see FramePoolGrowEnabled).
+	static bool GrowActive() { return FramePoolGrowEnabled() && !FrameGen::Enabled(); }
+
 	WindowContext&                                 m_window;
 	CommandScheduler&                              m_scheduler;
 	Common::Mutex                                  m_mutex;

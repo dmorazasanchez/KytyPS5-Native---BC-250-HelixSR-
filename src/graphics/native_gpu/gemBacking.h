@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_GEMBACKING_H_
 
 #include "common/liveFlags.h"
+#include "common/quietPlay.h"
 #include <sys/syscall.h>
 #include <sys/resource.h>
 #include <cstdint>
@@ -164,11 +165,12 @@ struct GemLockStat {
 };
 class TimedMutex {
 public:
-	// KYTY_GEM_LOCK_STATS=0: a plain mutex (no clock reads per lock, no "[gem-lock]" lines).
+	// KYTY_GEM_LOCK_STATS=0: a plain mutex (no clock reads per lock, no "[gem-lock]" lines); =1 forces the stats on.
+	// Unset: on except under KYTY_QUIET_PLAY=1 (gameplay takes ~56k m_lock acquisitions per 5 s window).
 	static bool On() {
 		static const bool on = [] {
 			const char* v = std::getenv("KYTY_GEM_LOCK_STATS");
-			return v == nullptr || v[0] != '0';
+			return v != nullptr ? v[0] != '0' : !Common::QuietPlay();
 		}();
 		return on;
 	}
@@ -1958,7 +1960,7 @@ public:
 		}
 		if (coherent) {
 			m_coherent.emplace(offset, end);
-			std::fprintf(stderr, "GemBacking: direct memory 0x%llx +0x%llx (type %d) maps coherent (MTYPE %s)\n",
+			if (!Common::QuietPlay()) std::fprintf(stderr, "GemBacking: direct memory 0x%llx +0x%llx (type %d) maps coherent (MTYPE %s)\n",
 			             static_cast<unsigned long long>(offset), static_cast<unsigned long long>(size), type,
 			             CoherentMtype() == AMDGPU_VM_MTYPE_RW ? "C_RW_S" : "CC");
 		}
@@ -4161,7 +4163,7 @@ private:
 		} else {
 			VaJournal::WaitFail(point, r, static_cast<uint64_t>(ms * 1e6));
 		}
-		if (locked && (r != 0 || ms > 2.0)) {
+		if (locked && (r != 0 || (!Common::QuietPlay() && ms > 2.0))) {
 			if (m_va_slow++ < 24) {
 				std::string ops;
 				for (uint64_t k = point >= 6 ? point - 5 : 1; k <= point; k++) {
@@ -5480,7 +5482,7 @@ private:
 			if (old_listed || !bo.always_valid) {
 				m_listed_handles_gen.fetch_add(1, std::memory_order_release);
 			}
-			std::fprintf(stderr, "GemBacking: block %llu moved to an exportable buffer\n", static_cast<unsigned long long>(index));
+			if (!Common::QuietPlay()) std::fprintf(stderr, "GemBacking: block %llu moved to an exportable buffer\n", static_cast<unsigned long long>(index));
 			return true;
 		}
 		::fallocate(m_mem_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(start),
@@ -5496,7 +5498,7 @@ private:
 		}
 		m_resident_bytes += block.size;
 		m_touched_bytes += touched;
-		std::fprintf(stderr, "GemBacking: block %llu resident (%llu KiB written by the CPU), %llu MiB of guest memory in GTT\n",
+		if (!Common::QuietPlay()) std::fprintf(stderr, "GemBacking: block %llu resident (%llu KiB written by the CPU), %llu MiB of guest memory in GTT\n",
 		             static_cast<unsigned long long>(index), static_cast<unsigned long long>(touched >> 10u),
 		             static_cast<unsigned long long>(m_resident_bytes / (1024 * 1024)));
 		return true;

@@ -9,6 +9,9 @@ import unittest
 
 class MergedSelectorTest(unittest.TestCase):
     def select(self, title="PPSA38500", **overrides):
+        return self.run_selector(title, **overrides)[0]
+
+    def run_selector(self, title="PPSA38500", **overrides):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             packaging = Path(__file__).resolve().parent
@@ -19,8 +22,11 @@ class MergedSelectorTest(unittest.TestCase):
                        KYTYPS5_ZSWAP_SHRINKER="auto", **overrides)
             result = subprocess.run(["bash", script], env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            return dict(line.split("=", 1) for line in result.stdout.splitlines()
-                        if line.startswith("KYTY_") and "=" in line)
+            got = dict(line.split("=", 1) for line in result.stdout.splitlines()
+                       if line.startswith("KYTY_") and "=" in line)
+            reported = dict(line.removeprefix("[runtime effective] ").split("=", 1)
+                            for line in result.stderr.splitlines() if line.startswith("[runtime effective] "))
+            return got, reported
 
     def test_title_performance_defaults(self):
         for title in ("PPSA38500", "PPSA01547", "PPSA29660"):
@@ -46,6 +52,25 @@ class MergedSelectorTest(unittest.TestCase):
         got = self.select(**choices)
         self.assertEqual({key: got.get(key) for key in choices}, choices)
         self.assertEqual(self.select(KYTY_FRAMEPOOL_GROW="invalid")["KYTY_FRAMEPOOL_GROW"], "1")
+
+    def test_diagnostic_overrides(self):
+        got, _ = self.run_selector()
+        self.assertNotIn("KYTY_GEM_LOCK_STATS", got)
+        self.assertNotIn("KYTY_VRR_TRACE", got)
+        choices = dict(KYTY_GEM_LOCK_STATS="1", KYTY_VRR_TRACE="/tmp/kyty-vrr.csv", KYTY_QUIET_PLAY="0")
+        got, reported = self.run_selector(**choices)
+        self.assertEqual({key: got.get(key) for key in choices}, choices)
+        self.assertEqual({key: reported.get(key) for key in choices}, choices)
+        got, _ = self.run_selector(KYTY_GEM_LOCK_STATS="0")
+        self.assertEqual(got.get("KYTY_GEM_LOCK_STATS"), "0")
+        for bad in ("yes", "2", "1 ", ""):
+            with self.subTest(bad=bad):
+                got, _ = self.run_selector(KYTY_GEM_LOCK_STATS=bad, KYTY_QUIET_PLAY=bad)
+                self.assertNotIn("KYTY_GEM_LOCK_STATS", got)
+                self.assertNotEqual(got.get("KYTY_QUIET_PLAY"), bad)
+        for bad in ("", "/tmp/a b.csv", "$(id)", "/tmp/x.csv\nKYTY_VRR=1"):
+            with self.subTest(trace=bad):
+                self.assertNotIn("KYTY_VRR_TRACE", self.select(KYTY_VRR_TRACE=bad))
 
     def test_isolation(self):
         for opts in (dict(title="PPSA00000"), dict(KYTYPS5_SAFE_LAUNCH="1"),

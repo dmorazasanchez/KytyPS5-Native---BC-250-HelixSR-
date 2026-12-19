@@ -519,6 +519,11 @@ add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(video_out_vrr_tests PRIVATE ${inc_headers})
 
+add_executable(frame_pool_policy_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/FramePoolPolicyTests.cpp"
+)
+target_include_directories(frame_pool_policy_tests PRIVATE ${inc_headers})
+
 add_executable(native_fg_quality_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeFgQualityTests.cpp"
 )
@@ -892,6 +897,7 @@ if(BUILD_TESTING)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME game_restart COMMAND $<TARGET_FILE:game_restart_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
+	add_test(NAME frame_pool_policy COMMAND $<TARGET_FILE:frame_pool_policy_tests>)
 	add_test(NAME native_fg_quality COMMAND $<TARGET_FILE:native_fg_quality_tests>)
 	add_test(NAME external_overlay_layout COMMAND $<TARGET_FILE:external_overlay_layout_tests>)
 	add_test(NAME native_gpu_flip_trace COMMAND $<TARGET_FILE:native_gpu_flip_trace_tests>)
@@ -1054,6 +1060,7 @@ if(BUILD_TESTING)
 		lru_cache_tests
 		game_restart_tests
 		video_out_vrr_tests
+		frame_pool_policy_tests
 		native_fg_quality_tests
 		native_gpu_flip_trace_tests
 		common_tests
