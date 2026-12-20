@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""PPSA38500 (01.002.001): startup render-preset patch generator scaled to chosen output resolution.
+"""GTA VI startup render-preset patch generator scaled to chosen output resolution.
 
-usage: gta-render-preset.py PRESET OUTPUT_H OUT_FILE [--jitter32]
+usage: gta-render-preset.py PRESET OUTPUT_H OUT_FILE [--jitter32] [--build TITLE-VERSION]
+       --build: PPSA38500-01.002.001 (default) or PPSA01547-01.003.001 (the EU 1.03 executable: the same setter at
+       0x61f98e0, always the immediate store; the same 32-phase jitter mod at 0x61f6bbf/0x61f9785, its own original
+       bytes: only the two rip constants the mod overwrites differ)
        PRESET: dlaa | ultra_quality | quality | balanced | performance | ultra_performance
        OUTPUT_H: 2160 | 1800 | 1440 | 1080
 
@@ -96,34 +99,60 @@ def exact_f32_scale(target_w: int, target_h: int) -> float:
 MAX_RENDER_H = 1440
 
 
-def build_plan(preset: str, output_h: int, jitter32: bool):
+# Per executable: the setter's address and its exact original 18 bytes (vbroadcastss xmm0,[rip+scale];
+# vmovlps [rdi+0x90],xmm0; ret). Only the original build has the verified classic rodata constants and the jitter mod.
+JITTER32_MOD_01547 = {
+    'name': JITTER32_MOD['name'],
+    'enabled': True,
+    'memory': [
+        {'offset': '61f6bbf', 'off': JITTER32_MOD['memory'][0]['off'], 'on': JITTER32_MOD['memory'][0]['on']},
+        {
+            'offset': '61f9785',
+            'off': 'eb3c89c9c4e279180d860c9e03c4e1fa2ac1c4e27918c0c4e2719a050b6c8203c4e3790ad00bc5fa5cd2c5fa16c0c4e3790ad80bc5fa5cc3c4e36921c010',
+            'on': JITTER32_MOD['memory'][1]['on'],
+        },
+    ],
+}
+BUILDS = {
+    'PPSA38500-01.002.001': {'offset': '62eadc0', 'orig': ORIG_18, 'rodata': True, 'jitter32': JITTER32_MOD},
+    'PPSA01547-01.003.001': {'offset': '61f98e0', 'orig': 'c4e27918051b099e03c5f8138790000000c3', 'rodata': False,
+                             'jitter32': JITTER32_MOD_01547},
+}
+
+
+def build_plan(preset: str, output_h: int, jitter32: bool, build: str = 'PPSA38500-01.002.001'):
+    if build not in BUILDS:
+        raise ValueError(f'unknown build {build}')
+    target = BUILDS[build]
+    if jitter32 and not target['jitter32']:
+        raise ValueError(f'no 32-phase jitter mod for {build}')
     out_h = output_h if output_h in (1080, 1440, 1800, 2160) else 2160
     out_w = out_h * 16 // 9
     level, w, h = grid_level_for(preset, out_h)
     if h > MAX_RENDER_H:
         raise ValueError(f'{preset} at {out_h}p renders {w}x{h}, above the {MAX_RENDER_H}p PPSA38500 render-target pool limit')
-    if (w, h) in STATIC_RODATA:
+    if target['rodata'] and (w, h) in STATIC_RODATA:
         on_hex = STATIC_RODATA[(w, h)]
     else:
         scale = exact_f32_scale(w, h)
         f32_hex = struct.pack('<f', scale).hex()
         # mov eax, imm32; mov [rdi+0x90], eax; mov [rdi+0x94], eax; ret (18 bytes exact)
         on_hex = 'b8' + f32_hex + '898790000000' + '898794000000' + 'c3'
-    assert len(on_hex) == len(ORIG_18)
+    assert len(on_hex) == len(target['orig']) == len(ORIG_18)
     mods = [{
         'name': f'{preset}: render {w}x{h} (level {level}) -> HLX {out_w}x{out_h}',
         'enabled': True,
         'memory': [{
-            'offset': '62eadc0',
-            'off': ORIG_18,
+            'offset': target['offset'],
+            'off': target['orig'],
             'on': on_hex,
         }],
     }]
     if jitter32:
-        mods.append(JITTER32_MOD)
+        mods.append(target['jitter32'])
     plan = {
-        'id': 'PPSA38500',
-        'version': '01.002.001',
+        'id': build.split('-')[0],
+        'version': build.split('-')[1],
         'process': 'eboot.bin',
         'mods': mods,
         'source_base': '0',
@@ -135,13 +164,21 @@ def build_plan(preset: str, output_h: int, jitter32: bool):
 
 
 def main():
-    jitter32 = '--jitter32' in sys.argv[1:]
-    pos = [a for a in sys.argv[1:] if a != '--jitter32']
+    args = sys.argv[1:]
+    build = 'PPSA38500-01.002.001'
+    if '--build' in args:
+        at = args.index('--build')
+        if at + 1 >= len(args):
+            raise SystemExit(__doc__)
+        build = args[at + 1]
+        del args[at:at + 2]
+    jitter32 = '--jitter32' in args
+    pos = [a for a in args if a != '--jitter32']
     if len(pos) != 3 or pos[0] not in RATIOS:
         raise SystemExit(__doc__)
     preset, output_h, out_file = pos[0], int(pos[1]), pos[2]
     try:
-        plan, w, h, out_w, out_h = build_plan(preset, output_h, jitter32)
+        plan, w, h, out_w, out_h = build_plan(preset, output_h, jitter32, build)
     except ValueError as error:
         print(f'gta-render-preset: {error}', file=sys.stderr)
         raise SystemExit(2)

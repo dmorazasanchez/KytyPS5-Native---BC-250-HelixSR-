@@ -1,4 +1,5 @@
 """The packaged selector forwards the PPSA38500 live render / Helix image A/B switches only when set and valid (dry run)."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -61,7 +62,8 @@ class HelixImageSelectorTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.select({PSSR: bad}), {})
 
-    def select_gta(self, options, cpus=None, profile_name="PPSA38500-01.002.001-f32c890c6adf.tested.json", files=()):
+    def select_gta(self, options, cpus=None, profile_name="PPSA38500-01.002.001-f32c890c6adf.tested.json", files=(),
+                   title="PPSA38500"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in files:
@@ -78,7 +80,7 @@ class HelixImageSelectorTest(unittest.TestCase):
             (root / "tools/upscaler-scan/kyty-upscaler-scan").write_text(f'import sys\nprint("{profile}")\n')
             (root / "prepare-runtime.py").write_text(
                 f'import sys\n'
-                f'if "--title" in sys.argv: print("PPSA38500")\n'
+                f'if "--title" in sys.argv: print("{title}")\n'
                 f'elif "--zswap-policy" in sys.argv: print("auto")\n'
                 f'elif "--gta-profile" in sys.argv: print("{profile}")\n'
                 f'elif "--archive-codec" in sys.argv: print("zar")\n'
@@ -110,6 +112,11 @@ class HelixImageSelectorTest(unittest.TestCase):
             result = subprocess.run(["bash", script, "--game", "/fake/gta"], env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.last = result
+            self.last_root = root
+            self.last_plan = None
+            for line in result.stdout.splitlines():
+                if line.startswith("KYTY_RENDER_PRESET_PATCH=") and Path(line.partition("=")[2]).is_file():
+                    self.last_plan = json.loads(Path(line.partition("=")[2]).read_text())
             return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines())
                     if k.startswith(("KYTY_", "VICE_SUITE_"))}
 
@@ -193,6 +200,39 @@ class HelixImageSelectorTest(unittest.TestCase):
 
         glint = self.select_gta({TEMPORAL: "1", "KYTY_HLX_DESPECKLE": "2"})
         self.assertEqual(glint.get("KYTY_HLX_DESPECKLE"), "2")
+
+    def test_gta_eu_103_build(self):
+        # PPSA01547 01.003.001 (EU): the PSSR route, live PSSR and FG on its own tested profile, and its own startup
+        # preset (the setter at 0x61f98e0). The integrated trainer, Vice Suite and the TAA live render stay with
+        # PPSA38500 01.002.001.
+        name = "PPSA01547-01.003.001-c6ffaa504ac5.tested.json"
+        opts = {"KYTY_DIRECT_MEMORY_MB": "12800", "KYTY_FRAMEGEN": "fsr3", "KYTYPS5_VICE_SUITE": "1",
+                "KYTYPS5_VICE_SUITE_DIR": "/nonexistent"}
+        got = self.select_gta(opts, profile_name=name, title="PPSA01547")
+        self.assertEqual(got.get(PSSR), "hlx-hdr")
+        self.assertEqual(got.get("KYTY_GTA_PSSR_BASE"), "hlx-hdr")
+        self.assertEqual(got.get("KYTY_PSSR_LIVE"), "1")
+        self.assertEqual(got.get("KYTY_PSSR_FRAMEGEN"), "1")
+        self.assertEqual(got.get("KYTY_FRAMEGEN_REQUIRE_HUDLESS"), "1")
+        self.assertNotIn("KYTY_GTA_LIVE_RENDER", got)
+        self.assertNotIn("VICE_SUITE_ELF", got)
+        self.assertTrue(got.get("KYTY_RENDER_PRESET_PATCH", "").endswith("/PPSA01547-render-performance-2160p-j1.json"))
+        self.assertEqual(self.last_plan["id"], "PPSA01547")
+        self.assertEqual(self.last_plan["version"], "01.003.001")
+        self.assertEqual(self.last_plan["mods"][0]["memory"][0]["offset"], "61f98e0")
+        self.assertEqual(self.last_plan["mods"][0]["memory"][0]["off"], "c4e27918051b099e03c5f8138790000000c3")
+        self.assertEqual([m["offset"] for m in self.last_plan["mods"][1]["memory"]], ["61f6bbf", "61f9785"])  # jitter
+        self.assertIn("Vice Suite not available", self.last.stderr)
+        # The original build is unchanged: its own preset file, offset and the PSSR route.
+        old = self.select_gta(dict(opts, KYTYPS5_VICE_SUITE="0"))
+        self.assertEqual(old.get("KYTY_GTA_PSSR_BASE"), "hlx-hdr")
+        self.assertTrue(old.get("KYTY_RENDER_PRESET_PATCH", "").endswith("/PPSA38500-render-performance-2160p-j1.json"))
+        self.assertEqual(self.last_plan["mods"][0]["memory"][0]["offset"], "62eadc0")
+        # A bound profile of an executable outside the core's table (PPSA38500's other dump) never gets the PSSR route,
+        # whose install gate would refuse and stop the launch: it keeps the TAA route.
+        other = self.select_gta(opts, profile_name="PPSA38500-01.002.001-4a8b2d1dc72d.tested.json")
+        self.assertNotIn("KYTY_GTA_PSSR_BASE", other)
+        self.assertNotIn("KYTY_PSSR_LIVE", other)
 
     def test_gta_pssr_inputs_default(self):
         # v0.1.9: the PSSR inputs are the PPSA38500 default where the loader's install gate can accept them. The 12800 MiB

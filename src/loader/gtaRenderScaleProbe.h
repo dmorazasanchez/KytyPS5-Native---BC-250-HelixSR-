@@ -1,5 +1,7 @@
 #pragma once
-// Exact-build PPSA38500 live resize executor and opt-in scale diagnostics.
+// Exact-build GTA VI live resize executor (every build in gtaBuild.h) and opt-in scale diagnostics (original build only).
+#include "loader/gtaBuild.h"
+
 #include <array>
 #include <cstddef>
 #include <new>
@@ -143,27 +145,29 @@ inline Code MakeLifecycleStub(unsigned which,int32_t data_delta,uint64_t base) {
     emit({0xff,0x25,0,0,0,0});abs(base+kLifecycleRva[which]+kLifecycleLen[which]);
     return c;
 }
-// The engine's own graphics reset (PPSA38500 01.002.001 only, every site byte-verified before use).
+// The engine's own graphics reset (every site byte-verified before use; the addresses below are 01.002.001's, the
+// running executor reads its build's from gtaBuild.h, e.g. 01.003.001: RequestReset 0x84a42e0, flag 0xe2da3c0).
 // 0x852f9a0 RequestReset() is `mov byte [0xe3bdd40],1; ret`. The render thread (0x8bd10e0) polls the flag
 // and 0x852fa50 runs the registered reset callbacks there, then clears it. Among them, 0x64fe220 recomputes
 // the cached render dimensions through the scale getters, and 0x64b0940 re-creates the scaler (Shutdown +
 // Init, whose constructor reads those dimensions) and its dependants. The title raises this itself when
 // its HDR state changes (0x3f712e4, 0x851c7da), so no guest routine is called from a host thread.
-inline constexpr uint64_t kResetFlag=0xe3bdd40,kResetBusy=0xe3bdd41,kResetList=0xe3bd538,kResetCount=0xe3bd53c,
-    kRendererReady=0xe38418c,kFinalOutputSize=0xcd4e260;
+inline constexpr uint64_t kResetFlag=GtaBuild::kPpsa38500.reset_flag,kResetBusy=GtaBuild::kPpsa38500.reset_busy,
+    kResetList=GtaBuild::kPpsa38500.reset_list,kResetCount=GtaBuild::kPpsa38500.reset_count,
+    kRendererReady=GtaBuild::kPpsa38500.renderer_ready,kFinalOutputSize=GtaBuild::kPpsa38500.final_output;
 // PPSA38500 01.002.001. At the render thread's last check before it releases the
 // next frame, convert one pending request into the engine's own reset flag.
 // A deferred frame leaves the request queued. Publish the flag before clearing
 // pending so a polling flip can never see an idle gap between those stores.
-inline constexpr uint64_t kFrameCheck = 0x8bd27a5;
+inline constexpr uint64_t kFrameCheck = GtaBuild::kPpsa38500.frame_check;
 inline constexpr size_t kPending = 4096;
-inline bool MatchFrameCheck(const uint8_t* site) {
+inline bool MatchFrameCheck(const uint8_t* site, const GtaBuild::Build& b = GtaBuild::kPpsa38500) {
     constexpr uint8_t head[]={0x41,0xf6,0xc6,1,0x75,0x1d,0x80,0x3d};
     constexpr uint8_t tail[]={0,0x75,0x14};
     int32_t d;
     std::memcpy(&d,site+8,4);
     return !std::memcmp(site,head,8) && !std::memcmp(site+12,tail,3) &&
-           d==static_cast<int32_t>(kResetFlag-kFrameCheck-13);
+           d==static_cast<int32_t>(b.reset_flag-b.frame_check-13);
 }
 inline Code FrameCheckCode(uint64_t flag,uint64_t release,uint64_t defer) {
     Code c{};
@@ -187,25 +191,19 @@ inline Code FrameCheckCode(uint64_t flag,uint64_t release,uint64_t defer) {
     jump(defer);
     return c;
 }
-struct ResetSite { uint64_t rva; std::array<uint8_t,8> bytes; size_t length; };
-inline constexpr std::array<ResetSite,5> kResetSites={{
-    {0x852f9a0,{0xc6,0x05,0x99,0xe3,0xe8,0x05,0x01,0xc3},8}, // RequestReset
-    {0x852fd70,{0x80,0x3d,0xc9,0xdf,0xe8,0x05,0x01},7},      // consumer: cmp byte [flag],1
-    {0x852fdb0,{0x88,0x05,0x8a,0xdf,0xe8,0x05},6},           // consumer: clear
-    {0x3f712e4,{0xc6,0x05,0x55,0xca,0x44,0x0a,0x01},7},      // natural HDR trigger
-    {0x852fd96,{0x4b,0x8d,0x7c,0x27,0x08,0xff,0x57,0x18},8}, // callback loop: lea rdi,[entry+8]; call [rdi+0x18]
-}};
+// RequestReset (mov byte [flag],1; ret), consumer cmp byte [flag],1, consumer clear, natural HDR trigger, callback loop
+// (lea rdi,[entry+8]; call [rdi+0x18]): GtaBuild::Build::reset_sites.
+using ResetSite = GtaBuild::CodeSite;
+inline constexpr std::array<ResetSite,5> kResetSites=GtaBuild::kPpsa38500.reset_sites;
 // The two callbacks the resize relies on, as registered by 0x41e2dc0 (fn pointer at entry+8, 32-byte entries).
-inline constexpr std::array<uint64_t,2> kResetCallbacks={0x64fe220,0x64b0940};
+inline constexpr std::array<uint64_t,2> kResetCallbacks=GtaBuild::kPpsa38500.reset_callbacks;
 // The title's render-target pool. 0x3e0fb40 allocates a fixed 0x2d80 x 64 KiB (728 MiB, base PS5) or 0x3550 x 64 KiB
 // (852 MiB, PS5 Pro) at boot, whatever the render size; 0x8530c20 (after every reset) asserts (int 0x41) when the
 // peak of the render graph's transient targets exceeds it. Measured 2026-12-10: 2944x1656 needs 0x35fc0000
 // (~864 MiB) and stops the title; 2560x1440, the title's own base PS5 size, fits.
-inline constexpr uint64_t kPoolPages=0xe3d1f20;
-inline constexpr std::array<ResetSite,2> kPoolSites={{
-    {0x3e0fb70,{0xb8,0x50,0x35,0x00,0x00,0xbb,0x80,0x2d},8}, // mov eax,0x3550; mov ebx,0x2d80
-    {0x8530d97,{0x48,0x8b,0x05,0x82,0x11,0xea,0x05,0x48},8}, // mov rax,[0xe3d1f20] (then shl 16; cmp; int 0x41)
-}};
+inline constexpr uint64_t kPoolPages=GtaBuild::kPpsa38500.pool;
+// mov eax,0x3550; mov ebx,0x2d80 and mov rax,[pool] (then shl 16; cmp; int 0x41): GtaBuild::Build::pool_sites.
+inline constexpr std::array<ResetSite,2> kPoolSites=GtaBuild::kPpsa38500.pool_sites;
 // The largest live height the pool holds: the title's own base PS5 render size, for either known pool.
 inline uint32_t MaxHeightForPool(uint64_t pages) {
     return pages==0x2d80 || pages==0x3550 ? 1440u : 0u;
@@ -231,20 +229,20 @@ inline bool PresetBitsExact(const LivePreset& p) {
     return static_cast<uint32_t>(s*3840.0f)==p.w && static_cast<uint32_t>(s*2160.0f)==p.h;
 }
 // The registered reset callback list at `base` (0x41e2dc0's layout), read-only: both resize callbacks
-// present, each with the title's invoker thunk 0x113c110.
-inline bool ResetCallbacksRegisteredAt(uint64_t base) {
+// present, each with the title's invoker thunk (0x113c110 in 01.002.001).
+inline bool ResetCallbacksRegisteredAt(uint64_t base, const GtaBuild::Build& b = GtaBuild::kPpsa38500) {
     const auto* at=reinterpret_cast<const uint8_t*>(base);
-    const uint32_t count=__atomic_load_n(reinterpret_cast<const uint32_t*>(at+kResetCount),__ATOMIC_ACQUIRE);
+    const uint32_t count=__atomic_load_n(reinterpret_cast<const uint32_t*>(at+b.reset_count),__ATOMIC_ACQUIRE);
     if(count==0 || count>0x40) return false;
-    bool found[kResetCallbacks.size()]{};
+    bool found[std::tuple_size_v<decltype(b.reset_callbacks)>]{};
     for(uint32_t i=0;i<count;++i) {
         uint64_t fn=0,invoker=0;
-        std::memcpy(&fn,at+kResetList+8+32ull*i,8);
-        std::memcpy(&invoker,at+kResetList+8+32ull*i+0x18,8);
-        if(invoker!=base+0x113c110) continue;
-        for(size_t k=0;k<kResetCallbacks.size();++k) if(fn==base+kResetCallbacks[k]) found[k]=true;
+        std::memcpy(&fn,at+b.reset_list+8+32ull*i,8);
+        std::memcpy(&invoker,at+b.reset_list+8+32ull*i+0x18,8);
+        if(invoker!=base+b.reset_invoker) continue;
+        for(size_t k=0;k<b.reset_callbacks.size();++k) if(fn==base+b.reset_callbacks[k]) found[k]=true;
     }
-    for(bool b:found) if(!b) return false;
+    for(bool f:found) if(!f) return false;
     return true;
 }
 } // namespace Loader::GtaRenderScaleProbe
@@ -274,6 +272,7 @@ inline bool g_getters=false;
 inline bool g_lifecycle=false;
 inline bool g_verbose=false; // KYTY_GTA_LIVE_SCALE_PROBE=1: periodic diagnostic lines
 inline uint64_t g_base=0;
+inline const GtaBuild::Build* g_build=nullptr; // set by Install before any hook or executor runs
 inline std::array<const uint32_t*,6> g_dimensions{};
 inline uint32_t g_initial_bits = 0;
 inline uint64_t g_changed_at = 0;
@@ -308,7 +307,7 @@ inline long MemAvailableMiB() {
     std::fclose(f); return kib<0?-1:kib/1024;
 }
 inline uint8_t* Guest8(uint64_t rva) { return reinterpret_cast<uint8_t*>(g_base+rva); }
-inline bool ResetCallbacksRegistered() { return ResetCallbacksRegisteredAt(g_base); }
+inline bool ResetCallbacksRegistered() { return ResetCallbacksRegisteredAt(g_base,*g_build); }
 inline void SetProbeScale(Data* data, uint32_t bits, uint64_t flip) {
     __atomic_store_n(&data->scale_bits,bits,__ATOMIC_RELEASE);
     timespec t{}; clock_gettime(CLOCK_MONOTONIC,&t);
@@ -320,11 +319,12 @@ inline void SetProbeScale(Data* data, uint32_t bits, uint64_t flip) {
 
 inline uint8_t* g_frame_pending=nullptr;
 inline bool InstallFrameCheck(uint64_t base) {
-    auto* site=reinterpret_cast<uint8_t*>(base+kFrameCheck);
-    if(!MatchFrameCheck(site) || sysconf(_SC_PAGESIZE)!=kPending) return false;
+    const auto frame_check=g_build->frame_check;
+    auto* site=reinterpret_cast<uint8_t*>(base+frame_check);
+    if(!MatchFrameCheck(site,*g_build) || sysconf(_SC_PAGESIZE)!=kPending) return false;
     auto* mem=static_cast<uint8_t*>(mmap(nullptr,2*kPending,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
     if(mem==MAP_FAILED) return false;
-    const auto code=FrameCheckCode(base+kResetFlag,base+kFrameCheck+15,base+kFrameCheck+35);
+    const auto code=FrameCheckCode(base+g_build->reset_flag,base+frame_check+15,base+frame_check+35);
     std::memcpy(mem,code.data(),code.size());
     if(mprotect(mem,kPending,PROT_READ|PROT_EXEC)!=0) {
         munmap(mem,2*kPending);
@@ -336,14 +336,14 @@ inline bool InstallFrameCheck(uint64_t base) {
     std::memcpy(jump+6,&mem,8);
     jump[14]=0xcc;
     std::memcpy(site,jump,sizeof(jump));
-    if(!Common::VirtualMemory::FlushInstructionCache(base+kFrameCheck,sizeof(jump))) {
+    if(!Common::VirtualMemory::FlushInstructionCache(base+frame_check,sizeof(jump))) {
         std::memcpy(site,saved,sizeof(saved));
-        (void)Common::VirtualMemory::FlushInstructionCache(base+kFrameCheck,sizeof(saved));
+        (void)Common::VirtualMemory::FlushInstructionCache(base+frame_check,sizeof(saved));
         munmap(mem,2*kPending);
         return false;
     }
     g_frame_pending=mem+kPending;
-    std::fprintf(stderr,"[PPSA38500] live render reset synchronized at frame check\n");
+    std::fprintf(stderr,"[%s] live render reset synchronized at frame check\n",g_build->title);
     return true;
 }
 inline void Install(Program* p) {
@@ -354,11 +354,13 @@ inline void Install(Program* p) {
     g_verbose = enable && !std::strcmp(enable,"1");
     std::string title, version;
     const char* profile = std::getenv("KYTY_UPSCALER_PROFILE");
-    if (!profile || (!std::string(profile).ends_with("PPSA38500-01.002.001-f32c890c6adf.json") &&
-                     !std::string(profile).ends_with("PPSA38500-01.002.001-f32c890c6adf.tested.json")) ||
-        !SystemContentParamSfoGetString("TITLE_ID",&title) ||
-        !SystemContentParamSfoGetString("APP_VER",&version) ||
-        title!="PPSA38500" || version!="01.002.001") return;
+    if (!profile || !SystemContentParamSfoGetString("TITLE_ID",&title) ||
+        !SystemContentParamSfoGetString("APP_VER",&version)) return;
+    const auto* build = GtaBuild::Find(title, version);
+    if (!build || !GtaBuild::IsProfile(*build, profile)) return;
+    // A PSSR session was installed on one exact executable: never pair its executor with another.
+    if (GtaPssr::Live() && GtaPssr::g_build != build) return;
+    g_build = build;
     constexpr uint64_t rva=0x62eadc0;
     constexpr size_t length=18;
     const auto* eh=p->elf->GetEhdr();
@@ -378,20 +380,21 @@ inline void Install(Program* p) {
                    off>=ph[i].p_vaddr && off-ph[i].p_vaddr<=ph[i].p_memsz && n<=ph[i].p_memsz-(off-ph[i].p_vaddr)) return true;
             return false;
         };
+        const auto& b=*build;
         bool ok=
-            writable(kResetFlag,2) && writable(kResetList,8+32*0x40) && writable(kRendererReady,1) &&
-            writable(kPoolPages,8) && writable(0xd6fabb0,8) && writable(kFinalOutputSize,8);
-        for(const auto& s:kResetSites)
+            writable(b.reset_flag,2) && writable(b.reset_list,8+32*0x40) && writable(b.renderer_ready,1) &&
+            writable(b.pool,8) && writable(b.render,8) && writable(b.final_output,8);
+        for(const auto& s:b.reset_sites)
             ok=ok && in_segment(s.rva,s.length,PF_X) && !std::memcmp(reinterpret_cast<const void*>(p->base_vaddr+s.rva),s.bytes.data(),s.length);
-        for(const auto& s:kPoolSites)
+        for(const auto& s:b.pool_sites)
             ok=ok && in_segment(s.rva,s.length,PF_X) && !std::memcmp(reinterpret_cast<const void*>(p->base_vaddr+s.rva),s.bytes.data(),s.length);
         return ok;
     };
     auto sync_ready = [&] {
         const auto* v=std::getenv("KYTY_LIVE_RENDER_SCALE_SYNC");
         if(v && !std::strcmp(v,"0")) return true;
-        if(in_segment(kFrameCheck,36,PF_X) && InstallFrameCheck(p->base_vaddr)) return true;
-        std::fprintf(stderr,"[PPSA38500] frame check unavailable, live resize disabled\n");
+        if(in_segment(build->frame_check,36,PF_X) && InstallFrameCheck(p->base_vaddr)) return true;
+        std::fprintf(stderr,"[%s] frame check unavailable, live resize disabled\n",build->title);
         return false;
     };
     if (GtaPssr::Live()) {
@@ -402,7 +405,13 @@ inline void Install(Program* p) {
         g_base = p->base_vaddr;
         g_reset.enabled = g_reset.product = g_idle_fast = true;
         g_data.store(&native, std::memory_order_release);
-        std::fprintf(stderr, "[pssr-base] mode 5 resize executor ready\n");
+        std::fprintf(stderr, "[pssr-base] mode 5 resize executor ready (%s %s)\n", build->title, build->version);
+        return;
+    }
+    // The setter hook, the TAA live render and the diagnostics below were made on the original executable only.
+    if (!build->original) {
+        std::fprintf(stderr, "[gta-scale-probe] %s %s: only the PSSR route's resize executor is available\n", build->title,
+                     build->version);
         return;
     }
     if (!in_segment(rva,length,PF_X)) return;
@@ -505,7 +514,7 @@ inline void Install(Program* p) {
             }
         }
         // BSS dimensions are only observed, never written.
-        constexpr uint64_t dims[]={0xd6fabb0,0xd6fabb4,0xd6ff360,0xd6ff364,0xcd4e260,0xcd4e264};
+        const uint64_t dims[]={g_build->render,g_build->render+4,g_build->post,g_build->post+4,g_build->final_output,g_build->final_output+4};
         for(unsigned n=0;n<6;++n) for(Elf64_Half i=0;i<eh->e_phnum;++i) {
             const auto off=dims[n];
             if(ph[i].p_type==PT_LOAD && (ph[i].p_flags&PF_R) &&
@@ -588,9 +597,10 @@ inline void LogResetState(const char* what,Data* data,uint64_t flip) {
     const auto& ctor=data->lifecycle[2];
     std::fprintf(stderr,"[gta-reset-probe] %s flip=%llu mono_ms=%.2f flag=%u busy=%u scale_bits=%08x dims=%ux%u %ux%u %ux%u "
         "updater_calls=%llu ctor_calls=%llu ctor_args=%u,%u,%u,%u mem_avail_mib=%ld\n",
-        what,(unsigned long long)flip,MonoMs(),unsigned(__atomic_load_n(Guest8(kResetFlag),__ATOMIC_RELAXED)),
-        unsigned(__atomic_load_n(Guest8(kResetBusy),__ATOMIC_RELAXED)),__atomic_load_n(&data->scale_bits,__ATOMIC_RELAXED),
-        load32(0xd6fabb0),load32(0xd6fabb4),load32(0xd6ff360),load32(0xd6ff364),load32(0xcd4e260),load32(0xcd4e264),
+        what,(unsigned long long)flip,MonoMs(),unsigned(__atomic_load_n(Guest8(g_build->reset_flag),__ATOMIC_RELAXED)),
+        unsigned(__atomic_load_n(Guest8(g_build->reset_busy),__ATOMIC_RELAXED)),__atomic_load_n(&data->scale_bits,__ATOMIC_RELAXED),
+        load32(g_build->render),load32(g_build->render+4),load32(g_build->post),load32(g_build->post+4),
+        load32(g_build->final_output),load32(g_build->final_output+4),
         (unsigned long long)__atomic_load_n(&up.calls,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&ctor.calls,__ATOMIC_RELAXED),
         __atomic_load_n(&ctor.arg2,__ATOMIC_RELAXED),__atomic_load_n(&ctor.arg3,__ATOMIC_RELAXED),
         __atomic_load_n(&ctor.arg4,__ATOMIC_RELAXED),__atomic_load_n(&ctor.arg5,__ATOMIC_RELAXED),MemAvailableMiB());
@@ -642,13 +652,13 @@ inline void PublishReply(GtaLiveRender::Engine e) {
     GtaLiveRender::g.replies.fetch_add(1,std::memory_order_release);
 }
 inline uint32_t ReadFinalOutputSize() {
-    const uint32_t w=__atomic_load_n(reinterpret_cast<const uint32_t*>(Guest8(kFinalOutputSize)),__ATOMIC_ACQUIRE);
-    const uint32_t h=__atomic_load_n(reinterpret_cast<const uint32_t*>(Guest8(kFinalOutputSize+4)),__ATOMIC_ACQUIRE);
+    const uint32_t w=__atomic_load_n(reinterpret_cast<const uint32_t*>(Guest8(g_build->final_output)),__ATOMIC_ACQUIRE);
+    const uint32_t h=__atomic_load_n(reinterpret_cast<const uint32_t*>(Guest8(g_build->final_output+4)),__ATOMIC_ACQUIRE);
     return w<=UINT16_MAX && h<=UINT16_MAX ? (w<<16u)|h : 0;
 }
 inline void PublishEngineSize() {
-    const uint32_t w=__atomic_load_n(reinterpret_cast<const uint32_t*>(Guest8(0xd6fabb0)),__ATOMIC_ACQUIRE);
-    const uint32_t h=__atomic_load_n(reinterpret_cast<const uint32_t*>(Guest8(0xd6fabb4)),__ATOMIC_ACQUIRE);
+    const uint32_t w=__atomic_load_n(reinterpret_cast<const uint32_t*>(Guest8(g_build->render)),__ATOMIC_ACQUIRE);
+    const uint32_t h=__atomic_load_n(reinterpret_cast<const uint32_t*>(Guest8(g_build->render+4)),__ATOMIC_ACQUIRE);
     GtaLiveRender::g.engine_w.store(w,std::memory_order_release);
     GtaLiveRender::g.engine_h.store(h,std::memory_order_release);
     if(g_reset.product) GtaLiveRender::g.output_size.store(ReadFinalOutputSize(),std::memory_order_release);
@@ -660,8 +670,8 @@ inline void ResetTestFlip(Data* data,uint64_t flip,bool poll) {
     auto& shared=GtaLiveRender::g;
     if(r.requested_at) {
         const bool cleared=(!g_frame_pending || !__atomic_load_n(g_frame_pending,__ATOMIC_ACQUIRE)) &&
-                           __atomic_load_n(Guest8(kResetFlag),__ATOMIC_ACQUIRE)==0 &&
-                           __atomic_load_n(Guest8(kResetBusy),__ATOMIC_ACQUIRE)==0;
+                           __atomic_load_n(Guest8(g_build->reset_flag),__ATOMIC_ACQUIRE)==0 &&
+                           __atomic_load_n(Guest8(g_build->reset_busy),__ATOMIC_ACQUIRE)==0;
         if(cleared) {
             std::fprintf(stderr,"[gta-reset-probe] processed request=%u target=%ux%u after_flips=%llu after_ms=%.2f updater_delta=%llu ctor_delta=%llu\n",
                 r.requests,r.target_w,r.target_h,(unsigned long long)(flip-r.requested_at),MonoMs()-r.requested_ms,
@@ -683,11 +693,11 @@ inline void ResetTestFlip(Data* data,uint64_t flip,bool poll) {
         return;
     }
     if(shared.engine.load(std::memory_order_acquire)==static_cast<int>(Engine::TimedOut)) return;
-    const bool ready=__atomic_load_n(Guest8(kRendererReady),__ATOMIC_ACQUIRE)==1;
+    const bool ready=__atomic_load_n(Guest8(g_build->renderer_ready),__ATOMIC_ACQUIRE)==1;
     if(ready && poll) {
         PublishEngineSize();
         // The bound is the title's own pool, read live (it is allocated once at boot).
-        uint64_t pages=0;std::memcpy(&pages,Guest8(kPoolPages),8);
+        uint64_t pages=0;std::memcpy(&pages,Guest8(g_build->pool),8);
         shared.max_h.store(MaxHeightForPool(pages),std::memory_order_release);
         if(shared.engine.load(std::memory_order_acquire)==static_cast<int>(Engine::Unavailable)) Publish(Engine::Idle);
         if(g_idle_fast) g_poll_period.store(300,std::memory_order_relaxed);
@@ -698,13 +708,13 @@ inline void ResetTestFlip(Data* data,uint64_t flip,bool poll) {
     if(!h && !r.product && poll) h=TakeControlRequest();
     if(!h) return;
     const LivePreset* p=PresetForHeight(h);
-    uint64_t pages=0;std::memcpy(&pages,Guest8(kPoolPages),8);
+    uint64_t pages=0;std::memcpy(&pages,Guest8(g_build->pool),8);
     const auto max_h=MaxHeightForPool(pages);
     RejectReason why=!p||!PresetBitsExact(*p)?RejectReason::NotPreset:
         h>max_h || (GtaPssr::Live() && (pages!=0x2d80 || !GtaPssr::SupportedSize(p->w,h)))?RejectReason::PoolCapacity:
         !ready?RejectReason::NotReady:
         r.product && ReadFinalOutputSize()!=((3840u<<16u)|2160u)?RejectReason::OutputChanged:
-        __atomic_load_n(Guest8(kResetFlag),__ATOMIC_ACQUIRE)!=0||__atomic_load_n(Guest8(kResetBusy),__ATOMIC_ACQUIRE)!=0?RejectReason::ResetPending:
+        __atomic_load_n(Guest8(g_build->reset_flag),__ATOMIC_ACQUIRE)!=0||__atomic_load_n(Guest8(g_build->reset_busy),__ATOMIC_ACQUIRE)!=0?RejectReason::ResetPending:
         !ResetCallbacksRegistered()?RejectReason::CallbacksMissing:RejectReason::None;
     if(why!=RejectReason::None) {
         std::fprintf(stderr,"[gta-reset-probe] rejected height=%u flip=%llu: %s (pool %llu x 64 KiB, max height %u)\n",h,(unsigned long long)flip,
@@ -726,7 +736,7 @@ inline void ResetTestFlip(Data* data,uint64_t flip,bool poll) {
     r.requested_at=flip; r.requested_ms=MonoMs();
     g_reset_outstanding.store(true,std::memory_order_release);
     // Publish after scale and target. Only explicit legacy mode writes the reset flag here.
-    __atomic_store_n(g_frame_pending ? g_frame_pending : Guest8(kResetFlag),uint8_t{1},__ATOMIC_RELEASE);
+    __atomic_store_n(g_frame_pending ? g_frame_pending : Guest8(g_build->reset_flag),uint8_t{1},__ATOMIC_RELEASE);
     std::fprintf(stderr,"[gta-reset-probe] requested=%u target=%ux%u bits=%08x previous=%08x flip=%llu\n",
         r.requests,p->w,p->h,p->bits,r.previous_bits,(unsigned long long)flip);
 }

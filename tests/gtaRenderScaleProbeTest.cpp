@@ -1,6 +1,7 @@
 #include "loader/gtaRenderScaleProbe.h"
 #include <sys/mman.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <bit>
@@ -178,5 +179,48 @@ int main() {
     count(0x41); assert(!ResetCallbacksRegisteredAt(b));         // corrupt count
     std::printf("PASS: reset callback registry requires both resize callbacks with the title's invoker\n");
     munmap(rg,reset_size);
+    // Every build: frame check, its callback registry, and each site's displacement reaching the build's own global.
+    namespace GB=Loader::GtaBuild;
+    for(const auto* g:GB::kBuilds) {
+        std::array<uint8_t,15> fc{0x41,0xf6,0xc6,1,0x75,0x1d,0x80,0x3d,0,0,0,0,0,0x75,0x14};
+        int32_t fd=static_cast<int32_t>(g->reset_flag-g->frame_check-13);
+        std::memcpy(fc.data()+8,&fd,4);
+        assert(MatchFrameCheck(fc.data(),*g));
+        for(const auto* other:GB::kBuilds) if(other!=g) assert(!MatchFrameCheck(fc.data(),*other));
+        assert(GB::RipReaches(g->reset_sites[0],2,7,g->reset_flag)); // RequestReset: mov byte [flag],1
+        assert(GB::RipReaches(g->reset_sites[1],2,7,g->reset_flag)); // consumer: cmp byte [flag],1
+        assert(GB::RipReaches(g->reset_sites[2],2,6,g->reset_flag)); // consumer: mov [flag],al
+        assert(GB::RipReaches(g->reset_sites[3],2,7,g->reset_flag)); // HDR trigger
+        assert(GB::RipReaches(g->pool_sites[1],3,7,g->pool));         // mov rax,[pool]
+        assert(g->reset_busy==g->reset_flag+1 && g->reset_count==g->reset_list+4 && g->intact[0]==g->size);
+        std::array<uint32_t,22> sorted=g->checks; std::sort(sorted.begin(),sorted.end());
+        assert(std::adjacent_find(sorted.begin(),sorted.end())==sorted.end());
+        const size_t span=(g->reset_list+8+32*0x40+page)&~(uint64_t(page)-1);
+        auto* m=static_cast<uint8_t*>(mmap(nullptr,span,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+        assert(m!=MAP_FAILED);
+        const auto l=g->reset_list&~(uint64_t(page)-1);
+        assert(mprotect(m+l,span-l,PROT_READ|PROT_WRITE)==0);
+        const auto mb=reinterpret_cast<uint64_t>(m);
+        auto add=[&](uint32_t i,uint64_t fn,uint64_t inv){
+            std::memcpy(m+g->reset_list+8+32ull*i,&fn,8);std::memcpy(m+g->reset_list+8+32ull*i+0x18,&inv,8);};
+        uint32_t n=2;
+        add(0,mb+g->reset_callbacks[0],mb+g->reset_invoker); add(1,mb+g->reset_callbacks[1],mb+g->reset_invoker);
+        std::memcpy(m+g->reset_count,&n,4);
+        assert(ResetCallbacksRegisteredAt(mb,*g));
+        add(1,mb+g->reset_callbacks[1],mb+g->reset_invoker+1); assert(!ResetCallbacksRegisteredAt(mb,*g));
+        munmap(m,span);
+    }
+    assert(GB::Find("PPSA38500","01.002.001")==&GB::kPpsa38500 && GB::Find("PPSA01547","01.003.001")==&GB::kPpsa01547);
+    assert(!GB::Find("PPSA38500","01.003.001") && !GB::Find("PPSA01547","01.002.001") && !GB::Find("PPSA29660","01.003.001"));
+    assert(GB::FindBySha256(GB::kPpsa01547.self_sha256)==&GB::kPpsa01547 && !GB::FindBySha256(""));
+    assert(GB::IsProfile(GB::kPpsa01547,"/x/upscaler-profiles/PPSA01547-01.003.001-c6ffaa504ac5.tested.json"));
+    assert(GB::IsProfile(GB::kPpsa01547,"PPSA01547-01.003.001-c6ffaa504ac5.json"));
+    assert(GB::IsProfile(GB::kPpsa38500,"/p/PPSA38500-01.002.001-f32c890c6adf.tested.json"));
+    assert(!GB::IsProfile(GB::kPpsa01547,"/p/PPSA38500-01.002.001-f32c890c6adf.tested.json"));
+    assert(!GB::IsProfile(GB::kPpsa01547,"/p/xPPSA01547-01.003.001-c6ffaa504ac5.json"));
+    assert(!GB::IsProfile(GB::kPpsa01547,"/p/PPSA01547-01.003.001-c6ffaa504ac5.calibration.json"));
+    assert(GB::kPpsa38500.original && !GB::kPpsa01547.original);
+    std::printf("PASS: %zu GTA VI builds: frame check, site displacements, callback registry, lookup by title/SHA/profile\n",
+                GB::kBuilds.size());
     munmap(mem,2*page);
 }

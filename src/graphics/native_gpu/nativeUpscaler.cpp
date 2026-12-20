@@ -79,6 +79,7 @@ namespace {
 using Libs::Graphics::ShaderTextureResource;
 namespace Prospero = Libs::Graphics::Prospero;
 bool VerifiedGtaGuideTitle();
+const Loader::GtaBuild::Build* GtaProfileBuild();
 PssrBridge::Mode PssrMode();
 bool PssrSession();
 bool StrictTemporal();
@@ -5250,7 +5251,7 @@ uint32_t GlintRank() {
 bool StrictTemporal() {
 	static const bool enabled = [] {
 		const char* e = std::getenv("KYTY_GTA_TEMPORAL");
-		return e && std::strcmp(e, "1") == 0 && VerifiedGtaGuideTitle() && Prof().sha256 == GtaLiveRender::kSelfSha256;
+		return e && std::strcmp(e, "1") == 0 && VerifiedGtaGuideTitle() && GtaProfileBuild() != nullptr;
 	}();
 	return enabled;
 }
@@ -6911,7 +6912,8 @@ bool PssrSession() {
 	// Exclusivity is decided before any TAA work can be armed. This flag
 	// never enables Trinity or changes a title preset.
 	return PssrMode() == PssrBridge::Mode::HlxHdr && (Loader::SystemContentIsTrinityMode() || Loader::GtaPssr::Enabled()) &&
-	       VerifiedGtaGuideTitle() && Prof().sha256 == GtaLiveRender::kSelfSha256;
+	       VerifiedGtaGuideTitle() && GtaProfileBuild() != nullptr &&
+	       (Loader::GtaPssr::g_build == nullptr || Loader::GtaPssr::g_build == GtaProfileBuild()); // installed on this one
 }
 struct PssrState {
 	std::mutex              m;
@@ -7358,10 +7360,23 @@ bool VerifiedGtaGuideTitle() {
     static const bool matches = [] {
         std::string title, version;
         return Prof().taa_composite_table && Prof().taa_hash == 0xbe611ec637b50b49ull && // GtaTemporal::kTaa
-               Loader::SystemContentParamSfoGetString("TITLE_ID", &title) && title == "PPSA38500" &&
-               Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "01.002.001";
+               Loader::SystemContentParamSfoGetString("TITLE_ID", &title) &&
+               Loader::SystemContentParamSfoGetString("APP_VER", &version) &&
+               Loader::GtaBuild::Find(title, version) != nullptr; // PPSA38500 01.002.001, PPSA01547 01.003.001
     }();
     return matches;
+}
+// The running title is one of loader/gtaBuild.h's executables and the profile was made for that exact one.
+const Loader::GtaBuild::Build* GtaProfileBuild() {
+    static const Loader::GtaBuild::Build* const build = []() -> const Loader::GtaBuild::Build* {
+        std::string title, version;
+        if (!Loader::SystemContentParamSfoGetString("TITLE_ID", &title) ||
+            !Loader::SystemContentParamSfoGetString("APP_VER", &version))
+            return nullptr;
+        const auto* b = Loader::GtaBuild::Find(title, version);
+        return b != nullptr && Prof().sha256 == b->self_sha256 ? b : nullptr;
+    }();
+    return build;
 }
 // GTA VI (PPSA38500 01.002.001): the loader's executor raises the title's render-thread reset
 // (loader/gtaRenderScaleProbe.h); 2560x1440 (Quality) is the cap: the title's own base PS5 size, inside its fixed
@@ -7372,7 +7387,8 @@ uint64_t g_gta_replies_at = 0;
 bool GtaLiveAvailable() {
     using GtaLiveRender::Engine;
     const int e = GtaLiveRender::g.engine.load(std::memory_order_acquire);
-    return VerifiedGtaGuideTitle() && Prof().sha256 == GtaLiveRender::kSelfSha256 &&
+    // The TAA live render's setter hook exists for the original executable only (loader/gtaRenderScaleProbe.h).
+    return VerifiedGtaGuideTitle() && GtaProfileBuild() != nullptr && GtaProfileBuild()->original &&
            GtaLiveRender::g.output_size.load(std::memory_order_acquire)==((3840u<<16u)|2160u) &&
            e != static_cast<int>(Engine::Unavailable) &&
            e != static_cast<int>(Engine::TimedOut) && GtaLiveRender::g.max_h.load() != 0;

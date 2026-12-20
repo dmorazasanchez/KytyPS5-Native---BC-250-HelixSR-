@@ -193,6 +193,12 @@ fi
 if [[ "$mode" == upstream && -z "$content_title" && -n "$game_arg" ]]; then
     content_title="$(python3 -I "$bundle_root/prepare-runtime.py" --title "$game_arg")"
 fi
+# GTA VI titles with the native GTA core and its tested routes: PPSA38500 and PPSA01547 (EU). The exact executables
+# (01.002.001 and 01.003.001) are bound below by their tested profiles and checked again by the core
+# (src/loader/gtaBuild.h). The integrated trainer, Vice Suite, MastaG's flag set and the TAA live render stay with
+# PPSA38500 01.002.001, which they were made on.
+gta_title=0
+case "$content_title" in PPSA38500|PPSA01547) gta_title=1 ;; esac
 # The native preset uses the same packaged per-title environment as kytyps5-run.
 # Import it after the legacy override strip, before explicit per-game settings.
 # Read only the trusted bundle. Never evaluate values as shell commands.
@@ -394,8 +400,8 @@ if [[ "$up_build" == "1" && "$mode" == upstream && -f "$astro_root/astro-manual.
     fi
 fi
 if [[ "$astro_manual" == "0" && "$mode" == "upstream" && -f "$scanner" &&
-      ( -x "$auto_binary" || ( "$content_title" == PPSA38500 && -x "$bundle_root/emulator/kyty_emulator_gta_vi" ) ) &&
-      ( "$up_build" == 1 || "$content_title" == PPSA38500 ) ]]; then
+      ( -x "$auto_binary" || ( "$gta_title" == 1 && -x "$bundle_root/emulator/kyty_emulator_gta_vi" ) ) &&
+      ( "$up_build" == 1 || "$gta_title" == 1 ) ]]; then
     game_arg= prev=
     for a in "$@"; do
         if [[ "$prev" == "--game" ]]; then game_arg="$a"; fi
@@ -434,8 +440,15 @@ title_profiles="$bundle_root/upscalers/title-profiles"
 gta_binary="$bundle_root/emulator/kyty_emulator_gta_vi"
 gta_profile=
 gta_live=0
-if [[ "$mode" == upstream && "$content_title" == PPSA38500 && -x "$gta_binary" && -f "$up_profile" ]]; then
+gta_tested=0   # the tested profile of one of the core's exact GTA VI executables (PSSR route, FG, live PSSR)
+gta_build_id=  # TITLE-VERSION of that executable (render preset generator)
+if [[ "$mode" == upstream && "$gta_title" == 1 && -x "$gta_binary" && -f "$up_profile" ]]; then
     gta_profile="$(python3 -I "$bundle_root/prepare-runtime.py" --gta-profile "$up_profile")" || gta_profile=
+    case "${gta_profile##*/}" in
+        PPSA38500-01.002.001-f32c890c6adf.tested.json) gta_tested=1 gta_build_id=PPSA38500-01.002.001 ;;
+        PPSA01547-01.003.001-c6ffaa504ac5.tested.json) gta_tested=1 gta_build_id=PPSA01547-01.003.001 ;;
+        PPSA38500-01.002.001-4a8b2d1dc72d.tested.json) gta_build_id=PPSA38500-01.002.001 ;;
+    esac
     if [[ -n "$gta_profile" ]] && ! "$gta_binary" --help >/dev/null 2>&1; then
         echo '[Kyty launcher] This host cannot run the CachyOS PPSA38500 backend. Using the standard backend.' >&2
         gta_profile=
@@ -460,7 +473,7 @@ if [[ "$mode" == upstream && "$content_title" == PPSA38500 && -x "$gta_binary" &
             gta_out_h="${up_output:-2160}"
             gta_use_jitter=0
             case "${gta_profile##*/}" in
-                PPSA38500-01.002.001-f32c890c6adf.tested.json|PPSA38500-01.002.001-4a8b2d1dc72d.tested.json)
+                PPSA38500-01.002.001-f32c890c6adf.tested.json|PPSA38500-01.002.001-4a8b2d1dc72d.tested.json|PPSA01547-01.003.001-c6ffaa504ac5.tested.json)
                     if [[ "$jitter32" != 0 ]]; then
                         patch_path= prev_arg=
                         for arg in "$@"; do
@@ -482,13 +495,13 @@ PYJITTER
                     fi ;;
             esac
             gta_gen="$title_profiles/gta-render-preset.py"
-            gta_plan="$(dirname -- "$gta_profile")/PPSA38500-render-${up_preset}-${gta_out_h}p${gta_use_jitter:+-j${gta_use_jitter}}.json"
-            if [[ -f "$gta_gen" ]] && gta_sizes="$(python3 -I "$gta_gen" "$up_preset" "$gta_out_h" "$gta_plan" $([[ "$gta_use_jitter" == 1 ]] && echo --jitter32))"; then
+            gta_plan="$(dirname -- "$gta_profile")/${gta_build_id%%-*}-render-${up_preset}-${gta_out_h}p${gta_use_jitter:+-j${gta_use_jitter}}.json"
+            if [[ -f "$gta_gen" && -n "$gta_build_id" ]] && gta_sizes="$(python3 -I "$gta_gen" "$up_preset" "$gta_out_h" "$gta_plan" --build "$gta_build_id" $([[ "$gta_use_jitter" == 1 ]] && echo --jitter32))"; then
                 export KYTY_RENDER_PRESET_PATCH="$gta_plan"
                 gta_render_wh="${gta_sizes%% *}"
                 gta_out_wh="${gta_sizes#* }"
                 echo "[Kyty launcher] PPSA38500: $up_preset renders at $gta_render_wh -> HLX $gta_out_wh." >&2
-            else
+            elif [[ "$gta_build_id" == PPSA38500-01.002.001 ]]; then
                 case "$up_preset" in
                     performance|balanced|quality) ;;
                     ultra_performance) up_preset=performance ;;
@@ -559,7 +572,7 @@ PYJITTER
         # The title's live resize executor is 4K-only. FG can switch independently on a fixed lower HLX output.
         if [[ "$gta_live_requested" == 1 && "$up_kind" == hlx_* && "$fg_mode" == off &&
               "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
-              "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json &&
+              "$gta_tested" == 1 &&
               "${up_output:-2160}" != 1800 ]]; then
             export KYTY_FRAMEGEN_LIVE=1
             case "${up_output:-2160}/$gta_fg_lines" in
@@ -598,13 +611,14 @@ PYJITTER
         # the running session without modifying saved launcher defaults.
         gta_inputs="${candidate_overrides[KYTY_NATIVE_PSSR]:-auto}"
         if [[ "$gta_inputs" == auto || "$gta_inputs" == hlx-hdr ]]; then
-            if [[ "$up_kind" == hlx_dlss_e && "$up_preset" == performance && -z "$up_output" &&
+            # Only an executable the core's exact-build table knows (gtaBuild.h, bound through its tested profile): on any
+            # other one the core's install gate refuses and stops the launch.
+            if [[ "$gta_tested" == 1 && "$up_kind" == hlx_dlss_e && "$up_preset" == performance && -z "$up_output" &&
                   "${KYTY_DIRECT_MEMORY_MB:-}" == 12800 && "$fg_mode" == off && ( "$up_fg" == off || "$up_fg" == fsr3 ) &&
                   "${candidate_overrides[KYTY_GTA_TEMPORAL]:-0}" != 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
                 # Live PSSR graphics changes use PssrLive (KYTY_PSSR_LIVE=1), never TAA live render (KYTY_GTA_LIVE_RENDER).
                 pssr_live=0
-                if [[ "$gta_live_requested" == 1 && "$runtime_backend" == dmoraza &&
-                      "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json ]]; then
+                if [[ "$gta_live_requested" == 1 && "$runtime_backend" == dmoraza && "$gta_tested" == 1 ]]; then
                     pssr_live=1
                 fi
                 gta_live=0 gta_pssr=1
@@ -1135,7 +1149,9 @@ if [[ "$runtime_backend" != dmoraza || "$runtime_preset" != dmoraza || ( -n "$ru
         [[ -n "$KYTYPS5_RUNTIME_OVERRIDES" ]] || export KYTYPS5_RUNTIME_OVERRIDES='{}'
         tested_runtime=
         if [[ "$selected" == "$gta_binary" && -n "$gta_profile" ]]; then tested_runtime=tested-gta; fi
-        resolved="$(python3 -I "$bundle_root/runtime-implementation.py" "$runtime_backend" "$runtime_preset" "$content_title" "${selected##*/}" "$tested_runtime")" || exit $?
+        tuning_title="$content_title"
+        if [[ "$gta_title" == 1 ]]; then tuning_title=PPSA38500; fi # both regions take GTA VI's measured tuning rows
+        resolved="$(python3 -I "$bundle_root/runtime-implementation.py" "$runtime_backend" "$runtime_preset" "$tuning_title" "${selected##*/}" "$tested_runtime")" || exit $?
         while IFS= read -r setting; do
             [[ -z "$setting" ]] || export "$setting"
         done <<< "$resolved"
@@ -1251,7 +1267,7 @@ elif [[ "${KYTY_PRESENT_DCC_IMPORT:-0}" == [12] || "${KYTY_PRESENT_DCC_COMPARE:-
     export RADV_BC250_KYTY_DCC_IMPORT="${RADV_BC250_KYTY_DCC_IMPORT:-1}"
 fi
 # Direct --runtime launches can omit the launcher's per-game mode.
-if [[ "$content_title" == PPSA38500 && -n "$archive_game" && ( "$selected" == "$gta_binary" || "$selected" == "$upstream" ) ]]; then
+if [[ "$gta_title" == 1 && -n "$archive_game" && ( "$selected" == "$gta_binary" || "$selected" == "$upstream" ) ]]; then
     has_present=0
     for arg in "$@"; do
         case "$arg" in --present-mode|--present-mode=*) has_present=1 ;; esac

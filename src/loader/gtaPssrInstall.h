@@ -23,9 +23,9 @@ extern "C" {
 
 namespace Loader::GtaPssr {
 
-inline bool ExactSelf(const Program& p) {
+inline bool ExactSelf(const Program& p, const GtaBuild::Build& b) {
 	Common::File f(p.file_name, Common::File::Mode::Read);
-	if (f.IsInvalid() || f.Size() != 195555354) return false;
+	if (f.IsInvalid() || f.Size() != b.self_size) return false;
 	std::unique_ptr<AVSHA, decltype(&av_free)> hash(av_sha_alloc(), &av_free);
 	if (!hash || av_sha_init(hash.get(), 256) != 0) return false;
 	std::vector<uint8_t> buf(1u << 20);
@@ -41,20 +41,20 @@ inline bool ExactSelf(const Program& p) {
 	char hex[65];
 	for (unsigned i = 0; i < 32; ++i)
 		std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
-	return !std::strcmp(hex, GtaLiveRender::kSelfSha256);
+	return !std::strcmp(hex, b.self_sha256);
 }
 
-inline Renderer ReadRenderer(uintptr_t base) {
+inline Renderer ReadRenderer(uintptr_t base, const GtaBuild::Build& b) {
 	auto u32 = [base](uintptr_t off) {
 		return __atomic_load_n(reinterpret_cast<const uint32_t*>(base + off), __ATOMIC_RELAXED);
 	};
-	return {u32(kSoc) & 255, u32(0xb3d212c), u32(0xb3d2130), u32(0xd6fabb0), u32(0xd6fabb4),
-	        u32(0xd6ff360),  u32(0xd6ff364), u32(0xc042d18), u32(0xcd74850), u32(kPool)};
+	return {u32(b.soc) & 255,    u32(b.support),   u32(b.mode),      u32(b.render),    u32(b.render + 4),
+	        u32(b.post),         u32(b.post + 4),  u32(b.display_w), u32(b.display_h), u32(b.pool)};
 }
 
 inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 	namespace Mem    = Libs::LibKernel::Memory;
-	const auto state = ReadRenderer(active.load()->base);
+	const auto state = ReadRenderer(active.load()->base, *g_build);
 	const auto stats = Mem::GetDebugStats();
 	const auto used  = stats.direct_allocated + stats.automatic_allocated + stats.pooled_allocated;
 	bool       ok    = !state.soc && stats.direct_total == kBudget && used <= kBudget;
@@ -139,45 +139,47 @@ inline bool Install(Program* p) {
 	const bool  framegen = eq("KYTY_FRAMEGEN", "off") ||
 	                      (native && eq("KYTY_FRAMEGEN", "fsr3") && eq("KYTY_PSSR_FRAMEGEN", "1"));
 	std::string title, version;
+	const GtaBuild::Build* build = nullptr;
 	if ((!capture && !native) || Enabled() || !p || !p->elf || p->elf->IsShared() ||
-	    p->file_name.filename() != "eboot.bin" || p->mapped_size < 0xe7c54e8 ||
-	    SystemContentIsTrinityMode() || !SystemContentParamSfoGetString("TITLE_ID", &title) ||
-	    title != "PPSA38500" || !SystemContentParamSfoGetString("APP_VER", &version) ||
-	    version != "01.002.001" || !eq("KYTY_UPSCALE_PRESET", "performance") ||
+	    p->file_name.filename() != "eboot.bin" || SystemContentIsTrinityMode() ||
+	    !SystemContentParamSfoGetString("TITLE_ID", &title) || !SystemContentParamSfoGetString("APP_VER", &version) ||
+	    (build = GtaBuild::Find(title, version)) == nullptr || p->mapped_size < build->mapped_min ||
+	    !eq("KYTY_UPSCALE_PRESET", "performance") ||
 	    !framegen || std::getenv("KYTY_UPSCALE_OUTPUT") ||
 	    eq("KYTY_GTA_LIVE_RENDER", "1") ||
-	    Libs::LibKernel::Memory::KernelGetDirectMemorySize() != kBudget || !ExactSelf(*p))
+	    Libs::LibKernel::Memory::KernelGetDirectMemorySize() != kBudget || !ExactSelf(*p, *build))
 		return false;
 
 	const auto base = p->base_vaddr;
 	auto*      text = reinterpret_cast<uint8_t*>(base);
-	for (auto off: kChecks)
-		if (!Matches(text + off, off)) return false;
+	for (auto off: build->checks)
+		if (!Matches(text + off, off, build->soc)) return false;
 	// Compare each affected loaded range with the file-backed code before any
 	// writes. Reject conflicting graphics mods, including a changed pool.
 	const auto* ph = p->elf->GetPhdr();
 	if (!ph || ph->p_type != PT_LOAD || ph->p_vaddr || !(ph->p_flags & PF_X) ||
-	    ph->p_filesz != 0x8f692dc)
+	    ph->p_filesz != build->text_filesz)
 		return false;
-	for (auto off: {kSize, 0x62e6c07u, 0x62e6c18u, 0x62e6c22u, 0x62e6a16u, 0x3e0fb69u, 0x8530d97u, 0x64b13a0u}) {
+	for (auto off: build->intact) {
 		uint8_t original[18];
 		p->elf->LoadSegment(reinterpret_cast<uint64_t>(original), ph->p_offset + off,
 		                    sizeof(original));
 		if (std::memcmp(text + off, original, sizeof(original))) return false;
 	}
 	// Installation precedes guest execution. Abort launch on any failed flush.
-	for (auto off: kChecks) {
+	for (auto off: build->checks) {
 		text[off + 6] = 0;
 		if (!Common::VirtualMemory::FlushInstructionCache(base + off, 7)) return false;
 	}
 	const auto size_load = ScaleLoad();
 	const auto bytes = live ? size_load.size() : kPin.size();
-	std::memcpy(text + kSize, live ? size_load.data() : kPin.data(), bytes);
-	if (!Common::VirtualMemory::FlushInstructionCache(base + kSize, bytes)) return false;
+	std::memcpy(text + build->size, live ? size_load.data() : kPin.data(), bytes);
+	if (!Common::VirtualMemory::FlushInstructionCache(base + build->size, bytes)) return false;
 	static const Session session {base, live, CheckStage};
+	g_build = build;
 	active.store(&session, std::memory_order_release);
-	std::fprintf(stderr, "[pssr-base] exact SELF %s, %zu reconstruction sites, %s\n",
-	             GtaLiveRender::kSelfSha256, kChecks.size(),
+	std::fprintf(stderr, "[pssr-base] %s %s exact SELF %s, %zu reconstruction sites, %s\n", build->title, build->version,
+	             build->self_sha256, build->checks.size(),
 	             native ? (dlss ? "HLX HDR (hlx_dlss_e)" : "HLX HDR (hlx_fsr4)") : "capture only");
 	return true;
 }

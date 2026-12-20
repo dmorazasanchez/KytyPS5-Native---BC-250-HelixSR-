@@ -219,18 +219,26 @@ def import_hlx_fsr4(archive):
                     print(f'HLX FSR 4 Full not imported ({error}); HLX FSR 4 stays the FSR 4 choice.')
         print(f'Imported HLX FSR 4 into {up}')
 
+# GTA VI executables with a pre-calibrated profile (title, version) -> SHA-256s; the emulator's own exact-build table is
+# src/loader/gtaBuild.h. PPSA01547 01.003.001 (EU): same TAA shader and bindings, profile re-keyed (Dec 20).
+GTA_TESTED = {
+    ('PPSA38500', '01.002.001'): ('4a8b2d1dc72d7f8320b98a61293cd9a0aad3a99d61b375e4a99e436afc13f3b1',
+                                  'f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772'),
+    ('PPSA01547', '01.003.001'): ('c6ffaa504ac5e046492fbe6d377453d26c5894fefafe715b6daceeac55a8f910',),
+}
+
+
 def gta_profile(scan):
-    """Bind the pre-calibrated PPSA38500 profile to the scanned executable."""
+    """Bind the pre-calibrated GTA VI profile to the scanned executable."""
     profiles = bundle / 'upscalers' / 'title-profiles'
     try:
         scan = Path(scan)
         actual = json.loads(scan.read_text())['game']
-        if actual['title_id'] != 'PPSA38500' or actual['version'] != '01.002.001':
-            return
+        key = (actual['title_id'], actual['version'])
         sha = actual['sha256']
-        if sha not in ('4a8b2d1dc72d7f8320b98a61293cd9a0aad3a99d61b375e4a99e436afc13f3b1', 'f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772'):
+        if sha not in GTA_TESTED.get(key, ()):
             return
-        name = 'PPSA38500-01.002.001-' + sha[:12]
+        name = f'{key[0]}-{key[1]}-' + sha[:12]
         template = profiles / (name + '.json')
         expected = json.loads(template.read_text())['game']
         if any(actual[key] != expected[key] for key in ('title_id', 'version', 'sha256')):
