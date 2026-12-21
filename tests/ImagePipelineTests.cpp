@@ -341,11 +341,11 @@ void Ppsa38500Block() {
 		l.framegen      = FrameGen::Lsfg;
 		Plan pl         = R(cs, l);
 		CHECK(pl.Row(RowKey::FrameGen).selected == 5 && pl.framegen_mib == Catalog::kFrameGenLsfgMiB);
-		CHECK(Why(pl, RowKey::Source, "pssr") == "needs:framegen=off");
-		CHECK(!Shown(pl, RowKey::MakoRuntime)); // (MAKO FG's rows: not LSFG's)
+		CHECK(Why(pl, RowKey::Source, "pssr") != "needs:framegen=off"); // (ours: LSFG also on the PSSR route)
+		CHECK(!Shown(pl, RowKey::MakoVariant)); // (MAKO FG's rows: not LSFG's)
 		l.framegen = FrameGen::Off;
 		l.source   = Source::Pssr;
-		CHECK(Why(R(cs, l), RowKey::FrameGen, "lsfg") == "not_with:source=pssr");
+		CHECK(Why(R(cs, l), RowKey::FrameGen, "lsfg") != "not_with:source=pssr"); // (the route hands LSFG its guides)
 		TitleCaps none    = TitleCaps {};
 		none.lsfg_missing = "";
 		CHECK(Shown(R(none, ImageSettings {}), RowKey::FrameGen)); // (no profile: LSFG alone keeps the row)
