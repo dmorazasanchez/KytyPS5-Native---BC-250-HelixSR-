@@ -1205,7 +1205,7 @@ void DrawGameMenu(vk::Extent2D extent) {
         if (!message.empty())
             ImGui::TextWrapped("%s", message.c_str());
         else
-            ImGui::TextWrapped("LIVE: safe one-byte patch only. Code hooks require game restart.");
+            ImGui::TextWrapped("LIVE: applies immediately (guest threads paused safely). RESTART: boot-only patches.");
         ImGui::PopFont();
 	} else {
 		ImGui::TextUnformatted("Exit the game?");

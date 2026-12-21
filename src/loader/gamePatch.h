@@ -19,7 +19,7 @@ struct CheatInfo {
     std::string name;
     bool enabled = false;       // desired selection, also saved for next launch
     bool applied = false;       // currently active in the running game
-    bool live = false;          // verified one-byte reversible patch
+    bool live = false;          // verified reversible live patch
 };
 struct CheatToggleResult {
     bool ok = false;
@@ -41,6 +41,7 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
            const std::vector<Program*>& programs);
 bool ApplyPending(Program* program);
 void Clear();
+void RunSmokeTestOnFlip(uint64_t flip);
 
 } // namespace GamePatch
 

@@ -4,6 +4,7 @@
 #include "common/stringUtils.h"
 #include "common/virtualMemory.h"
 #include "kernel/memory.h"
+#include "kernel/pthread.h"
 #include "loader/elf.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
@@ -13,11 +14,13 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <mutex>
 #include <system_error>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -52,11 +55,15 @@ struct CheatRecord {
     std::string app_ver;
     std::vector<std::string> conflicts;
 };
+struct LiveWrite {
+	uint64_t             target = 0;
+	std::vector<uint8_t> off;
+	std::vector<uint8_t> on;
+	bool                 is_cave = false; // IsZero(off): written on enable, kept intact on disable
+};
 struct LiveCheat {
     CheatInfo info;
-    uint64_t target = 0;
-    uint8_t original = 0;
-    uint8_t modified = 0;
+    std::vector<LiveWrite> writes;
     std::vector<std::string> conflicts;
 };
 struct Plan {
@@ -762,12 +769,20 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 	return true;
 }
 
+bool IsBootOnlyCheatName(const std::string& name) {
+	std::string lower = name;
+	for (auto& ch: lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+	return lower == "1080p" || lower == "720p" || lower == "skip intro logos" ||
+	       lower.starts_with("base renderer mode");
+}
+
 // Called only after the loader has matched and translated the current module.
-// Runtime toggling is restricted to exactly one changed instruction byte,
-// with all other bytes checked and the module mapping verified.
+// Multi-byte, multi-write, and code-cave cheats are toggled safely under guest-thread quiescing
+// with RIP checks; boot-only cheats stay restart-only.
 void PublishCheats(const Plan& plan, const Program* program, uint64_t source_base) {
     std::vector<LiveCheat> items;
     std::vector<AppliedRange> ranges;
+    size_t live_count = 0;
     for (const auto& entry : plan.cheats) {
         LiveCheat c;
         c.info.name = entry.name;
@@ -785,44 +800,111 @@ void PublishCheats(const Plan& plan, const Program* program, uint64_t source_bas
                 }
             }
         }
-        bool shares_write = false;
-        for (const auto& w: entry.writes) for (const auto& other: plan.cheats) {
-            if (&other == &entry) continue;
-            for (const auto& ow: other.writes) {
-                if (w.pattern.empty() && ow.pattern.empty() &&
-                    w.source_address < ow.source_address + ow.on.size() &&
-                    ow.source_address < w.source_address + w.on.size()) shares_write = true;
-            }
-        }
-        if (program && !entry.suppressed && !plan.restart_only && !shares_write && entry.writes.size() == 1) {
-            const auto& w = entry.writes.front();
-            uint64_t target = 0;
-            Translate(*program, source_base, w.source_address, &target);
-            if (IsInsideProgram(*program, target, w.off.size())) {
-                size_t changed = w.off.size();
-                for (size_t k = 0; k < w.off.size(); ++k) {
-                    if (w.off[k] != w.on[k]) {
-                        if (changed != w.off.size()) { changed = w.off.size(); break; }
-                        changed = k;
+        if (program != nullptr && !entry.writes.empty() && !entry.suppressed &&
+            !plan.restart_only && !IsBootOnlyCheatName(entry.name)) {
+            bool all_ok = true;
+            std::vector<LiveWrite> lws;
+            lws.reserve(entry.writes.size());
+            const bool need_reloc = plan.relocate_console_immediates &&
+                                    Common::EqualNoCase(program->file_name.filename().string(), plan.process) &&
+                                    program->base_vaddr != kConsoleBase;
+            for (const auto& w : entry.writes) {
+                if (!w.pattern.empty() || w.on.empty() || w.on.size() != w.off.size()) {
+                    all_ok = false;
+                    break;
+                }
+                uint64_t target = 0;
+                Translate(*program, source_base, w.source_address, &target);
+                if (!IsInsideProgram(*program, target, w.off.size())) {
+                    all_ok = false;
+                    break;
+                }
+                LiveWrite lw;
+                lw.target  = target;
+                lw.off     = w.off;
+                lw.on      = w.on;
+                lw.is_cave = IsZero(w.off);
+                if (need_reloc) {
+                    Moved moved;
+                    MoveConsoleAddresses(&lw.on, *program, &moved);
+                    if (moved.left != 0) {
+                        all_ok = false;
+                        break;
                     }
                 }
-                if (changed < w.off.size() &&
-                    std::memcmp(reinterpret_cast<const void*>(target),
-                                entry.enabled ? w.on.data() : w.off.data(),
-                                w.off.size()) == 0) {
-                    c.info.live = true;
-                    c.target = target + changed;
-                    c.original = w.off[changed];
-                    c.modified = w.on[changed];
+                const auto* cur = reinterpret_cast<const void*>(lw.target);
+                const bool matches_on  = std::memcmp(cur, lw.on.data(), lw.on.size()) == 0;
+                const bool matches_off = std::memcmp(cur, lw.off.data(), lw.off.size()) == 0;
+                bool overlapped_by_enabled = false;
+                if (!entry.enabled && !matches_off) {
+                    for (const auto& other : plan.cheats) {
+                        if (&other == &entry || !other.enabled || other.suppressed) continue;
+                        for (const auto& ow : other.writes) {
+                            if (!ow.pattern.empty() || ow.on.empty()) continue;
+                            uint64_t otarget = 0;
+                            Translate(*program, source_base, ow.source_address, &otarget);
+                            if (lw.target < otarget + ow.on.size() && otarget < lw.target + lw.on.size()) {
+                                overlapped_by_enabled = true;
+                                break;
+                            }
+                        }
+                        if (overlapped_by_enabled) break;
+                    }
                 }
+                const bool valid_state = entry.enabled ? matches_on
+                                       : (overlapped_by_enabled || (lw.is_cave ? (matches_off || matches_on) : matches_off));
+                if (!valid_state) {
+                    all_ok = false;
+                    break;
+                }
+                lws.push_back(std::move(lw));
+            }
+            if (all_ok && !lws.empty()) {
+                c.info.live = true;
+                c.writes    = std::move(lws);
+                ++live_count;
             }
         }
         items.push_back(std::move(c));
     }
-    std::scoped_lock lock(g_live_mutex);
-    g_live_cheats = std::move(items);
-    g_applied_ranges = std::move(ranges);
-    g_live_status = program ? "Matched game; code-hook changes require a restart" : "Cheat plan loaded; waiting for a matching game module";
+    // Auto-populate mutual-exclusion conflicts for overlapping non-identical writes.
+    // Identical shared writes (e.g. No Bloom + No lens flare at 0x97323f) are ref-counted, not conflicts.
+    auto add_conflict = [](std::vector<std::string>& list, const std::string& name) {
+        if (std::find(list.begin(), list.end(), name) == list.end()) {
+            list.push_back(name);
+        }
+    };
+    for (size_t i = 0; i < items.size(); ++i) {
+        for (size_t j = i + 1; j < items.size(); ++j) {
+            bool conflict = false;
+            for (const auto& wa : items[i].writes) {
+                for (const auto& wb : items[j].writes) {
+                    if (wa.target < wb.target + wb.on.size() && wb.target < wa.target + wa.on.size()) {
+                        if (wa.target == wb.target && wa.on == wb.on && wa.off == wb.off) {
+                            continue; // identical shared write
+                        }
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (conflict) break;
+            }
+            if (conflict) {
+                add_conflict(items[i].conflicts, items[j].info.name);
+                add_conflict(items[j].conflicts, items[i].info.name);
+            }
+        }
+    }
+    const size_t total_count = items.size();
+    {
+        std::scoped_lock lock(g_live_mutex);
+        g_live_cheats = std::move(items);
+        g_applied_ranges = std::move(ranges);
+        g_live_status = program ? "Matched game; LIVE cheats apply immediately" : "Cheat plan loaded; waiting for a matching game module";
+    }
+    ::printf("[GamePatch] Published %zu cheats (%zu live, %zu restart-only)\n",
+             total_count, live_count, total_count - live_count);
+    ::fflush(stdout);
 }
 
 bool SaveSelection(size_t index, bool enabled, std::string* error) {
@@ -918,35 +1000,148 @@ CheatToggleResult ToggleCheat(size_t index) {
             return {false, false, "Disable conflicting patch first: " + other.info.name};
         }
     }
-    bool changed_live = false;
-    if (c.info.live) {
-        // x86 instruction-byte replacement is atomic. Reject unexpected
-        // bytes; never rewrite a live multi-byte jump or release its code cave.
-        auto& byte = *reinterpret_cast<uint8_t*>(c.target);
-        std::atomic_ref<uint8_t> atomic_byte(byte);
-        uint8_t expected = c.info.applied ? c.modified : c.original;
-        const uint8_t desired = next ? c.modified : c.original;
-        if (!atomic_byte.compare_exchange_strong(expected, desired,
-                    std::memory_order_seq_cst)) {
-            return {false, false, "Guest code changed; refusing an unsafe live write"};
+    struct PatchOp {
+        uint64_t             target = 0;
+        std::vector<uint8_t> expected;
+        std::vector<uint8_t> desired;
+        bool                 is_cave = false;
+    };
+    auto owned_by_other_applied = [&](const LiveWrite& lw) {
+        for (size_t j = 0; j < g_live_cheats.size(); ++j) {
+            if (j == index || !g_live_cheats[j].info.applied) continue;
+            for (const auto& ow : g_live_cheats[j].writes) {
+                if (ow.target == lw.target && ow.on == lw.on && ow.off == lw.off) {
+                    return true;
+                }
+            }
         }
-        if (!Common::VirtualMemory::FlushInstructionCache(c.target, 1)) {
-            uint8_t rollback = desired;
-            (void)atomic_byte.compare_exchange_strong(rollback,
-                 c.info.applied ? c.modified : c.original);
-            return {false, false, "Instruction-cache refresh failed"};
+        return false;
+    };
+    auto apply_ops = [&](const std::vector<PatchOp>& ops, const std::vector<LiveWrite>* extra_cave_rip_checks,
+                         std::string* err, size_t* out_quiesced, int* out_attempts) -> bool {
+        if (ops.empty()) return true;
+        // Single-byte non-cave fast path: atomic CAS without pausing threads.
+        if (ops.size() == 1 && ops[0].desired.size() == 1 && !ops[0].is_cave) {
+            auto& byte = *reinterpret_cast<uint8_t*>(ops[0].target);
+            std::atomic_ref<uint8_t> atomic_byte(byte);
+            uint8_t expected = ops[0].expected[0];
+            const uint8_t desired = ops[0].desired[0];
+            if (!atomic_byte.compare_exchange_strong(expected, desired, std::memory_order_seq_cst)) {
+                if (err) *err = "Guest code changed; refusing an unsafe live write";
+                return false;
+            }
+            if (!Common::VirtualMemory::FlushInstructionCache(ops[0].target, 1)) {
+                uint8_t rollback = desired;
+                (void)atomic_byte.compare_exchange_strong(rollback, ops[0].expected[0]);
+                if (err) *err = "Instruction-cache refresh failed";
+                return false;
+            }
+            if (out_quiesced) *out_quiesced = 0;
+            if (out_attempts) *out_attempts = 1;
+            return true;
+        }
+        constexpr int kMaxAttempts = 5;
+        for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            if (out_attempts) *out_attempts = attempt;
+            bool   rip_conflict   = false;
+            bool   byte_mismatch  = false;
+            size_t quiesced_count = 0;
+            const bool ok = Libs::LibKernel::WithGuestThreadsQuiesced(
+                [&](const uint64_t* rips, size_t rip_count) -> bool {
+                    quiesced_count = rip_count;
+                    auto rip_in_range = [&](uint64_t target, size_t size) {
+                        const uint64_t lo = target >= 16 ? target - 16 : 0;
+                        const uint64_t hi = target + size + 16;
+                        for (size_t i = 0; i < rip_count; ++i) {
+                            if (rips[i] >= lo && rips[i] < hi) return true;
+                        }
+                        return false;
+                    };
+                    for (const auto& op : ops) {
+                        if (rip_in_range(op.target, op.desired.size())) {
+                            rip_conflict = true;
+                            return false;
+                        }
+                    }
+                    if (extra_cave_rip_checks != nullptr) {
+                        for (const auto& lw : *extra_cave_rip_checks) {
+                            if (lw.is_cave && rip_in_range(lw.target, lw.on.size())) {
+                                rip_conflict = true;
+                                return false;
+                            }
+                        }
+                    }
+                    for (const auto& op : ops) {
+                        if (op.is_cave) continue;
+                        if (std::memcmp(reinterpret_cast<const void*>(op.target), op.expected.data(), op.expected.size()) != 0) {
+                            byte_mismatch = true;
+                            return false;
+                        }
+                    }
+                    for (const auto& op : ops) {
+                        std::memcpy(reinterpret_cast<void*>(op.target), op.desired.data(), op.desired.size());
+                        (void)Common::VirtualMemory::FlushInstructionCache(op.target, op.desired.size());
+                    }
+                    return true;
+                });
+            if (ok) {
+                if (out_quiesced) *out_quiesced = quiesced_count;
+                return true;
+            }
+            if (byte_mismatch) {
+                if (err) *err = "Guest code changed; refusing an unsafe live write";
+                return false;
+            }
+            if (err) *err = rip_conflict ? "Guest thread executing patched code; retry" : "Failed to pause guest threads safely";
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    bool changed_live = false;
+    std::vector<PatchOp> applied_ops;
+    if (c.info.live) {
+        if (next) {
+            // Enable: caves FIRST, then hooks (skipping identical writes owned by another active cheat).
+            for (const auto& lw : c.writes) {
+                if (lw.is_cave && !owned_by_other_applied(lw)) {
+                    applied_ops.push_back({lw.target, lw.off, lw.on, true});
+                }
+            }
+            for (const auto& lw : c.writes) {
+                if (!lw.is_cave && !owned_by_other_applied(lw)) {
+                    applied_ops.push_back({lw.target, lw.off, lw.on, false});
+                }
+            }
+        } else {
+            // Disable: hooks ONLY (keep cave payloads intact so no returning thread faults).
+            for (const auto& lw : c.writes) {
+                if (!lw.is_cave && !owned_by_other_applied(lw)) {
+                    applied_ops.push_back({lw.target, lw.on, lw.off, false});
+                }
+            }
+        }
+        std::string apply_err;
+        size_t      quiesced = 0;
+        int         attempts = 0;
+        if (!apply_ops(applied_ops, next ? nullptr : &c.writes, &apply_err, &quiesced, &attempts)) {
+            return {false, false, apply_err.empty() ? "Failed to apply live patch" : apply_err};
         }
         changed_live = true;
+        ::printf("[GamePatch] live toggle '%s' -> %s (ops=%zu, quiesced=%zu, attempts=%d)\n",
+                 c.info.name.c_str(), next ? "ON" : "OFF", applied_ops.size(), quiesced, attempts);
+        ::fflush(stdout);
     }
     std::string error;
     if (!SaveSelection(index, next, &error)) {
         if (changed_live) {
-            auto& byte = *reinterpret_cast<uint8_t*>(c.target);
-            std::atomic_ref<uint8_t> atomic_byte(byte);
-            uint8_t rollback = next ? c.modified : c.original;
-            (void)atomic_byte.compare_exchange_strong(rollback,
-                c.info.applied ? c.modified : c.original);
-            (void)Common::VirtualMemory::FlushInstructionCache(c.target, 1);
+            std::vector<PatchOp> rollback_ops;
+            for (auto it = applied_ops.rbegin(); it != applied_ops.rend(); ++it) {
+                if (it->is_cave) continue;
+                rollback_ops.push_back({it->target, it->desired, it->expected, false});
+            }
+            std::string rb_err;
+            (void)apply_ops(rollback_ops, nullptr, &rb_err, nullptr, nullptr);
         }
         return {false, false, error};
     }
@@ -954,8 +1149,65 @@ CheatToggleResult ToggleCheat(size_t index) {
     if (changed_live) c.info.applied = next;
     g_live_status = changed_live ?
         "Applied immediately. Selection saved for next launch." :
-        "Saved. Restart the game to apply this code-hook change.";
+        "Saved. Restart the game to apply this boot-only change.";
     return {true, changed_live, g_live_status};
+}
+
+void RunSmokeTestOnFlip(uint64_t flip) {
+    static const bool kEnabled = [] {
+        const char* v = std::getenv("KYTY_CHEAT_SMOKE_TEST");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!kEnabled) return;
+    static std::atomic<bool> s_done {false};
+    if (s_done.load(std::memory_order_acquire)) return;
+    static std::mutex s_smoke_mutex;
+    static int s_stage = 0;
+    static std::vector<size_t> s_indices;
+    static size_t s_tested_ok = 0;
+    static size_t s_live_count = 0;
+    static size_t s_total_count = 0;
+    std::scoped_lock lock(s_smoke_mutex);
+    if (s_done.load(std::memory_order_relaxed)) return;
+    if (s_stage == 0 && flip >= 260) {
+        const auto cheats = ListCheats();
+        s_total_count = cheats.size();
+        for (const auto& ch : cheats) {
+            if (ch.live) ++s_live_count;
+        }
+        const char* targets[] = {"Freecam", "Freeze Time", "Infinite Ammo", "No Money Confiscation"};
+        for (const char* name : targets) {
+            for (size_t i = 0; i < cheats.size(); ++i) {
+                if (cheats[i].name == name && cheats[i].live && !cheats[i].enabled) {
+                    const auto res = ToggleCheat(i);
+                    ::printf("[game-patch-smoke] enable '%s' ok=%d live=%d msg=%s\n",
+                             name, res.ok ? 1 : 0, res.live ? 1 : 0, res.message.c_str());
+                    ::fflush(stdout);
+                    if (res.ok && res.live) {
+                        s_indices.push_back(i);
+                        ++s_tested_ok;
+                    }
+                    break;
+                }
+            }
+        }
+        s_stage = 1;
+    } else if (s_stage == 1 && flip >= 280) {
+        size_t restored_ok = 0;
+        for (const size_t idx : s_indices) {
+            const auto res = ToggleCheat(idx);
+            ::printf("[game-patch-smoke] disable idx=%zu ok=%d live=%d msg=%s\n",
+                     idx, res.ok ? 1 : 0, res.live ? 1 : 0, res.message.c_str());
+            ::fflush(stdout);
+            if (res.ok && res.live) ++restored_ok;
+        }
+        const bool all_ok = (!s_indices.empty() && s_tested_ok == s_indices.size() && restored_ok == s_indices.size());
+        ::printf("[game-patch-smoke] live_cheats=%zu/%zu tested=%zu/%zu restored=%zu/%zu ok=%d\n",
+                 s_live_count, s_total_count, s_tested_ok, s_indices.size(), restored_ok, s_indices.size(), all_ok ? 1 : 0);
+        ::fflush(stdout);
+        s_stage = 2;
+        s_done.store(true, std::memory_order_release);
+    }
 }
 
 bool Apply(const std::filesystem::path& plan_path, Program* main_program,

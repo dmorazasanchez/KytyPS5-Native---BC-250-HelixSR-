@@ -2725,8 +2725,9 @@ void OnFrameBoundary() {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
 	GtaRenderScaleProbe::OnFlip();
 #endif
-	if (!g_active.load(std::memory_order_relaxed)) return;
 	const uint64_t flip = g_flips.fetch_add(1, std::memory_order_relaxed) + 1;
+	GamePatch::RunSmokeTestOnFlip(flip);
+	if (!g_active.load(std::memory_order_relaxed)) return;
 	if (!g_needs_work.load(std::memory_order_acquire)) return;
 
 	std::scoped_lock lock(g_mutex);
