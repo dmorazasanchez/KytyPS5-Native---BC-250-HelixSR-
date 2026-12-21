@@ -734,6 +734,7 @@ uint64_t SettingsStructPtr(const EngineState& s) {
 	return inner;
 }
 
+constexpr uint64_t kOffSharpenStrength  = 0xaac; // inner + 0x808 + 0x2a4
 constexpr uint64_t kOffGiQuality        = 0xc6c;
 constexpr uint64_t kOffHairQuality      = 0xc74;
 constexpr uint64_t kOffLightingQuality  = 0xc78;
@@ -741,6 +742,7 @@ constexpr uint64_t kOffDsssQuality      = 0xcd0;
 constexpr uint64_t kOffFurDisplayQual   = 0xcd8;
 constexpr uint64_t kOffRtDirShadows     = 0xd4c;
 constexpr uint64_t kOffRtLocShadows     = 0xd50;
+constexpr uint64_t kOffSharpenEnabled   = 0xd74; // inner + 0x808 + 0x410 + 0x15c
 constexpr uint64_t kOffWaterLighting    = 0xdb0;
 constexpr uint64_t kOffWaterReflResX    = 0xdb4;
 constexpr uint64_t kOffWaterTess        = 0xdd0;
@@ -1025,7 +1027,7 @@ void BuildCatalog(EngineState& s) {
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
 	     mbs_watched, {"No Motion Blur"}});
 	add({"sharpen_enabled", "Post-Processing", "In-Game Sharpening",
-	     "Runtime post-process sharpening toggle (" + Hex(a.sharpen_enabled) + ").",
+	     "Runtime post-process sharpening toggle (" + Hex(a.sharpen_enabled) + " + struct +0xd74).",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, ""});
 	add({"sharpen_intensity", "Post-Processing", "Sharpening Intensity",
 	     "Runtime post-process sharpening strength (" + Hex(a.sharpen_intensity) + ").",
@@ -1268,6 +1270,27 @@ bool TryCaptureOriginals(EngineState& s) {
 		}
 	}
 	s.gta.dsss_valid = dsss_ok;
+	{
+		uint8_t sh_en = 0, sh_gb = 0, sh_gc = 0, sh_af = 0, st_en = 0;
+		float   sh_str = 0.0f, sh_mul = 0.0f, sh_add = 0.0f, st_str = 0.0f;
+		SafeRead(b + a.sharpen_enabled, &sh_en);
+		SafeRead(b + a.sharpen_enabled + 0x2, &sh_gb);
+		SafeRead(b + a.sharpen_enabled - 0x1b7, &sh_gc);
+		SafeRead(b + a.sharpen_enabled + 0x5, &sh_str);
+		SafeRead(b + a.sharpen_enabled + 0x9, &sh_mul);
+		SafeRead(b + a.sharpen_enabled + 0xd, &sh_af);
+		SafeRead(b + a.sharpen_enabled + 0x11, &sh_add);
+		const uint64_t inner = SettingsStructPtr(s);
+		if (inner != 0) {
+			SafeRead(inner + kOffSharpenEnabled, &st_en);
+			SafeRead(inner + kOffSharpenStrength, &st_str);
+		}
+		const bool runs = (sh_en == 1) && (sh_str > 0.0f) && (sh_gb != 1 || sh_gc == 1);
+		::printf("[GraphicsSettings] sharpen chain (%s): en=%u(struct=%u) str=%.4f(struct=%.4f) mult=%.4f add_flag=%u add=%.4f gate_b=%u gate_c=%u -> pass %s\n",
+		         s.title_id.c_str(), sh_en, st_en, sh_str, st_str, sh_mul, sh_af, sh_add, sh_gb, sh_gc,
+		         runs ? "runs" : "skipped");
+		::fflush(stdout);
+	}
 	s.gta.ready      = true;
 	return true;
 }
@@ -1509,7 +1532,9 @@ bool ApplyLiveTransaction(EngineState& s) {
 		} else if (st.id == "motion_blur_scale") {
 			push_val(a.motion_blur_scale, static_cast<float>(val));
 		} else if (st.id == "sharpen_enabled") {
-			push_val(a.sharpen_enabled, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
+			const uint8_t on = static_cast<uint8_t>(val >= 0.5 ? 1 : 0);
+			push_val(a.sharpen_enabled, on);
+			if (inner != 0) push_abs(inner + kOffSharpenEnabled, on);
 		} else if (st.id == "sharpen_intensity") {
 			push_val(a.sharpen_intensity, static_cast<float>(val));
 		} else if (st.id == "damage_models") {
