@@ -131,6 +131,32 @@ struct GtaViAddresses {
 	uint64_t    sharpen_enabled;
 	uint64_t    sharpen_intensity;
 	uint64_t    shadow_texel_size;
+	// Additional verified runtime globals (52-setting catalog)
+	uint64_t    damage_models;
+	uint64_t    grass_shadow_disabled;
+	uint64_t    grass_shadow_tier;
+	uint64_t    grass_shadow_dirty;
+	uint64_t    dsss_base;
+	uint64_t    alpha_trans_flag1;
+	uint64_t    alpha_trans_flag2;
+	uint64_t    alpha_trans_ptr;
+	uint64_t    alpha_trans_off_tgt;
+	uint64_t    alpha_trans_on_tgt;
+	uint64_t    particle_qual;
+	uint64_t    particle_sys_qual;
+	uint64_t    particle_sys_light;
+	uint64_t    particle_sys_init;
+	uint64_t    particle_sys_dirty;
+	uint64_t    tree_flag;
+	uint64_t    tree_f0;
+	uint64_t    tree_f1;
+	uint64_t    tree_f2;
+	uint64_t    tree_f3;
+	uint64_t    imposter_f0;
+	uint64_t    imposter_f1;
+	uint64_t    sss_low_flag;
+	uint64_t    deepsurface_qual;
+	uint64_t    timecycle_qual;
 	// Startup code patches
 	uint64_t                 patch_directional_shadow_map;
 	uint64_t                 patch_reflection_map_watch0;
@@ -138,6 +164,14 @@ struct GtaViAddresses {
 	uint64_t                 patch_hair_sim_quality;
 	uint64_t                 patch_bvh_quality;
 	uint64_t                 patch_rt_lod_light_shadows;
+	uint64_t                 patch_hair_quality;
+	std::array<uint64_t, 4>  patch_gi;
+	std::array<uint64_t, 6>  patch_rt_dir;
+	std::array<uint64_t, 4>  patch_rt_loc;
+	uint64_t                 patch_water_refl_x;
+	uint64_t                 patch_water_refl_y;
+	uint64_t                 patch_water_lighting;
+	uint64_t                 patch_water_tess;
 	// Conflict-watched RVAs
 	uint64_t                 bloom_flare_shared;
 	uint64_t                 watch_rt_dynamic_shadows;
@@ -158,6 +192,10 @@ struct GtaViCaptured {
 	float                 light_shadow_cutoff = 1001.0f;
 	float                 whs_count = 1.0f;
 	float                 whs_dist = 50.0f;
+	bool                  dsss_valid = false;
+	std::array<float, 12> dsss_orig {};
+	std::array<float, 12> dsss_min {};
+	std::array<float, 12> dsss_max {};
 };
 
 struct YoteiRow {
@@ -643,7 +681,17 @@ constexpr GtaViAddresses kPpsa38500 {
     0xbed22b8, 0xa921c5c, 0xbe44d68, 0xbe44d6c, 0xc08bb1d, 0xbe8472c, 0xa91d250,
     0xc036ce0, 0xd3fb78c, 0xd0b548c, 0xa919914, 0xbe77800, 0xc62c3ec, 0xc62c3f4,
     0xbf0e53f, 0xbf0e548, 0xbe86b80,
+    0xd0b5180, 0xbe863d8, 0xc08bb18, 0xc08bb1c, 0xbe87678,
+    0xa919c0e, 0xbf035ec, 0xa919c48, 0xbf036b0, 0xbf036c0,
+    0xa97b704, 0xe794acc, 0xe794ad0, 0xe794ac8, 0xe794ac9,
+    0xbf2b010, 0xa9200e8, 0xa9200e4, 0xbf2aef8, 0xa942c3c,
+    0xbf2b014, 0xa9200e0, 0xbf1fee1, 0xa91d24c, 0xd79c65c,
     0x3f74417, 0x3f73f11, 0x3f73f1f, 0x3f7446d, 0x3f7444f, 0x2f2e07d,
+    0x3f74467,
+    {0x2998c33, 0x62fee1f, 0x630e948, 0x6326444},
+    {0x2f2dc61, 0x2f2e066, 0x2f2f0a4, 0x2f2f0bb, 0x2f2fae2, 0x4239630},
+    {0x2f2fa6b, 0x41bc618, 0x41bc686, 0x4239637},
+    0x386d2ff, 0x386d309, 0x386d31b, 0x386d334,
     0xa727e9, 0x41bc678,
     {0x38ec0ef, 0x38ec232, 0x4067792, 0x64bbf36},
     {0x38ec0ef, 0x38ec232},
@@ -659,7 +707,17 @@ constexpr GtaViAddresses kPpsa01547 {
     0xbe2f058, 0xa87dedc, 0xbda1b18, 0xbda1b1c, 0xbfe8eed, 0xbde14cc, 0xa8794d0,
     0xbf93c40, 0xd3170cc, 0xcfd0dcc, 0xa875ba4, 0xbdd45a0, 0xc546a5c, 0xc546a64,
     0xbe6b3bf, 0xbe6b3c8, 0xbde3920,
+    0xcfd0ac0, 0xbde3178, 0xbfe8ee8, 0xbfe8eec, 0xbde4418,
+    0xa875e8e, 0xbe6046c, 0xa875ec8, 0xbe60530, 0xbe60540,
+    0xa8d2174, 0xe6b11ec, 0xe6b11f0, 0xe6b11e8, 0xe6b11e9,
+    0xbe87e90, 0xa87c368, 0xa87c364, 0xbe87d78, 0xa89eebc,
+    0xbe87e94, 0xa87c360, 0xbe7cd61, 0xa8794cc, 0xd6b813c,
     0x3d1e2d8, 0x3d1ddc4, 0x3d1ddd2, 0x3d1e32e, 0x3d1e310, 0x2eaba7d,
+    0x3d1e328,
+    {0x28821c3, 0x620e6ff, 0x621e228, 0x6235d24},
+    {0x2eab661, 0x2eaba66, 0x2eacaa4, 0x2eacabb, 0x2ead4e2, 0x40b8957},
+    {0x2ead46b, 0x2238f28, 0x2238f96, 0x40b895e},
+    0x23d49ef, 0x23d49f9, 0x23d4a0b, 0x23d4a24,
     0x97323f, 0x2238f88,
     {0x37cf7ef, 0x37cf932, 0x3f53ac2, 0x63d20f6},
     {0x37cf7ef, 0x37cf932},
@@ -667,6 +725,36 @@ constexpr GtaViAddresses kPpsa01547 {
      0x61478c4, 0x61478e3, 0x6147914, 0x6147936, 0x6147944},
     true,
 };
+
+uint64_t SettingsStructPtr(const EngineState& s) {
+	uint64_t outer = 0;
+	uint64_t inner = 0;
+	if (!SafeRead(s.base_vaddr + s.gta.addrs->settings_mgr_ptr, &outer) || outer < 0x10000ull) return 0;
+	if (!SafeRead(outer + 8, &inner) || inner < 0x10000ull) return 0;
+	return inner;
+}
+
+constexpr uint64_t kOffGiQuality        = 0xc6c;
+constexpr uint64_t kOffHairQuality      = 0xc74;
+constexpr uint64_t kOffLightingQuality  = 0xc78;
+constexpr uint64_t kOffDsssQuality      = 0xcd0;
+constexpr uint64_t kOffFurDisplayQual   = 0xcd8;
+constexpr uint64_t kOffRtDirShadows     = 0xd4c;
+constexpr uint64_t kOffRtLocShadows     = 0xd50;
+constexpr uint64_t kOffWaterLighting    = 0xdb0;
+constexpr uint64_t kOffWaterReflResX    = 0xdb4;
+constexpr uint64_t kOffWaterTess        = 0xdd0;
+constexpr uint64_t kOffTimecycleQuality = 0xde0;
+constexpr uint64_t kOffManualMipBias    = 0xde4;
+
+constexpr std::array<uint8_t, 4>  kTreeFlag {0, 1, 1, 1};
+constexpr std::array<float, 4>    kTreeF0   {0.075f, 0.075f, 0.225f, 0.30f};
+constexpr std::array<float, 4>    kTreeF1   {1.0f, 1.0f, 1.5f, 2.0f};
+constexpr std::array<float, 4>    kTreeF2   {3.0f, 0.0f, 0.0f, 0.0f};
+constexpr std::array<float, 4>    kTreeF3   {0.10f, 0.40f, 1.0f, 1.0f};
+// 3 distinct bijective tiers (engine tiers 1, 2, 3): Low/Medium, High, Ultra
+constexpr std::array<float, 3>    kImpF0    {0.0f, -1.0f, -1.0f};
+constexpr std::array<float, 3>    kImpF1    {1.0f, 1.0f, 0.0f};
 
 std::string Hex(uint64_t v) {
 	char buf[24];
@@ -699,6 +787,7 @@ void BuildCatalog(EngineState& s) {
 	    "Texture Streaming",
 	    "Shadows",
 	    "Reflections & Volumetrics",
+	    "Water",
 	    "Vegetation, Terrain & Hair",
 	    "Ray Tracing",
 	    "Post-Processing",
@@ -706,6 +795,9 @@ void BuildCatalog(EngineState& s) {
 
 	auto add = [&](RuntimeSetting st) { s.settings.push_back(std::move(st)); };
 	const std::vector<uint64_t> lod_watched(a.lod_lock_rvas.begin(), a.lod_lock_rvas.end());
+	const std::vector<uint64_t> gi_watched(a.patch_gi.begin(), a.patch_gi.end());
+	const std::vector<uint64_t> rt_dir_watched(a.patch_rt_dir.begin(), a.patch_rt_dir.end());
+	const std::vector<uint64_t> rt_loc_watched(a.patch_rt_loc.begin(), a.patch_rt_loc.end());
 	const std::vector<uint64_t> mb_watched(a.watch_motion_blur.begin(), a.watch_motion_blur.end());
 	const std::vector<uint64_t> mbs_watched(a.watch_motion_blur_scale.begin(), a.watch_motion_blur_scale.end());
 
@@ -725,6 +817,9 @@ void BuildCatalog(EngineState& s) {
 	add({"light_cutoff_distance", "LOD & Draw Distance", "Local Light Draw Distance",
 	     "Cutoff distance for local lights and light shadows (" + Hex(a.light_cutoff_dist) + " / " + Hex(a.light_shadow_cutoff) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 200.0, 1500.0, 50.0, 1000.0, "m"});
+	add({"damage_models", "LOD & Draw Distance", "Damage Models",
+	     "Enables or disables vehicle & world damage model deformation (" + Hex(a.damage_models) + ").",
+	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, ""});
 	add({"lod_lock", "LOD & Draw Distance", "Lock Timecycle LOD Multipliers (1.0x)",
 	     "Prevents area/timecycle presets from lowering terrain, grass and environment LOD below 1.0x (13 code sites).",
 	     ControlKind::Toggle, ApplyMode::RestartRequired, {}, 0.0, 1.0, 1.0, 0.0, "",
@@ -738,6 +833,9 @@ void BuildCatalog(EngineState& s) {
 	add({"max_tex_upgrades", "Texture Streaming", "Max Texture Upgrades / Frame",
 	     "Number of streaming texture mip upgrades processed per frame (" + Hex(a.max_tex_upgrades) + ").",
 	     ControlKind::IntSlider, ApplyMode::Live, {}, 1.0, 16.0, 1.0, 5.0, ""});
+	add({"manual_mip_bias", "Texture Streaming", "Manual Mip Bias",
+	     "GPU texture mip bias override (struct +0xde4). 0.00 = stock/auto; negative values (-0.50 to -1.20) sharpen textures at 1080p->4K.",
+	     ControlKind::FloatSlider, ApplyMode::Live, {}, -2.00, 1.00, 0.10, 0.00, ""});
 
 	// 3. Shadows
 	add({"directional_shadow_map", "Shadows", "Directional Shadow Map Size",
@@ -759,6 +857,17 @@ void BuildCatalog(EngineState& s) {
 	add({"shadow_alpha_tinted", "Shadows", "Alpha-Tinted Shadows",
 	     "Enables or disables alpha-tinted shadow rendering (" + Hex(a.shadow_alpha_tinted) + ").",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, ""});
+	add({"lighting_quality", "Shadows", "Lighting Quality",
+	     "Direct runtime lighting quality tier (struct +0xc78).",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
+	add({"shadow_grass_shadows", "Shadows", "Grass Shadows",
+	     "Grass shadow casting tier (" + Hex(a.grass_shadow_tier) + " / " + Hex(a.grass_shadow_disabled) + ").",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Off", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
+	add({"directional_screen_space_shadows", "Shadows", "Screen-Space Contact Shadows",
+	     "Directional screen-space contact shadow cascade quality (struct +0xcd0 / " + Hex(a.dsss_base) + ").",
+	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.0, 1.0, 0.25, 0.0, ""});
 
 	// 4. Reflections & Volumetrics
 	add({"reflection_map_size", "Reflections & Volumetrics", "Environment Reflection Map",
@@ -778,11 +887,49 @@ void BuildCatalog(EngineState& s) {
 	     "Runtime volumetric lighting tier (" + Hex(a.vol_lighting) + ").",
 	     ControlKind::Selector, ApplyMode::Live,
 	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
+	add({"alpha_transmission", "Reflections & Volumetrics", "Alpha Transmission",
+	     "Enables or disables alpha-blended light transmission pass (" + Hex(a.alpha_trans_flag1) + " / " + Hex(a.alpha_trans_ptr) + ").",
+	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, ""});
+	add({"particle_quality", "Reflections & Volumetrics", "Particle Quality",
+	     "Particle simulation and emitter quality tier (" + Hex(a.particle_qual) + " / " + Hex(a.particle_sys_qual) + ").",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
+	add({"particle_lighting_quality", "Reflections & Volumetrics", "Particle Lighting Quality",
+	     "Particle lighting resolution tier (" + Hex(a.particle_sys_light) + ").",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
 
-	// 5. Vegetation, Terrain & Hair
+	// 5. Water
+	add({"water_reflection_res", "Water", "Water Reflection Resolution",
+	     "Water reflection render target resolution (" + Hex(a.patch_water_refl_x) + " / " + Hex(a.patch_water_refl_y) + ").",
+	     ControlKind::Selector, ApplyMode::RestartRequired,
+	     {"Low (512x256)", "High (1024x512)", "Ultra (2048x1024)"}, 0, 2, 1, 1, "",
+	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
+	     {a.patch_water_refl_x, a.patch_water_refl_y}});
+	add({"water_lighting_quality", "Water", "Water Surface Lighting",
+	     "Enables or disables water surface lighting pass (" + Hex(a.patch_water_lighting) + ").",
+	     ControlKind::Toggle, ApplyMode::RestartRequired, {}, 0, 1, 1, 1, "",
+	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
+	     {a.patch_water_lighting}});
+	add({"water_tessellation_quality", "Water", "Water Tessellation Quality",
+	     "Water mesh tessellation detail tier (" + Hex(a.patch_water_tess) + ").",
+	     ControlKind::Selector, ApplyMode::RestartRequired,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 2, "",
+	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
+	     {a.patch_water_tess}});
+
+	// 6. Vegetation, Terrain & Hair
 	add({"tree_tessellation", "Vegetation, Terrain & Hair", "Tree Tessellation",
 	     "Enables or disables tree trunk/branch tessellation (" + Hex(a.tree_tessellation) + ").",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 0, ""});
+	add({"tree_quality", "Vegetation, Terrain & Hair", "Tree Quality",
+	     "Tree canopy LOD & shading tier (" + Hex(a.tree_flag) + " / " + Hex(a.tree_f0) + ").",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
+	add({"imposter_quality", "Vegetation, Terrain & Hair", "Imposter Quality",
+	     "Distant tree/building imposter LOD tier (" + Hex(a.imposter_f0) + " / " + Hex(a.imposter_f1) + ").",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Low / Medium", "High", "Ultra"}, 0, 2, 1, 0, ""});
 	add({"terrain_quality", "Vegetation, Terrain & Hair", "Terrain Quality",
 	     "Runtime terrain detail quality tier (" + Hex(a.terrain_quality) + ").",
 	     ControlKind::Selector, ApplyMode::Live,
@@ -790,9 +937,27 @@ void BuildCatalog(EngineState& s) {
 	add({"tessellation_scale", "Vegetation, Terrain & Hair", "Tessellation Scale",
 	     "Runtime geometric tessellation scale factor (" + Hex(a.tessellation_scale) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.0, 1.5, 0.25, 1.0, "x"});
+	add({"deepsurface_quality", "Vegetation, Terrain & Hair", "Deepsurface Deformation Quality",
+	     "Mud, sand, and terrain surface deformation quality (" + Hex(a.deepsurface_qual) + ").",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 2, ""});
+	add({"subsurface_scatter", "Vegetation, Terrain & Hair", "Subsurface Scattering",
+	     "Character skin/foliage subsurface scattering quality (" + Hex(a.sss_low_flag) + ").",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Reduced", "Full"}, 0, 1, 1, 1, ""});
 	add({"ped_fur_lod_dist", "Vegetation, Terrain & Hair", "Character Fur / Hair LOD Distance",
 	     "Distance at which character fur/hair simplifies (" + Hex(a.ped_fur_lod_dist) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 5.0, 40.0, 2.5, 23.0, "m"});
+	add({"fur_display_quality", "Vegetation, Terrain & Hair", "Fur Display Quality",
+	     "Character fur shell display quality tier (struct +0xcd8).",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
+	add({"hair_quality", "Vegetation, Terrain & Hair", "Hair Strand Quality",
+	     "Sets HairQuality strand rendering pool & detail tier in ApplySettings (" + Hex(a.patch_hair_quality) + ").",
+	     ControlKind::Selector, ApplyMode::RestartRequired,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, "",
+	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
+	     {a.patch_hair_quality}});
 	add({"hair_sim_quality", "Vegetation, Terrain & Hair", "Hair Simulation Quality",
 	     "Sets HairSimulationQuality iteration tier in ApplySettings (" + Hex(a.patch_hair_sim_quality) + ").",
 	     ControlKind::Selector, ApplyMode::RestartRequired,
@@ -808,7 +973,13 @@ void BuildCatalog(EngineState& s) {
 	     ControlKind::Selector, ApplyMode::Live,
 	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
 
-	// 6. Ray Tracing
+	// 7. Ray Tracing
+	add({"global_illumination_quality", "Ray Tracing", "RT Global Illumination (RTGI)",
+	     "Ray-traced Global Illumination quality tier across 4 readers. Lowering cuts RT GPU load while keeping water/PSSR intact.",
+	     ControlKind::Selector, ApplyMode::RestartRequired,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, "",
+	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
+	     gi_watched});
 	add({"bvh_quality", "Ray Tracing", "RT BVH Geometry Quality",
 	     "Sets ray-tracing BVH acceleration structure quality tier in ApplySettings (" + Hex(a.patch_bvh_quality) + "). Preserves native RT.",
 	     ControlKind::Selector, ApplyMode::RestartRequired,
@@ -820,13 +991,29 @@ void BuildCatalog(EngineState& s) {
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
 	     {a.watch_rt_dynamic_shadows}});
+	add({"rt_directional_shadows", "Ray Tracing", "RT Directional Shadows",
+	     "Ray-traced sun/directional shadows tier across 6 reader sites.",
+	     ControlKind::Selector, ApplyMode::RestartRequired,
+	     {"Off", "Low", "High", "Ultra"}, 0, 3, 1, 1, "",
+	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
+	     rt_dir_watched});
+	add({"rt_local_shadows", "Ray Tracing", "RT Local Shadows",
+	     "Ray-traced local light shadows tier across 4 reader sites.",
+	     ControlKind::Selector, ApplyMode::RestartRequired,
+	     {"Off", "Low", "High", "Ultra"}, 0, 3, 1, 1, "",
+	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
+	     rt_loc_watched});
 	add({"rt_lod_light_shadows", "Ray Tracing", "RT LOD Light Shadows",
 	     "Controls ray-traced shadows on distant LOD lights (" + Hex(a.patch_rt_lod_light_shadows) + ").",
 	     ControlKind::Toggle, ApplyMode::RestartRequired, {}, 0, 1, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
 	     {a.patch_rt_lod_light_shadows}});
 
-	// 7. Post-Processing
+	// 8. Post-Processing
+	add({"timecycle_quality", "Post-Processing", "Timecycle Quality",
+	     "Timecycle atmosphere and post-processing quality tier (" + Hex(a.timecycle_qual) + " / struct +0xde0).",
+	     ControlKind::Selector, ApplyMode::Live,
+	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
 	add({"motion_blur", "Post-Processing", "Motion Blur",
 	     "Runtime motion blur enable toggle (" + Hex(a.motion_blur) + "). Detects conflict with VI-Patch No Motion Blur.",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, "",
@@ -932,6 +1119,106 @@ void ApplyStartup(EngineState& s) {
 			::printf("[GraphicsSettings] %s startup applied lod_lock (13/13 sites)\n", s.title_id.c_str());
 		}
 	}
+	// 7. HairQuality (mov edx, [rbx+0xc74] -> mov edx, tier; nop)
+	if (auto* st = FindSetting(s, "hair_quality"); st && st->has_override && !st->conflict) {
+		const uint8_t tier = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 3));
+		if (ApplyStartupCodePatches(s, {{a.patch_hair_quality, {0x8b, 0x93, 0x74, 0x0c, 0x00, 0x00}, {0xba, tier, 0, 0, 0, 0x90}}})) {
+			st->applied_at_startup = true;
+			st->startup_value      = st->desired_value;
+			::printf("[GraphicsSettings] %s startup applied hair_quality=%u\n", s.title_id.c_str(), tier);
+		}
+	}
+	// 8. GlobalIlluminationQuality (RTGI, 4 verified reader sites)
+	if (auto* st = FindSetting(s, "global_illumination_quality"); st && st->has_override && !st->conflict) {
+		const uint8_t tier = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 3));
+		const std::vector<CodePatch> patches = {
+		    {a.patch_gi[0], {0x8b, 0xb8, 0x64, 0x04, 0x00, 0x00}, {0xbf, tier, 0, 0, 0, 0x90}},
+		    {a.patch_gi[1], {0x45, 0x8b, 0x7e, 0x54}, {0x6a, tier, 0x41, 0x5f}},
+		    {a.patch_gi[2], {0x8b, 0xb8, 0x64, 0x04, 0x00, 0x00}, {0xbf, tier, 0, 0, 0, 0x90}},
+		    {a.patch_gi[3], {0x8b, 0x4f, 0x54}, {0x6a, tier, 0x59}},
+		};
+		if (ApplyStartupCodePatches(s, patches)) {
+			st->applied_at_startup = true;
+			st->startup_value      = st->desired_value;
+			::printf("[GraphicsSettings] %s startup applied global_illumination_quality=%u (4/4 sites)\n", s.title_id.c_str(), tier);
+		}
+	}
+	// 9. RtDirectionalShadows (6 verified reader sites)
+	if (auto* st = FindSetting(s, "rt_directional_shadows"); st && st->has_override && !st->conflict) {
+		const uint8_t tier = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 3));
+		const std::vector<uint8_t> cmp_patch = tier == 0
+		                                           ? std::vector<uint8_t> {0x39, 0xc0, 0x90, 0x90, 0x90, 0x90, 0x90}
+		                                           : std::vector<uint8_t> {0x48, 0x85, 0xe4, 0x90, 0x90, 0x90, 0x90};
+		const std::vector<CodePatch> patches = {
+		    {a.patch_rt_dir[0], {0x44, 0x8b, 0xb1, 0x34, 0x01, 0x00, 0x00}, {0x41, 0xbe, tier, 0, 0, 0, 0x90}},
+		    {a.patch_rt_dir[1], {0x83, 0xbb, 0x34, 0x01, 0x00, 0x00, 0x00}, cmp_patch},
+		    {a.patch_rt_dir[2], {0x8b, 0xb3, 0x34, 0x01, 0x00, 0x00}, {0xbe, tier, 0, 0, 0, 0x90}},
+		    {a.patch_rt_dir[3], {0x8b, 0xb3, 0x34, 0x01, 0x00, 0x00}, {0xbe, tier, 0, 0, 0, 0x90}},
+		    {a.patch_rt_dir[4], {0x44, 0x8b, 0x88, 0x44, 0x05, 0x00, 0x00}, {0x41, 0xb9, tier, 0, 0, 0, 0x90}},
+		    {a.patch_rt_dir[5], {0x41, 0x8b, 0x85, 0x34, 0x01, 0x00, 0x00}, {0xb8, tier, 0, 0, 0, 0x90, 0x90}},
+		};
+		if (ApplyStartupCodePatches(s, patches)) {
+			st->applied_at_startup = true;
+			st->startup_value      = st->desired_value;
+			::printf("[GraphicsSettings] %s startup applied rt_directional_shadows=%u (6/6 sites)\n", s.title_id.c_str(), tier);
+		}
+	}
+	// 10. RtLocalShadows (4 verified reader sites)
+	if (auto* st = FindSetting(s, "rt_local_shadows"); st && st->has_override && !st->conflict) {
+		const uint8_t tier = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 3));
+		const std::vector<uint8_t> cmp_patch = tier == 0
+		                                           ? std::vector<uint8_t> {0x39, 0xc0, 0x90, 0x90, 0x90, 0x90, 0x90}
+		                                           : std::vector<uint8_t> {0x48, 0x85, 0xe4, 0x90, 0x90, 0x90, 0x90};
+		const std::vector<CodePatch> patches = {
+		    {a.patch_rt_loc[0], {0x8b, 0xb0, 0x48, 0x05, 0x00, 0x00}, {0xbe, tier, 0, 0, 0, 0x90}},
+		    {a.patch_rt_loc[1], {0x83, 0xbb, 0x48, 0x05, 0x00, 0x00, 0x00}, cmp_patch},
+		    {a.patch_rt_loc[2], {0x83, 0xb8, 0x48, 0x05, 0x00, 0x00, 0x00}, cmp_patch},
+		    {a.patch_rt_loc[3], {0x41, 0x0b, 0x85, 0x38, 0x01, 0x00, 0x00}, {0x0d, tier, 0, 0, 0, 0x90, 0x90}},
+		};
+		if (ApplyStartupCodePatches(s, patches)) {
+			st->applied_at_startup = true;
+			st->startup_value      = st->desired_value;
+			::printf("[GraphicsSettings] %s startup applied rt_local_shadows=%u (4/4 sites)\n", s.title_id.c_str(), tier);
+		}
+	}
+	// 11. WaterReflectionResX/Y: UI 0=(512,256), 1=(1024,512), 2=(2048,1024)
+	if (auto* st = FindSetting(s, "water_reflection_res"); st && st->has_override && !st->conflict) {
+		static constexpr uint32_t kW[3] = {512u, 1024u, 2048u};
+		static constexpr uint32_t kH[3] = {256u, 512u, 1024u};
+		const int idx = std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 2);
+		const uint32_t w = kW[idx], h = kH[idx];
+		const std::vector<CodePatch> patches = {
+		    {a.patch_water_refl_x, {0x41, 0x8b, 0x86, 0x9c, 0x01, 0x00, 0x00},
+		     {0xb8, static_cast<uint8_t>(w & 0xff), static_cast<uint8_t>((w >> 8) & 0xff),
+		      static_cast<uint8_t>((w >> 16) & 0xff), static_cast<uint8_t>((w >> 24) & 0xff), 0x90, 0x90}},
+		    {a.patch_water_refl_y, {0x41, 0x8b, 0x86, 0xa0, 0x01, 0x00, 0x00},
+		     {0xb8, static_cast<uint8_t>(h & 0xff), static_cast<uint8_t>((h >> 8) & 0xff),
+		      static_cast<uint8_t>((h >> 16) & 0xff), static_cast<uint8_t>((h >> 24) & 0xff), 0x90, 0x90}},
+		};
+		if (ApplyStartupCodePatches(s, patches)) {
+			st->applied_at_startup = true;
+			st->startup_value      = st->desired_value;
+			::printf("[GraphicsSettings] %s startup applied water_reflection_res=%ux%u\n", s.title_id.c_str(), w, h);
+		}
+	}
+	// 12. WaterLightingQuality (setne byte [rbx+0x54] -> mov byte [rbx+0x54], on)
+	if (auto* st = FindSetting(s, "water_lighting_quality"); st && st->has_override && !st->conflict) {
+		const uint8_t on = st->desired_value >= 0.5 ? 1u : 0u;
+		if (ApplyStartupCodePatches(s, {{a.patch_water_lighting, {0x0f, 0x95, 0x43, 0x54}, {0xc6, 0x43, 0x54, on}}})) {
+			st->applied_at_startup = true;
+			st->startup_value      = st->desired_value;
+			::printf("[GraphicsSettings] %s startup applied water_lighting_quality=%u\n", s.title_id.c_str(), on);
+		}
+	}
+	// 13. WaterTessellationQuality (mov ecx, [r14+0x1b8] -> mov ecx, tier; nop; nop)
+	if (auto* st = FindSetting(s, "water_tessellation_quality"); st && st->has_override && !st->conflict) {
+		const uint8_t tier = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 3));
+		if (ApplyStartupCodePatches(s, {{a.patch_water_tess, {0x41, 0x8b, 0x8e, 0xb8, 0x01, 0x00, 0x00}, {0xb9, tier, 0, 0, 0, 0x90, 0x90}}})) {
+			st->applied_at_startup = true;
+			st->startup_value      = st->desired_value;
+			::printf("[GraphicsSettings] %s startup applied water_tessellation_quality=%u\n", s.title_id.c_str(), tier);
+		}
+	}
 }
 
 bool TryCaptureOriginals(EngineState& s) {
@@ -966,7 +1253,22 @@ bool TryCaptureOriginals(EngineState& s) {
 	s.gta.light_shadow_cutoff = lsc;
 	SafeRead(b + a.world_height_count, &s.gta.whs_count);
 	SafeRead(b + a.world_height_dist, &s.gta.whs_dist);
-	s.gta.ready = true;
+	// Capture DSSS 4x3 cascade values and min/max bounds for coherent live updates.
+	bool dsss_ok = true;
+	for (size_t c = 0; c < 4 && dsss_ok; ++c) {
+		for (size_t j = 0; j < 3 && dsss_ok; ++j) {
+			const uint64_t base = b + a.dsss_base + c * 0x2c + j * 0x0c;
+			const size_t   idx  = c * 3 + j;
+			dsss_ok = SafeRead(base, &s.gta.dsss_orig[idx]) &&
+			          SafeRead(base + 4, &s.gta.dsss_min[idx]) &&
+			          SafeRead(base + 8, &s.gta.dsss_max[idx]) &&
+			          std::isfinite(s.gta.dsss_orig[idx]) &&
+			          std::isfinite(s.gta.dsss_min[idx]) &&
+			          std::isfinite(s.gta.dsss_max[idx]);
+		}
+	}
+	s.gta.dsss_valid = dsss_ok;
+	s.gta.ready      = true;
 	return true;
 }
 
@@ -1048,6 +1350,66 @@ void ReadbackAll(EngineState& s, bool capture_originals) {
 	if (SafeRead(b + a.motion_blur_scale, &f)) set_eff("motion_blur_scale", f);
 	if (SafeRead(b + a.sharpen_enabled, &u8)) set_eff("sharpen_enabled", u8 != 0 ? 1.0 : 0.0);
 	if (SafeRead(b + a.sharpen_intensity, &f)) set_eff("sharpen_intensity", f);
+
+	// Additional global-backed live readbacks
+	if (SafeRead(b + a.damage_models, &u8)) set_eff("damage_models", u8 != 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.grass_shadow_tier, &i32)) set_eff("shadow_grass_shadows", std::clamp(i32, 0, 3));
+	if (SafeRead(b + a.alpha_trans_flag1, &u8)) set_eff("alpha_transmission", u8 != 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.particle_sys_qual, &i32) || SafeRead(b + a.particle_qual, &i32)) {
+		set_eff("particle_quality", std::clamp(i32, 0, 3));
+	}
+	if (SafeRead(b + a.particle_sys_light, &i32)) set_eff("particle_lighting_quality", std::clamp(i32, 0, 3));
+	{
+		float tf0 = 0.0f, tf3 = 0.0f;
+		if (SafeRead(b + a.tree_f3, &tf3) && SafeRead(b + a.tree_f0, &tf0)) {
+			const int tq = tf3 <= 0.2f ? 0 : (tf3 <= 0.7f ? 1 : (tf0 < 0.26f ? 2 : 3));
+			set_eff("tree_quality", tq);
+		}
+	}
+	{
+		float im0 = 0.0f, im1 = 0.0f;
+		if (SafeRead(b + a.imposter_f0, &im0) && SafeRead(b + a.imposter_f1, &im1)) {
+			const int iq = im1 < 0.5f ? 2 : (im0 < -0.5f ? 1 : 0);
+			set_eff("imposter_quality", iq);
+		}
+	}
+	if (SafeRead(b + a.sss_low_flag, &u8)) set_eff("subsurface_scatter", u8 == 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.deepsurface_qual, &i32)) set_eff("deepsurface_quality", std::clamp(i32, 0, 3));
+	if (SafeRead(b + a.timecycle_qual, &i32)) set_eff("timecycle_quality", std::clamp(i32, 0, 3));
+
+	// Struct-backed readbacks (fwGraphicsSettings)
+	const uint64_t inner = SettingsStructPtr(s);
+	if (inner != 0) {
+		if (SafeRead(inner + kOffManualMipBias, &f) && std::isfinite(f)) set_eff("manual_mip_bias", f);
+		if (SafeRead(inner + kOffLightingQuality, &i32)) set_eff("lighting_quality", std::clamp(i32, 0, 3));
+		if (SafeRead(inner + kOffDsssQuality, &f) && std::isfinite(f)) {
+			set_eff("directional_screen_space_shadows", std::clamp(static_cast<double>(f), 0.0, 1.0));
+		}
+		if (SafeRead(inner + kOffFurDisplayQual, &i32)) set_eff("fur_display_quality", std::clamp(i32, 0, 3));
+	}
+
+	auto set_startup_eff = [&](const char* id, uint64_t off, auto decode) {
+		if (auto* st = FindSetting(s, id)) {
+			if (st->applied_at_startup) {
+				st->effective_known = true;
+				st->effective_value = st->startup_value;
+			} else if (inner != 0) {
+				int32_t v = 0;
+				if (SafeRead(inner + off, &v)) set_eff(id, decode(v));
+			}
+		}
+	};
+	auto clamp3 = [](int32_t v) { return static_cast<double>(std::clamp(v, 0, 3)); };
+	set_startup_eff("hair_quality", kOffHairQuality, clamp3);
+	set_startup_eff("global_illumination_quality", kOffGiQuality, clamp3);
+	set_startup_eff("rt_directional_shadows", kOffRtDirShadows, clamp3);
+	set_startup_eff("rt_local_shadows", kOffRtLocShadows, clamp3);
+	set_startup_eff("water_reflection_res", kOffWaterReflResX, [](int32_t x) {
+		return static_cast<double>(x <= 640 ? 0 : (x <= 1536 ? 1 : 2));
+	});
+	set_startup_eff("water_lighting_quality", kOffWaterLighting, [](int32_t x) { return x != 0 ? 1.0 : 0.0; });
+	set_startup_eff("water_tessellation_quality", kOffWaterTess, clamp3);
+
 	if (auto* st = FindSetting(s, "lod_lock")) {
 		st->effective_known = true;
 		st->effective_value = st->applied_at_startup ? 1.0 : 0.0;
@@ -1065,11 +1427,15 @@ bool ApplyLiveTransaction(EngineState& s) {
 		std::vector<uint8_t> data;
 	};
 	std::vector<MemWrite> writes;
-	auto push_val = [&]<typename T>(uint64_t rva, const T& val) {
+	auto push_abs = [&]<typename T>(uint64_t addr, const T& val) {
 		std::vector<uint8_t> bytes(sizeof(T));
 		std::memcpy(bytes.data(), &val, sizeof(T));
-		writes.push_back({b + rva, std::move(bytes)});
+		writes.push_back({addr, std::move(bytes)});
 	};
+	auto push_val = [&]<typename T>(uint64_t rva, const T& val) {
+		push_abs(b + rva, val);
+	};
+	const uint64_t inner = SettingsStructPtr(s);
 
 	for (const auto& st: s.settings) {
 		if (st.apply_mode != ApplyMode::Live || st.conflict) continue;
@@ -1146,6 +1512,74 @@ bool ApplyLiveTransaction(EngineState& s) {
 			push_val(a.sharpen_enabled, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
 		} else if (st.id == "sharpen_intensity") {
 			push_val(a.sharpen_intensity, static_cast<float>(val));
+		} else if (st.id == "damage_models") {
+			push_val(a.damage_models, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
+		} else if (st.id == "manual_mip_bias") {
+			if (inner != 0) push_abs(inner + kOffManualMipBias, static_cast<float>(val));
+		} else if (st.id == "lighting_quality") {
+			if (inner != 0) push_abs(inner + kOffLightingQuality, static_cast<int32_t>(std::clamp<long long>(std::llround(val), 0, 3)));
+		} else if (st.id == "shadow_grass_shadows") {
+			const int32_t tier = static_cast<int32_t>(std::clamp<long long>(std::llround(val), 0, 3));
+			push_val(a.grass_shadow_disabled, static_cast<uint8_t>(tier <= 0 ? 1 : 0));
+			push_val(a.grass_shadow_tier, tier);
+			push_val(a.grass_shadow_dirty, static_cast<uint8_t>(1));
+		} else if (st.id == "directional_screen_space_shadows") {
+			const float t = std::clamp(static_cast<float>(val), 0.0f, 1.0f);
+			if (inner != 0) push_abs(inner + kOffDsssQuality, t);
+			if (s.gta.dsss_valid) {
+				for (size_t c = 0; c < 4; ++c) {
+					for (size_t j = 0; j < 3; ++j) {
+						const size_t idx = c * 3 + j;
+						float        out = s.gta.dsss_orig[idx];
+						if (st.has_override) {
+							out = s.gta.dsss_min[idx] + t * (s.gta.dsss_max[idx] - s.gta.dsss_min[idx]);
+							if (j == 0) out = std::floorf(out); // matches vroundss ..., 0x9
+						}
+						push_val(a.dsss_base + c * 0x2c + j * 0x0c, out);
+					}
+				}
+			}
+		} else if (st.id == "alpha_transmission") {
+			const bool on = val >= 0.5;
+			push_val(a.alpha_trans_flag1, static_cast<uint8_t>(on ? 1 : 0));
+			push_val(a.alpha_trans_flag2, static_cast<uint8_t>(on ? 1 : 0));
+			push_val(a.alpha_trans_ptr, static_cast<uint64_t>(b + (on ? a.alpha_trans_on_tgt : a.alpha_trans_off_tgt)));
+		} else if (st.id == "particle_quality") {
+			const int32_t tier = static_cast<int32_t>(std::clamp<long long>(std::llround(val), 0, 3));
+			push_val(a.particle_qual, tier);
+			push_val(a.particle_sys_qual, tier);
+			uint8_t pinit = 0;
+			if (SafeRead(b + a.particle_sys_init, &pinit) && pinit == 1) {
+				push_val(a.particle_sys_dirty, static_cast<uint8_t>(1));
+			}
+		} else if (st.id == "particle_lighting_quality") {
+			const int32_t tier = static_cast<int32_t>(std::clamp<long long>(std::llround(val), 0, 3));
+			push_val(a.particle_sys_light, tier);
+			uint8_t pinit = 0;
+			if (SafeRead(b + a.particle_sys_init, &pinit) && pinit == 1) {
+				push_val(a.particle_sys_dirty, static_cast<uint8_t>(1));
+			}
+		} else if (st.id == "tree_quality") {
+			const size_t tier = static_cast<size_t>(std::clamp<long long>(std::llround(val), 0, 3));
+			push_val(a.tree_flag, kTreeFlag[tier]);
+			push_val(a.tree_f0, kTreeF0[tier]);
+			push_val(a.tree_f1, kTreeF1[tier]);
+			push_val(a.tree_f2, kTreeF2[tier]);
+			push_val(a.tree_f3, kTreeF3[tier]);
+		} else if (st.id == "imposter_quality") {
+			const size_t tier = static_cast<size_t>(std::clamp<long long>(std::llround(val), 0, 2));
+			push_val(a.imposter_f0, kImpF0[tier]);
+			push_val(a.imposter_f1, kImpF1[tier]);
+		} else if (st.id == "subsurface_scatter") {
+			push_val(a.sss_low_flag, static_cast<uint8_t>(val >= 0.5 ? 0 : 1));
+		} else if (st.id == "fur_display_quality") {
+			if (inner != 0) push_abs(inner + kOffFurDisplayQual, static_cast<int32_t>(std::clamp<long long>(std::llround(val), 0, 3)));
+		} else if (st.id == "deepsurface_quality") {
+			push_val(a.deepsurface_qual, static_cast<int32_t>(std::clamp<long long>(std::llround(val), 0, 3)));
+		} else if (st.id == "timecycle_quality") {
+			const int32_t tier = static_cast<int32_t>(std::clamp<long long>(std::llround(val), 0, 3));
+			push_val(a.timecycle_qual, tier);
+			if (inner != 0) push_abs(inner + kOffTimecycleQuality, tier);
 		}
 	}
 
