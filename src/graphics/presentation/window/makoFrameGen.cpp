@@ -1529,15 +1529,16 @@ struct Generator::Impl {
 			hud_missed++;
 			return false;
 		}
-		last_seq    = std::max(last_seq, f->seq);
-		pending_set = f->set;
+		last_seq = std::max(last_seq, f->seq);
 		const bool packed10 = real.format == vk::Format::eA2B10G10R10UnormPack32;
 		if (!f->hudless_ok || f->hudless.width != real.extent.width || f->hudless.height != real.extent.height ||
 		    (!packed10 && real.format != vk::Format::eR8G8B8A8Unorm) || !EnsureGuides() ||
 		    !EnsureHudPasses() || !EnsureUi()) {
+			NativeUpscaler::FgRelease(f->set);
 			hud_missed++;
 			return false;
 		}
+		pending_set = f->set;
 		hud_frames++;
 		if (!hud_noted) {
 			hud_noted = true;
@@ -1634,12 +1635,13 @@ Generator::Generator(GraphicContext& graphics, CommandScheduler& scheduler, Back
 	} else {
 		m_impl = std::make_unique<Impl>(graphics, scheduler);
 	}
-	NativeUpscaler::FgPresenterInUse(true); // (the live FG session waits for the presenter to release its images)
+	m_in_use = !Failed();
+	if (m_in_use) NativeUpscaler::FgPresenterInUse(true); // (the live FG session waits for the presenter to release its images)
 }
 Generator::~Generator() {
 	m_local.reset();
 	m_impl.reset();
-	NativeUpscaler::FgPresenterInUse(false);
+	if (m_in_use) NativeUpscaler::FgPresenterInUse(false);
 }
 
 bool Generator::Failed() const {

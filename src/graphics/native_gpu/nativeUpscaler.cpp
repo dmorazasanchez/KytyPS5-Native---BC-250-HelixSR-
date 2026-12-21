@@ -2124,7 +2124,12 @@ long FgNeedMiBFor(uint32_t lines, std::pair<uint32_t, uint32_t> render, bool nat
 	const long need = FgQuality::NeedMiB(FgQuality::Estimate(plan, FgParams()), native_allocated);
 	const long floor = FgLegacyGpuMiB(FgQuality::WorkingHeight(out.second, lines), lines);
 	const long held = native_allocated ? static_cast<long>(g_fg_native_bytes.load() >> 20u) : 0;
-	return std::max(need, floor - held);
+	long mib = std::max(need, floor - held);
+	// MAKO FG's external host process (mako-fg-host) holds ~327-356 MiB RSS outside the guide buffer.
+	if (IsMako(FrameGen()) && Libs::Graphics::MakoVariant::Current() == Libs::Graphics::MakoVariant::Kind::Program) {
+		mib += 360L;
+	}
+	return mib;
 }
 long FgGpuMiB() {
 	if (GtaFgQuality()) return FgNeedMiBFor(FgLiveLines(), FgRenderExtent());
@@ -6930,7 +6935,7 @@ void PssrLive::Presented(uint64_t id, bool generated) {
 	                                                      (unsigned long long)id, generated, MonoSec() * 1e3);
 	static FgQuality::PairTracker pairs; // serialized by the presentation thread
 	const uint32_t lines = g_fg_live_lines.load(std::memory_order_acquire);
-	const bool valid = lines && lines == FgLiveLines() && lines == g_fg.lines.load() && FgWanted();
+	const bool valid = lines && lines == FgLiveLines() && (!FgGuidesWanted() || lines == g_fg.lines.load()) && FgWanted();
 	if (pairs.Present(id, generated, valid)) g_fg_pairs.fetch_add(1);
 }
 
@@ -8862,14 +8867,16 @@ void SetFrameGen(FrameGenMode m) {
 uint32_t FgPresenterWorkingHeight() {
 	return FgWorkingHeight();
 }
-void FgNoteExternalPresenter(uint64_t bytes) {
+void FgNoteExternalPresenter(uint32_t display_w, uint32_t display_h, uint64_t bytes) {
 	if (!LiveFrameGenOptIn()) return;
-	const uint32_t lines = g_fg.lines.load(std::memory_order_acquire);
-	if (lines == 0 || g_fg_live_lines.load(std::memory_order_acquire) == lines) return;
+	const bool guides = FgGuidesWanted();
+	const uint32_t expected = guides ? g_fg.lines.load(std::memory_order_acquire) : FgLiveLines();
+	if (expected == 0 || display_h != expected || display_w != display_h * 16u / 9u) return;
+	if (g_fg_live_lines.load(std::memory_order_acquire) == display_h) return;
 	g_fg_presenter_bytes.store(bytes, std::memory_order_relaxed);
-	g_fg_live_lines.store(lines, std::memory_order_release);
-	LogJson("{\"event\":\"framegen_quality\",\"side\":\"presenter_external\",\"lines\":%u,\"bytes\":%llu}", lines,
-	        static_cast<unsigned long long>(bytes));
+	g_fg_live_lines.store(display_h, std::memory_order_release);
+	LogJson("{\"event\":\"framegen_quality\",\"side\":\"presenter_external\",\"display\":[%u,%u],\"lines\":%u,\"bytes\":%llu}",
+	        display_w, display_h, display_h, static_cast<unsigned long long>(bytes));
 }
 void FgNotePresenterMemory(uint32_t display_w, uint32_t display_h, uint64_t bytes) {
 	if (!LiveFrameGenOptIn()) return;
@@ -8906,9 +8913,12 @@ void FgPresenterFailed() {
 }
 bool FgPresenterCanStart() {
 	if (!GtaFgQuality()) return true;
-	if (g_fg.state.load(std::memory_order_acquire) != 2 || !FgWanted()) return false;
+	if (!FgWanted()) return false;
+	const bool guides = FgGuidesWanted();
+	if (guides && g_fg.state.load(std::memory_order_acquire) != 2) return false;
 	const auto ms = ReadMemState(true);
-	const long need = g_fg_presenter_need.load();
+	long need = guides ? g_fg_presenter_need.load() : FgGpuMiB();
+	if (need < 0) need = FgGpuMiB();
 	if (PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) return true;
 	FgPresenterFailed();
 	SetFgStatus("Frame generation stopped. Insufficient memory or GTT headroom for the presenter.");
@@ -9960,7 +9970,7 @@ int FgBufferFd(const FgFrame&, uint64_t*) {
 int FgBufferFd(uint64_t*, uint64_t*) {
 	return -1;
 }
-void FgNoteExternalPresenter(uint64_t) {}
+void FgNoteExternalPresenter(uint32_t, uint32_t, uint64_t) {}
 void FgNoteFlip(int) {}
 uint64_t FgFlipBoundary(int) {
 	return 0;

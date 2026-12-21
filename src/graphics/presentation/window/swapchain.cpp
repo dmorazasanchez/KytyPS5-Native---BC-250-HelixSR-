@@ -2579,8 +2579,19 @@ static bool DynSmooth() {
 	return on;
 }
 
+static vk::Extent2D MakoWorkingExtent(vk::Extent2D real) {
+	const uint32_t wh = NativeUpscaler::FgPresenterWorkingHeight();
+	if (wh == 0 || real.height <= wh) return real;
+	return {static_cast<uint32_t>(static_cast<uint64_t>(real.width) * wh / real.height), wh};
+}
+
+static uint64_t MakoEstimateBytes(vk::Extent2D extent, bool lsfg) {
+	const uint64_t px = static_cast<uint64_t>(extent.width) * extent.height;
+	return lsfg ? (px * 16u + (32ull << 20)) : (px * 14u + (50ull << 20));
+}
+
 // MAKO FG's generator for this flip (2x or dynamic), made anew when the variant row changed what runs. Null: none
-// (the presenter cannot start frame generation yet).
+// (the presenter cannot start frame generation yet or it failed).
 MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
 	if (const uint32_t e = MakoVariant::Epoch().load(std::memory_order_relaxed); e != mako_epoch) {
 		if (mako != nullptr) {
@@ -2597,12 +2608,13 @@ MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
 		if (mako_fail_told) ImagePipeline::ClearFallback("framegen");
 		mako_fail_told = false;
 	}
+	if (mako_fail_told) return nullptr;
 	if (mako == nullptr) {
 		if (!NativeUpscaler::FgPresenterCanStart()) return nullptr;
 		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler,
 		                                                 FrameGen::Lsfg() ? MakoFrameGen::Backend::Lsfg : MakoFrameGen::Backend::Mako);
 	}
-	if (mako->Failed() && !mako_fail_told) {
+	if (mako->Failed()) {
 		// (off until the variant or the setting changes; its reason is in the log above)
 		mako_fail_told = true;
 		if (mako->IsLsfg()) {
@@ -2610,6 +2622,9 @@ MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
 		} else {
 			ImagePipeline::ReportFallback("framegen", "MAKO FG", "Off", "MAKO FG did not start (its program or model: see the log)");
 		}
+		mako.reset();
+		NativeUpscaler::FgPresenterFailed();
+		return nullptr;
 	}
 	return mako.get();
 }
@@ -2754,24 +2769,55 @@ bool Presenter::Impl::DynamicTick() {
 		v.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
 		return window.graphic_ctx.device.createImageView(&v, nullptr, &f.view) == vk::Result::eSuccess;
 	};
+	const vk::Extent2D work_extent = (mk && B != nullptr && (B->frame->image.usage & vk::ImageUsageFlagBits::eTransferSrc))
+	                                     ? MakoWorkingExtent(extent)
+	                                     : extent;
+	Frame*             work_a      = nullptr;
+	Frame*             work_b      = nullptr;
+	auto               prepare_mako_input = [&](Frame& src, Frame*& work_out, MakoFrameGen::FrameRef* out_ref) {
+		if (work_extent != extent) {
+			if (!(src.image.usage & vk::ImageUsageFlagBits::eTransferSrc)) return false;
+			work_out = frames.Acquire(work_extent, src.image.format);
+			if (!work_out->Configure(window.graphic_ctx, work_extent, src.image.format, true) || !ensure_view(*work_out)) {
+				frames.Release(work_out);
+				work_out = nullptr;
+				return false;
+			}
+			work_out->source_flags = src.source_flags;
+			work_out->blank        = false;
+			work_out->fg_boundary  = src.fg_boundary;
+			src.Transit(command->Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+			work_out->Transit(command->Handle(), vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+			vk::ImageBlit blit {};
+			blit.srcSubresource = blit.dstSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+			blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
+			blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(work_extent.width), static_cast<int32_t>(work_extent.height), 1};
+			command->Handle().blitImage(src.image.image, vk::ImageLayout::eTransferSrcOptimal, work_out->image.image,
+			                            vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+			work_out->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+			*out_ref = {work_out->view, work_extent, src.IsHdr(), src.IsLinear(), work_out->image.format, src.fg_boundary,
+			            work_out->image.image};
+			return true;
+		}
+		if (!ensure_view(src)) return false;
+		src.Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+		*out_ref = {src.view, extent, src.IsHdr(), src.IsLinear(), src.image.format, src.fg_boundary, src.image.image};
+		return true;
+	};
 	if (usable && !ready && B->guides_ok && mk) {
 		// MAKO FG: each real frame into its history once, in order (A first when the pair does not follow the last one).
 		command            = &present_scheduler.BeginCommand();
 		const bool follows = fg_pair_b == A.frame;
-		bool       in      = ensure_view(*A.frame) && ensure_view(*B->frame);
-		if (in && !follows) {
+		bool       in      = true;
+		MakoFrameGen::FrameRef ref_a {}, ref_b {};
+		if (!follows) {
 			mako->Reset();
-			A.frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
-			in = mako->RecordInputDynamic(command->Handle(),
-			                              {A.frame->view, extent, A.frame->IsHdr(), A.frame->IsLinear(), A.frame->image.format, A.frame->fg_boundary, A.frame->image.image},
-			                              nullptr);
+			in = prepare_mako_input(*A.frame, work_a, &ref_a) && mako->RecordInputDynamic(command->Handle(), ref_a, nullptr);
 		}
-		B->frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
-		if (in) {
-			in = mako->RecordInputDynamic(command->Handle(),
-			                              {B->frame->view, extent, B->frame->IsHdr(), B->frame->IsLinear(), B->frame->image.format, B->frame->fg_boundary, B->frame->image.image},
-			                              &B->guides); // (consumes the guides)
+		if (in && prepare_mako_input(*B->frame, work_b, &ref_b)) {
+			in = mako->RecordInputDynamic(command->Handle(), ref_b, &B->guides); // (consumes the guides)
 		} else {
+			in = false;
 			NativeUpscaler::FgRelease(B->guides.set);
 		}
 		ready = in && mako->Schedule();
@@ -2810,7 +2856,7 @@ bool Presenter::Impl::DynamicTick() {
 	bool   dumping   = false;
 	if (usable && ready && wanted) {
 		if (command == nullptr) command = &present_scheduler.BeginCommand();
-		const vk::Extent2D out_extent = mk ? extent : fg->OutputExtent(extent);
+		const vk::Extent2D out_extent = mk ? work_extent : fg->OutputExtent(extent);
 		generated        = frames.Acquire(out_extent, B->frame->image.format);
 		generated->source_flags = B->frame->source_flags;
 		generated->blank        = false;
@@ -2823,7 +2869,7 @@ bool Presenter::Impl::DynamicTick() {
 		if (mk) { // (MAKO FG reads its own history copies of A and B)
 			shown = static_cast<bool>(generated->image.usage & vk::ImageUsageFlagBits::eStorage) && ensure_view(*generated);
 			if (shown) {
-				NativeUpscaler::FgNoteExternalPresenter(105ull << 20);
+				NativeUpscaler::FgNoteExternalPresenter(out_extent.width, out_extent.height, MakoEstimateBytes(out_extent, false));
 				mako->RecordOutputAt(command->Handle(),
 				                     {generated->view, out_extent, B->frame->IsHdr(), B->frame->IsLinear(), generated->image.format, 0, generated->image.image},
 				                     phase);
@@ -2841,6 +2887,14 @@ bool Presenter::Impl::DynamicTick() {
 			mako->Submitted(tick);
 		} else {
 			fg->Submitted(tick);
+		}
+		if (work_a != nullptr) {
+			work_a->present_tick = tick;
+			frames.Release(work_a);
+		}
+		if (work_b != nullptr) {
+			work_b->present_tick = tick;
+			frames.Release(work_b);
 		}
 		if (dumping) { present_scheduler.Wait(tick); fg->DumpWrite(); }
 		A.frame->present_tick = std::max(A.frame->present_tick, tick); // read by this submission
@@ -2923,6 +2977,8 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 		return false;
 	}
 	const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
+	const vk::Extent2D work_extent = (real.image.usage & vk::ImageUsageFlagBits::eTransferSrc) ? MakoWorkingExtent(extent) : extent;
+	const bool         scaled      = work_extent != extent;
 	auto ensure_view = [&](Frame& f) {
 		if (f.view) return true;
 		vk::ImageViewCreateInfo v {};
@@ -2930,10 +2986,23 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 		v.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
 		return window.graphic_ctx.device.createImageView(&v, nullptr, &f.view) == vk::Result::eSuccess;
 	};
-	if (!ensure_view(real)) return false;
-	Frame* generated = frames.Acquire(extent, real.image.format);
-	if (!generated->Configure(window.graphic_ctx, extent, real.image.format, true) ||
+	if (!scaled && !ensure_view(real)) return false;
+	Frame* work = nullptr;
+	if (scaled) {
+		work = frames.Acquire(work_extent, real.image.format);
+		if (!work->Configure(window.graphic_ctx, work_extent, real.image.format, true) || !ensure_view(*work)) {
+			frames.Release(work);
+			mako->Reset();
+			return false;
+		}
+		work->source_flags = real.source_flags;
+		work->blank        = false;
+		work->fg_boundary  = real.fg_boundary;
+	}
+	Frame* generated = frames.Acquire(work_extent, real.image.format);
+	if (!generated->Configure(window.graphic_ctx, work_extent, real.image.format, true) ||
 	    !(generated->image.usage & vk::ImageUsageFlagBits::eStorage) || !ensure_view(*generated)) {
+		if (work != nullptr) frames.Release(work);
 		frames.Release(generated);
 		mako->Reset();
 		return false;
@@ -2944,14 +3013,32 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	generated->fg_boundary  = 0;
 	generated->fg_parent    = real.fg_boundary;
 	generated->fg_detail    = nullptr;
-	const MakoFrameGen::FrameRef source {real.view, extent, real.IsHdr(), real.IsLinear(), real.image.format, real.fg_boundary, real.image.image};
 	auto& input = present_scheduler.BeginCommand();
-	real.Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	if (scaled) {
+		real.Transit(input.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+		work->Transit(input.Handle(), vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+		vk::ImageBlit blit {};
+		blit.srcSubresource = blit.dstSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
+		blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(work_extent.width), static_cast<int32_t>(work_extent.height), 1};
+		input.Handle().blitImage(real.image.image, vk::ImageLayout::eTransferSrcOptimal, work->image.image,
+		                         vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+		work->Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	} else {
+		real.Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	}
+	const Frame&                 in_frame = scaled ? *work : real;
+	const MakoFrameGen::FrameRef source {in_frame.view, work_extent, real.IsHdr(), real.IsLinear(), in_frame.image.format,
+	                                     real.fg_boundary, in_frame.image.image};
 	SubmitInfo     in_submit;
 	const bool     recorded = mako->RecordInput(input.Handle(), source, &in_submit);
 	const uint64_t in_tick  = present_scheduler.Submit(in_submit);
 	mako->Submitted(in_tick);
 	real.present_tick = std::max(real.present_tick, in_tick);
+	if (work != nullptr) {
+		work->present_tick = in_tick;
+		frames.Release(work);
+	}
 	if (!recorded || !mako->Schedule()) {
 		frames.Release(generated);
 		// The first frame of a history only primes it: shown now and again at the next vblank, as a skipped FSR 3 one.
@@ -2961,13 +3048,13 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	auto& output = present_scheduler.BeginCommand();
 	generated->Transit(output.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
 	SubmitInfo out_submit;
-	mako->RecordOutput(output.Handle(), {generated->view, extent, real.IsHdr(), real.IsLinear(), generated->image.format, 0, generated->image.image},
+	mako->RecordOutput(output.Handle(), {generated->view, work_extent, real.IsHdr(), real.IsLinear(), generated->image.format, 0, generated->image.image},
 	                   &out_submit);
 	generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
 	const uint64_t tick    = present_scheduler.Submit(out_submit);
 	mako->Submitted(tick);
 	// The live PSSR session counts real/generated pairs once the presenter reports its interpolation height.
-	NativeUpscaler::FgNoteExternalPresenter(mako->IsLsfg() ? (95ull << 20) : (105ull << 20));
+	NativeUpscaler::FgNoteExternalPresenter(work_extent.width, work_extent.height, MakoEstimateBytes(work_extent, mako->IsLsfg()));
 	generated->present_tick = tick;
 	auto& main              = layers[0];
 	if (main.frame != nullptr) frames.Release(main.frame);

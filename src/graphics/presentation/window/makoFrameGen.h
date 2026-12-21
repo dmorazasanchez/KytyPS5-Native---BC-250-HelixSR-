@@ -124,6 +124,7 @@ private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 	LocalPtr              m_local;
+	bool                  m_in_use = false;
 };
 
 } // namespace Libs::Graphics::MakoFrameGen

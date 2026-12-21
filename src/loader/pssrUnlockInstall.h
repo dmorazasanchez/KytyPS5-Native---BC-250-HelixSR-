@@ -174,14 +174,15 @@ inline bool Install(Program* p) {
 		return refuse("the upscaler is not one the native boundary serves: ", up != nullptr ? up : "(unset)");
 	}
 	if (eq("KYTY_NATIVE_GPU", "0") || std::getenv("KYTY_NATIVE_GPU_NULL") != nullptr) return refuse("the native GPU path is off");
-	// Frame generation: off, FSR 3 (fsr3, fsr3_dynamic, auto), or MAKO FG with Kyty's runtime (KYTY_MAKO_FG_RUNTIME=kyty, or unset
-	// without KYTY_MAKO_FG_HOST: makoRuntime.cpp LocalSelected), whose guides and HUD-less frame this route provides
-	// (nativeUpscaler.cpp PssrFrameGen). MAKO's own program is not ported to it.
+	// Frame generation: off, FSR 3 (fsr3, fsr3_dynamic, auto), LSFG (lsfg), or MAKO FG with Kyty's runtime
+	// (KYTY_MAKO_FG_RUNTIME=kyty, or unset without KYTY_MAKO_FG_HOST: makoRuntime.cpp LocalSelected), whose guides and
+	// HUD-less frame this route provides (nativeUpscaler.cpp PssrFrameGen). MAKO's own program is not ported to it.
 	const bool mako_kyty = Libs::Graphics::MakoVariant::FromEnv() != Libs::Graphics::MakoVariant::Kind::Program; // (makoVariant.h)
 	if (const char* fg = std::getenv("KYTY_FRAMEGEN"); fg != nullptr && *fg != '\0' && std::strcmp(fg, "off") != 0 &&
 	                                                   std::strcmp(fg, "fsr3") != 0 && std::strcmp(fg, "fsr3_dynamic") != 0 &&
-	                                                   std::strcmp(fg, "auto") != 0 && !((std::strcmp(fg, "mako") == 0 || std::strcmp(fg, "mako_dynamic") == 0) && mako_kyty)) {
-		return refuse("frame generation is on and neither FSR 3 nor MAKO FG in Kyty's runtime (the ones ported to this route): ", fg);
+	                                                   std::strcmp(fg, "auto") != 0 && std::strcmp(fg, "lsfg") != 0 &&
+	                                                   !((std::strcmp(fg, "mako") == 0 || std::strcmp(fg, "mako_dynamic") == 0) && mako_kyty)) {
+		return refuse("frame generation is on and neither FSR 3, LSFG nor MAKO FG in Kyty's runtime (the ones ported to this route): ", fg);
 	}
 	// (1800 / 1440 / 2160: the size HLX makes, stretched into the title's output, nativeUpscaler.cpp InitDevice; 1080 is
 	// the game's own upscaler told of a 1080p screen, which leaves nothing for the route)
