@@ -431,8 +431,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		}
 	}
 	// KYTY_FRAMEGEN=mako (makoFrameGen.h): the timeline semaphore shared with mako-fg-host. LSFG shares one with
-	// libkyty-lsfg.so's device and can be chosen during play: asked for too where its files are on this PC. Not otherwise.
-	if ((Libs::Graphics::MakoFrameGen::Selected() || Libs::Graphics::MakoFrameGen::LsfgMissing()[0] == '\0') &&
+	// libkyty-lsfg.so's device and can be chosen during play: asked for too where its files are on this PC or under
+	// live PSSR switching (KYTY_PSSR_LIVE). Not otherwise.
+	if ((Libs::Graphics::MakoFrameGen::Selected() || Libs::Graphics::MakoFrameGen::LsfgMissing()[0] == '\0' ||
+	     std::getenv("KYTY_PSSR_LIVE") != nullptr) &&
 	    graphics.dma_buf_import_enabled) {
 		graphics.external_semaphore_fd_enabled = add(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 	}

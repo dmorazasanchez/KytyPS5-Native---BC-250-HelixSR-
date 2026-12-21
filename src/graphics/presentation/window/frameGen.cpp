@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -181,6 +182,24 @@ bool Lsfg() {
 	return NativeUpscaler::IsLsfg(NativeUpscaler::FrameGen());
 }
 
+namespace {
+std::atomic<bool>& NativeMotionCell() {
+	static std::atomic<bool> cell {[] {
+		const char* value = std::getenv("KYTY_FRAMEGEN_BACKEND");
+		return value != nullptr && std::strcmp(value, "native-motion") == 0;
+	}()};
+	return cell;
+}
+} // namespace
+
+void SetNativeMotion(bool on) {
+	NativeMotionCell().store(on, std::memory_order_relaxed);
+}
+
+bool NativeMotion() {
+	return NativeMotionCell().load(std::memory_order_relaxed);
+}
+
 bool Active() {
 	static std::chrono::steady_clock::time_point checked {};
 	if (!Enabled()) {
@@ -246,8 +265,7 @@ struct Generator::Impl {
 	NativeViews native_pending {};
 	std::deque<std::pair<uint64_t, NativeViews>> native_inflight;
 	static bool NativeWanted() {
-		const char* value = std::getenv("KYTY_FRAMEGEN_BACKEND");
-		return value && std::strcmp(value, "native-motion") == 0;
+		return NativeMotion();
 	}
 	template<size_t N> void NativeFreeViews(std::array<vk::ImageView, N>& views) {
 		for (auto& view: views) {
@@ -2249,6 +2267,10 @@ bool Mako() {
 	return false;
 }
 bool Lsfg() {
+	return false;
+}
+void SetNativeMotion(bool) {}
+bool NativeMotion() {
 	return false;
 }
 bool Active() {

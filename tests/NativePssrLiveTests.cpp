@@ -206,5 +206,49 @@ int main() {
 	t.Step(i);
 	i.quarantine = true;
 	Check(t.Step(i) == Action::Failed && !t.Request(fg), "lost GPU retirement never triggers eviction");
+	// Live FG backend switching: MakoFlow 1440p -> Fsr3 1440p -> Lsfg 1440p -> Off, draining in between.
+	{
+		Transaction sw;
+		const Choice mako_1440 {1080, true, true, 1440, FgBackend::MakoFlow};
+		const Choice fsr3_1440 {1080, true, true, 1440, FgBackend::Fsr3};
+		const Choice lsfg_1440 {1080, true, true, 1440, FgBackend::Lsfg};
+		const Choice off_1080 {1080, true, false};
+		Input s {1, 1080, true, true, false, false, false, true, false, false, 0, true, 0, 0};
+		Prove(sw, s, boot);
+		Check(sw.Step(s) == Action::Commit, "sw boot commit");
+		Check(sw.Request(mako_1440) && sw.Step(s) == Action::StartFg && sw.target.fg_backend == FgBackend::MakoFlow,
+		      "start MakoFlow 1440p");
+		s.fg_on = true; s.fg_idle = false; s.fg_lines_live = 1440; s.pairs += 3;
+		Prove(sw, s, mako_1440);
+		Check(sw.Step(s) == Action::Commit && sw.committed == mako_1440, "commit MakoFlow 1440p");
+		// Switch MakoFlow -> Fsr3 at same 1440p: must stop & drain first, not skip DrainFg.
+		Check(sw.Request(fsr3_1440) && !sw.change_helper && sw.Step(s) == Action::StopFg, "MakoFlow -> Fsr3 stops FG");
+		s.fg_on = false;
+		Check(sw.Step(s) == Action::Frame && sw.phase == Phase::DrainFg, "waits for fg_idle before starting Fsr3");
+		s.fg_idle = true; s.fg_lines_live = 0;
+		Check(sw.Step(s) == Action::StartFg && sw.target.fg_backend == FgBackend::Fsr3, "starts Fsr3 after drain");
+		s.fg_on = true; s.fg_idle = false; s.fg_lines_live = 1440; s.pairs += 3;
+		Prove(sw, s, mako_1440);
+		Check(sw.Step(s) == Action::Frame && sw.committed == mako_1440, "old backend proof rejected");
+		Prove(sw, s, fsr3_1440);
+		Check(sw.Step(s) == Action::Commit && sw.committed == fsr3_1440, "commit Fsr3 1440p");
+		// Switch Fsr3 -> Lsfg, simulate fg_failed -> rolls back to Fsr3.
+		Check(sw.Request(lsfg_1440) && sw.Step(s) == Action::StopFg, "Fsr3 -> Lsfg stops FG");
+		s.fg_on = false; s.fg_idle = true; s.fg_lines_live = 0;
+		Check(sw.Step(s) == Action::StartFg && sw.target.fg_backend == FgBackend::Lsfg, "starts Lsfg");
+		s.fg_failed = true;
+		Check(sw.Step(s) == Action::Rollback && sw.target == fsr3_1440, "Lsfg failure rolls back to Fsr3");
+		s.fg_failed = false;
+		Check(sw.Step(s) == Action::StartFg && sw.target.fg_backend == FgBackend::Fsr3, "restarts Fsr3 on rollback");
+		s.fg_on = true; s.fg_idle = false; s.fg_lines_live = 1440; s.pairs += 3;
+		Prove(sw, s, fsr3_1440);
+		Check(sw.Step(s) == Action::Commit && sw.rollback && sw.committed == fsr3_1440, "restored Fsr3 after rollback");
+		// Turn off.
+		Check(sw.Request(off_1080) && sw.Step(s) == Action::StopFg, "Fsr3 -> Off stops FG");
+		s.fg_on = false; s.fg_idle = true; s.fg_lines_live = 0;
+		sw.Step(s);
+		Prove(sw, s, off_1080);
+		Check(sw.Step(s) == Action::Commit && sw.committed == off_1080, "commit Off");
+	}
 	std::printf("NativePssrLiveTests: %d checks passed\n", checks);
 }

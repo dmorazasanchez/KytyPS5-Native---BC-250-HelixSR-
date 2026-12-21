@@ -43,6 +43,9 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <bit>
 #include <cerrno>
 #include <sys/stat.h>
@@ -251,6 +254,35 @@ public:
 		}
 		frame->busy = false;
 		m_free.push_back(frame);
+	}
+
+	// Frees idle GPU frames in the free list so FG / resolution switches return their RAM/GTT immediately.
+	// Keeps at most one free frame matching `keep_extent` (if non-zero) to avoid reallocating on the next flip.
+	void TrimIdle(vk::Extent2D keep_extent = {}) {
+		Common::LockGuard lock(m_mutex);
+		bool              kept  = keep_extent.width == 0 || keep_extent.height == 0;
+		size_t            freed = 0;
+		uint64_t          bytes = 0;
+		for (auto* f: m_free) {
+			if (f->image.image == nullptr || !m_scheduler.IsFree(f->present_tick)) {
+				continue;
+			}
+			if (!kept && f->image.extent.width == keep_extent.width && f->image.extent.height == keep_extent.height) {
+				kept = true;
+				continue;
+			}
+			bytes += static_cast<uint64_t>(f->image.extent.width) * f->image.extent.height * 4u;
+			if (f->view != nullptr) {
+				m_window.graphic_ctx.device.destroyImageView(f->view, nullptr);
+				f->view = nullptr;
+			}
+			m_window.graphic_ctx.DeleteImage(f->image);
+			++freed;
+		}
+		if (freed > 0) {
+			std::fprintf(stderr, "presenter: trimmed %zu idle frame(s) (~%llu MiB)\n", freed,
+			             static_cast<unsigned long long>(bytes >> 20u));
+		}
 	}
 
 private:
@@ -2579,6 +2611,12 @@ static bool DynSmooth() {
 	return on;
 }
 
+static void TrimHostHeap() {
+#if defined(__GLIBC__)
+	malloc_trim(0);
+#endif
+}
+
 static vk::Extent2D MakoWorkingExtent(vk::Extent2D real) {
 	const uint32_t wh = NativeUpscaler::FgPresenterWorkingHeight();
 	if (wh == 0 || real.height <= wh) return real;
@@ -2593,10 +2631,15 @@ static uint64_t MakoEstimateBytes(vk::Extent2D extent, bool lsfg) {
 // MAKO FG's generator for this flip (2x or dynamic), made anew when the variant row changed what runs. Null: none
 // (the presenter cannot start frame generation yet or it failed).
 MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
+	auto keep_ext = [&]() -> vk::Extent2D {
+		return layers[0].frame ? vk::Extent2D {layers[0].frame->image.extent.width, layers[0].frame->image.extent.height} : vk::Extent2D {};
+	};
 	if (const uint32_t e = MakoVariant::Epoch().load(std::memory_order_relaxed); e != mako_epoch) {
 		if (mako != nullptr) {
 			std::fprintf(stderr, "[MAKO FG] variant changed to %s during play: a new generator\n", MakoVariant::Value(MakoVariant::Current()));
 			mako.reset();
+			frames.TrimIdle(keep_ext());
+			TrimHostHeap();
 		}
 		if (mako_fail_told) ImagePipeline::ClearFallback("framegen"); // (the new one gets its own try)
 		mako_fail_told = false;
@@ -2605,6 +2648,8 @@ MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
 	// LSFG (Cralant's PR 68) is the Generator's other backend: one Generator, made for the one chosen.
 	if (mako != nullptr && mako->IsLsfg() != FrameGen::Lsfg()) {
 		mako.reset();
+		frames.TrimIdle(keep_ext());
+		TrimHostHeap();
 		if (mako_fail_told) ImagePipeline::ClearFallback("framegen");
 		mako_fail_told = false;
 	}
@@ -2623,6 +2668,8 @@ MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
 			ImagePipeline::ReportFallback("framegen", "MAKO FG", "Off", "MAKO FG did not start (its program or model: see the log)");
 		}
 		mako.reset();
+		frames.TrimIdle(keep_ext());
+		TrimHostHeap();
 		NativeUpscaler::FgPresenterFailed();
 		return nullptr;
 	}
@@ -2631,11 +2678,24 @@ MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
 
 // A flip's real frame in dynamic mode (`real` owned: busy). False: not this mode or not such a frame.
 bool Presenter::Impl::EnqueueDynamic(Frame& real) {
+	auto keep_ext = [&]() -> vk::Extent2D {
+		return layers[0].frame ? vk::Extent2D {layers[0].frame->image.extent.width, layers[0].frame->image.extent.height} : vk::Extent2D {};
+	};
 	if (!FrameGen::Dynamic() || !FrameGen::Active()) {
 		if (fg_was_dynamic) {
 			FlushDynamic();
-			fg.reset(); // the 2x mode or none: its own generator, fresh
-			if (mako != nullptr) mako->Reset(); // (MAKO FG's 2x: a new history)
+			if (fg != nullptr) {
+				fg.reset(); // the 2x mode or none: its own generator, fresh
+				frames.TrimIdle(keep_ext());
+				TrimHostHeap();
+			}
+			if (!FrameGen::Active() && mako != nullptr) {
+				mako.reset();
+				frames.TrimIdle(keep_ext());
+				TrimHostHeap();
+			} else if (mako != nullptr) {
+				mako->Reset(); // (MAKO FG's 2x: a new history)
+			}
 			fg_was_dynamic = false;
 		}
 		return false;
@@ -2646,13 +2706,25 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 	// KYTY_FRAMEGEN=mako_dynamic: MAKO FG generates (Kyty's runtime, at the phase's time t), else FSR 3.
 	const bool mk = FrameGen::Mako();
 	if (!fg_was_dynamic) {
-		fg.reset();
+		if (fg != nullptr) {
+			fg.reset();
+			frames.TrimIdle(keep_ext());
+			TrimHostHeap();
+		}
 		if (mako != nullptr) mako->Reset();
 		fg_was_dynamic = true;
 	}
 	if (mk) {
-		fg.reset();
-		if (mako != nullptr && mako->IsLsfg()) mako.reset(); // (LSFG runs 2x only)
+		if (fg != nullptr) {
+			fg.reset();
+			frames.TrimIdle(keep_ext());
+			TrimHostHeap();
+		}
+		if (mako != nullptr && mako->IsLsfg()) {
+			mako.reset(); // (LSFG runs 2x only)
+			frames.TrimIdle(keep_ext());
+			TrimHostHeap();
+		}
 		if (MakoGenerator() == nullptr) return false;
 		static bool told = false;
 		if (!mako->CanDynamic() && !told) {
@@ -2661,7 +2733,11 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 			                     "(MAKO FG variant flow or game): MAKO FG's program generates nothing at it\n");
 		}
 	} else {
-		mako.reset();
+		if (mako != nullptr) {
+			mako.reset();
+			frames.TrimIdle(keep_ext());
+			TrimHostHeap();
+		}
 		if (fg == nullptr) {
 			fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
 		}
@@ -3066,16 +3142,36 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 }
 
 bool Presenter::Impl::TryFrameGen(Frame& real) {
+    auto keep_ext = [&]() -> vk::Extent2D {
+        return layers[0].frame ? vk::Extent2D {layers[0].frame->image.extent.width, layers[0].frame->image.extent.height} : vk::Extent2D {};
+    };
     if (FrameGen::Mako() || FrameGen::Lsfg()) { // (MAKO FG and LSFG: the same 2x path, makoFrameGen.h)
-        fg.reset(); // (FSR 3's FidelityFX contexts and images go: one generator at a time)
-        if (!FrameGen::Active()) { mako.reset(); return false; } // (its program ends and the shared images go)
+        if (fg != nullptr) {
+            fg.reset(); // (FSR 3's FidelityFX contexts and images go: one generator at a time)
+            frames.TrimIdle(keep_ext());
+            TrimHostHeap();
+        }
+        if (!FrameGen::Active()) {
+            if (mako != nullptr) {
+                mako.reset(); // (its program ends and the shared images go)
+                frames.TrimIdle(keep_ext());
+                TrimHostHeap();
+            }
+            return false;
+        }
         return TryMakoFrameGen(real);
     }
-    mako.reset();
+    if (mako != nullptr) {
+        mako.reset();
+        frames.TrimIdle(keep_ext());
+        TrimHostHeap();
+    }
 
 	if (fg_reclaim.valid()) {
         if (fg_reclaim.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
         fg_reclaim.get();
+        frames.TrimIdle(keep_ext());
+        TrimHostHeap();
     }
     if (!FrameGen::Active()) {
         if (NativeUpscaler::LiveFrameGenSession()) {
@@ -3088,12 +3184,15 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
                     fg_reclaim = std::async(std::launch::async, [old = std::move(fg)]() mutable {
                         std::fprintf(stderr,"[live FG] Vulkan reclaim begin\n");
                         old.reset();
+                        TrimHostHeap();
                         std::fprintf(stderr,"[live FG] Vulkan reclaim complete\n");
                     });
                 }
             }
-        } else {
+        } else if (fg != nullptr) {
             fg.reset();
+            frames.TrimIdle(keep_ext());
+            TrimHostHeap();
         }
         return false;
     }

@@ -3,6 +3,7 @@
 #include "common/quietPlay.h"
 #include "common/threads.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "graphics/presentation/window/frameGen.h"
 #include "graphics/presentation/window/makoFrameGen.h"
 #include "graphics/presentation/window/makoVariant.h"
 
@@ -47,6 +48,9 @@
 #include <unistd.h>
 #include <sched.h>
 #include <cstddef>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1730,12 +1734,62 @@ bool FgTrackerGoWanted() {
 	return on && PssrVerify();
 }
 PssrFgOffer MatchFgOfferLocked(const Snapshot& s);
+namespace {
+inline void TrimHostHeap() {
+#if defined(__GLIBC__)
+	malloc_trim(0);
+#endif
+}
+} // namespace
 // Frame generation the PSSR route hands its guides to: FSR 3 (fixed 2x) or MAKO FG (2x or its dynamic cadence; Kyty's
 // runtime reads the same guides and HUD-less frame, MAKO FG's program only the real frames). g_pssr_fg_backend is the
 // last FG chosen (KYTY_FRAMEGEN at start, a later SetFrameGen): a live start on the route (PssrLive's StartFg) uses it.
 constexpr bool PssrRouteFg(FrameGenMode m) { return m == FrameGenMode::Fsr3 || IsMako(m) || IsLsfg(m); }
 std::atomic<int> g_pssr_fg_backend {static_cast<int>(FrameGenMode::Fsr3)};
 FrameGenMode PssrFgBackend() { return static_cast<FrameGenMode>(g_pssr_fg_backend.load(std::memory_order_relaxed)); }
+PssrLive::FgBackend CurrentPssrFgBackend() {
+	using B = PssrLive::FgBackend;
+	const auto m = FrameGen();
+	if (IsLsfg(m)) return B::Lsfg;
+	if (m == FrameGenMode::MakoDynamic) return B::MakoDynamic;
+	if (m == FrameGenMode::Mako) {
+		const auto v = Libs::Graphics::MakoVariant::Current();
+		if (v == Libs::Graphics::MakoVariant::Kind::Program) return B::MakoProgram;
+		if (v == Libs::Graphics::MakoVariant::Kind::Game) return B::MakoGame;
+		return B::MakoFlow;
+	}
+	return Libs::Graphics::FrameGen::NativeMotion() ? B::NativeMotion : B::Fsr3;
+}
+FrameGenMode ApplyPssrFgBackend(PssrLive::FgBackend b) {
+	using B = PssrLive::FgBackend;
+	namespace V = Libs::Graphics::MakoVariant;
+	Libs::Graphics::FrameGen::SetNativeMotion(b == B::NativeMotion);
+	FrameGenMode mode = FrameGenMode::Fsr3;
+	switch (b) {
+		case B::Fsr3:
+		case B::NativeMotion: mode = FrameGenMode::Fsr3; break;
+		case B::MakoFlow:
+			V::SetCurrent(V::Kind::Flow);
+			mode = FrameGenMode::Mako;
+			break;
+		case B::MakoGame:
+			V::SetCurrent(V::Kind::Game);
+			mode = FrameGenMode::Mako;
+			break;
+		case B::MakoDynamic:
+			V::SetCurrent(V::Kind::Flow);
+			mode = FrameGenMode::MakoDynamic;
+			break;
+		case B::MakoProgram:
+			V::SetCurrent(V::Kind::Program);
+			mode = FrameGenMode::Mako;
+			break;
+		case B::Lsfg: mode = FrameGenMode::Lsfg; break;
+		default: mode = FrameGenMode::Fsr3; break;
+	}
+	g_pssr_fg_backend.store(static_cast<int>(mode), std::memory_order_relaxed);
+	return mode;
+}
 std::mutex              g_work_mutex;
 std::condition_variable g_work_cv;
 std::deque<Work>        g_work;
@@ -2117,7 +2171,7 @@ FgQuality::Params FgParams() {
 }
 // What live FG at `lines` needs, with the render size's guide planes: FgQuality's estimated resources and fixed overhead,
 // never below the previous estimate. `native_allocated`: the guide buffer is already held (a resume after a pause).
-long FgNeedMiBFor(uint32_t lines, std::pair<uint32_t, uint32_t> render, bool native_allocated = false) {
+long FgNeedMiBFor(uint32_t lines, std::pair<uint32_t, uint32_t> render, bool native_allocated = false, bool program_host = false) {
 	const auto out  = FgOutputExtent();
 	const auto plan = FgQuality::MakePlan(out.first, out.second, lines, render.first, render.second, Prof().taa_guide_lines, 2160);
 	if (!plan.Ok()) return -1;
@@ -2126,7 +2180,8 @@ long FgNeedMiBFor(uint32_t lines, std::pair<uint32_t, uint32_t> render, bool nat
 	const long held = native_allocated ? static_cast<long>(g_fg_native_bytes.load() >> 20u) : 0;
 	long mib = std::max(need, floor - held);
 	// MAKO FG's external host process (mako-fg-host) holds ~327-356 MiB RSS outside the guide buffer.
-	if (IsMako(FrameGen()) && Libs::Graphics::MakoVariant::Current() == Libs::Graphics::MakoVariant::Kind::Program) {
+	const bool host = program_host || (IsMako(FrameGen()) && Libs::Graphics::MakoVariant::Current() == Libs::Graphics::MakoVariant::Kind::Program);
+	if (host) {
 		mib += 360L;
 	}
 	return mib;
@@ -2391,6 +2446,8 @@ void FgRetireFinish() {
         return;
     }
     if (retired.cpu) munmap(retired.cpu,retired.size);
+    Libs::LibKernel::Memory::DemoteUnusedAutomaticBlocks(true);
+    TrimHostHeap();
     const auto after=ReadMemState(true);
     g_fg_presenter_need.store(-1);
     g_fg_native_bytes.store(0);
@@ -3308,6 +3365,12 @@ void TeardownHlx(bool failed_start = false) {
 	HlxTierStop();
 	g_dev.ok = false;
 	g_fit_out_extent.store(false);
+	g_fit_need_in.store(0, std::memory_order_relaxed);
+	g_fit_need_out.store(0, std::memory_order_relaxed);
+	g_fit_grows.store(0, std::memory_order_relaxed);
+	g_fit_full.store(false, std::memory_order_relaxed);
+	Libs::LibKernel::Memory::DemoteUnusedAutomaticBlocks(true);
+	TrimHostHeap();
 	g_server_state.store(failed_start || !clean ? -1 : 0);
 	// -1 can be retried, -2 quarantines an import until process exit.
 	g_dev.state.store(!clean ? -2 : failed_start ? -1 : 0, std::memory_order_release);
@@ -6755,12 +6818,17 @@ bool RequestLocked(Choice next) {
 		g_live_note = "This frame generation quality is not offered for the 3840 x 2160 output.";
 		return false;
 	}
+	if (next.fg && next.fg_backend == PssrLive::FgBackend::Lsfg && Libs::Graphics::MakoFrameGen::LsfgMissing()[0] != '\0') {
+		g_live_note = "LSFG requires libkyty-lsfg.so and Lossless.dll.";
+		return false;
+	}
 	if (next.fg && (!g_native_tx.committed.fg || next.fg_lines != g_native_tx.committed.fg_lines ||
-	                next.height != g_native_tx.committed.height)) {
+	                next.height != g_native_tx.committed.height || next.fg_backend != g_native_tx.committed.fg_backend)) {
 		// Early refusal only; StartFg checks again after the old allocation is really gone. What the running FG holds
 		// (its native buffer and the presenter's sized images, both measured) is released before that start.
 		const auto ms   = ReadMemState(true);
-		const long need = FgNeedMiBFor(next.fg_lines, {next.height * 16u / 9u, next.height});
+		const long need = FgNeedMiBFor(next.fg_lines, {next.height * 16u / 9u, next.height}, false,
+		                               next.fg_backend == PssrLive::FgBackend::MakoProgram);
 		const long held = g_native_tx.committed.fg && g_fg.state.load(std::memory_order_acquire) == 2
 		                      ? static_cast<long>((g_fg_native_bytes.load() + g_fg_presenter_bytes.load(std::memory_order_relaxed)) >> 20u) : 0L;
 		const long gtt  = ms.gpu < 0 ? ms.gpu : std::max(0L, ms.gpu - held);
@@ -6809,7 +6877,8 @@ bool NativeTick(uint32_t height, uint64_t id) {
 				boot_fg = false;
 			}
 		}
-		tx.target = Normalize({height, g_upscaler.load() == int(UpscalerKind::HlxDlss), boot_fg, boot_fg ? FgLiveLines() : 0u});
+		tx.target = Normalize({height, g_upscaler.load() == int(UpscalerKind::HlxDlss), boot_fg, boot_fg ? FgLiveLines() : 0u,
+		                       boot_fg ? CurrentPssrFgBackend() : FgBackend::Fsr3});
 		if (!tx.deadline) tx.deadline = MonoSec() + 40;
 	}
 	const auto engine = GtaLiveRender::Engine(g.engine.load());
@@ -6829,10 +6898,10 @@ bool NativeTick(uint32_t height, uint64_t id) {
 	g_pssr_verifying.store(tx.phase == Phase::Boot || tx.phase == Phase::Verify, std::memory_order_release);
 	const auto target = tx.target;
 	if (a != Action::Frame && a != Action::Spatial) {
-		std::fprintf(stderr, "[pssr-live] id=%llu action=%s target=%s/%u/fg%u/%up packet_h=%u fg_live=%u pairs=%llu verified=%u rollback=%d reason=%s\n",
+		std::fprintf(stderr, "[pssr-live] id=%llu action=%s target=%s/%u/fg%u/%s/%up packet_h=%u fg_live=%u pairs=%llu verified=%u rollback=%d reason=%s\n",
 		             (unsigned long long)id, ActionName(a), target.dlss ? "dlss" : "fsr4", target.height,
-		             unsigned(target.fg), target.fg_lines, height, in.fg_lines_live, (unsigned long long)in.pairs, tx.verified,
-		             tx.rollback, tx.reason);
+		             unsigned(target.fg), FgBackendKey(target.fg_backend), target.fg_lines, height, in.fg_lines_live,
+		             (unsigned long long)in.pairs, tx.verified, tx.rollback, tx.reason);
 	}
 	switch (a) {
 	case Action::StopFg:
@@ -6849,7 +6918,8 @@ bool NativeTick(uint32_t height, uint64_t id) {
 		}
 		g_pssr_fg_start_refused.store(false, std::memory_order_release);
 		const auto ms = ReadMemState(true);
-		const long need = FgNeedMiBFor(target.fg_lines, {height * 16u / 9u, height});
+		const long need = FgNeedMiBFor(target.fg_lines, {height * 16u / 9u, height}, false,
+		                               target.fg_backend == FgBackend::MakoProgram);
 		if (!FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) {
 			std::fprintf(stderr, "[pssr-live] fg start blocked by memory guard lines=%u avail=%ld gtt=%ld/%ld need=%ld psi=%.2f\n",
 			             target.fg_lines, ms.available, ms.gpu, ms.gpu_limit, need, ms.stall);
@@ -6857,11 +6927,11 @@ bool NativeTick(uint32_t height, uint64_t id) {
 			break;
 		}
 		g_pssr_fg_mem_blocked.store(false, std::memory_order_release);
-		std::fprintf(stderr, "[pssr-live] fg start lines=%u avail=%ld gtt=%ld/%ld need=%ld\n", target.fg_lines, ms.available, ms.gpu,
-		             ms.gpu_limit, need);
+		std::fprintf(stderr, "[pssr-live] fg start backend=%s lines=%u avail=%ld gtt=%ld/%ld need=%ld\n",
+		             FgBackendKey(target.fg_backend), target.fg_lines, ms.available, ms.gpu, ms.gpu_limit, need);
 		int failed = -1;
 		g_fg.state.compare_exchange_strong(failed, 0);
-		SetFrameGen(PssrFgBackend()); // (FSR 3 or MAKO FG: what was chosen last)
+		SetFrameGen(ApplyPssrFgBackend(target.fg_backend));
 		break;
 	}
 	case Action::Retire:
@@ -6873,6 +6943,8 @@ bool NativeTick(uint32_t height, uint64_t id) {
 		return false;
 	case Action::Spatial: return false;
 	case Action::Start:
+		Libs::LibKernel::Memory::DemoteUnusedAutomaticBlocks(true);
+		TrimHostHeap();
 		g_upscaler.store(int(target.dlss ? UpscalerKind::HlxDlss : UpscalerKind::Hlx));
 		g_hlx_healthy.store(true);
 		g_hlx_good.store(0);
@@ -7049,7 +7121,9 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	if (PssrVerify()) {
 		const bool sampled = PssrSamples() || PssrVerifying();
 		const bool fg_on = PssrRouteFg(FrameGenMode(fg_mode));
-		g_proof[id % kSlots] = {id, {r.height, !PssrExposure(), fg_on, fg_on ? FgLiveLines() : 0u}, s->live_camera, false, s->fg_set, sampled};
+		g_proof[id % kSlots] = {id, {r.height, !PssrExposure(), fg_on, fg_on ? FgLiveLines() : 0u,
+		                             fg_on ? CurrentPssrFgBackend() : PssrLive::FgBackend::Fsr3},
+		                        s->live_camera, false, s->fg_set, sampled};
 	}
 	g_pssr.history = next;
 	g_pssr.context_generation = e.context_generation;

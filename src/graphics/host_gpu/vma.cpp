@@ -159,6 +159,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	static const bool native_primary = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_PRIMARY");
+		return v != nullptr && v[0] != '\0' && v[0] != '0';
+	}();
+	// In native primary mode, large presenter / FG images get dedicated allocations so destroying them
+	// calls vkFreeMemory immediately and returns GTT/RAM pages to the kernel instead of caching VMA blocks.
+	if (native_primary && static_cast<uint64_t>(image_info.extent.width) * image_info.extent.height >= 640ull * 360ull) {
+		alloc_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	}
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
 	const auto        result       = static_cast<vk::Result>(

@@ -11,6 +11,7 @@
 #include "loader/graphicsSettings.h"
 #include "libs/controller.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/makoModel.h"
 #include "graphics/presentation/window/makoFrameGen.h"
 #include "graphics/presentation/window/makoVariant.h"
 #include "imgui.h"
@@ -35,7 +36,9 @@ namespace {
 enum class Page : uint8_t { Closed, Main, Graphics, Cheats, Upscaling, Controllers, ConfirmExit, Trainer };
 
 enum MainItem : int { ItemResume, ItemMonitoring, ItemGraphics, ItemUpscaling, ItemCheats, ItemControllers, ItemExit, ItemTrainer, MainItemCount };
-enum UpscalingItem : int { UpItemUpscaler, UpItemRender, UpItemFrameGen, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
+enum UpscalingItem : int { UpItemUpscaler, UpItemRender, UpItemFrameGen, UpItemFrameGenRes, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
+inline bool PssrLiveUpscalingMenu() { return NativeUpscaler::PssrLive::Status().enabled; }
+inline int UpscalingBackItem() { return PssrLiveUpscalingMenu() ? static_cast<int>(UpItemBack) : static_cast<int>(UpItemFrameGenRes); }
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 
 struct MenuState {
@@ -137,7 +140,8 @@ int ItemCount(const MenuState& state) {
         return 1 + static_cast<int>(filtered.size()) + 5;
     }
     if (state.page == Page::Upscaling) {
-        return NativeUpscaler::TitleSupported() ? static_cast<int>(UpItemCount) : 1; // Back only
+        if (!NativeUpscaler::TitleSupported()) return 1; // Back only
+        return PssrLiveUpscalingMenu() ? static_cast<int>(UpItemCount) : static_cast<int>(UpItemFrameGenRes);
     }
     if (state.page == Page::Cheats) {
         return static_cast<int>(Loader::GamePatch::ListCheats().size()) + 1; // Back
@@ -260,12 +264,41 @@ void StepUpscaling(int item, int step) {
             constexpr uint32_t heights[] = {1080, 1296, 1440};
             const unsigned i = next.height == 1080 ? 0 : next.height == 1296 ? 1 : 2;
             next.height = heights[(i + (step < 0 ? 2 : 1)) % 3];
-        } else if (item == UpItemUpscaler) next.dlss = !next.dlss;
-        else if (item == UpItemFrameGen) {
-            // Off -> full output (2160) -> 1440 -> Off. The render size and upscaler stay as they are.
-            const uint32_t lines = FgQuality::Step(PssrLive::kOutputHeight, next.fg ? next.fg_lines : 0u, step);
-            next.fg       = lines != 0;
-            next.fg_lines = lines;
+        } else if (item == UpItemUpscaler) {
+            next.dlss = !next.dlss;
+        } else if (item == UpItemFrameGen) {
+            // Cycle: Off -> FSR 3 -> Native-motion -> MAKO Flow -> MAKO Game -> MAKO Dynamic -> MAKO Program -> LSFG -> Off
+            // (skipping backends whose files are not installed on this PC).
+            const bool mako_model = MakoModel::Installed();
+            const bool mako_host  = !MakoModel::HostPath().empty();
+            const bool lsfg_ok    = Libs::Graphics::MakoFrameGen::LsfgMissing()[0] == '\0';
+            struct Entry { bool fg; PssrLive::FgBackend backend; };
+            std::array<Entry, 8> list {};
+            int n = 0;
+            list[n++] = {false, PssrLive::FgBackend::Fsr3};
+            list[n++] = {true, PssrLive::FgBackend::Fsr3};
+            list[n++] = {true, PssrLive::FgBackend::NativeMotion};
+            if (mako_model) {
+                list[n++] = {true, PssrLive::FgBackend::MakoFlow};
+                list[n++] = {true, PssrLive::FgBackend::MakoGame};
+                list[n++] = {true, PssrLive::FgBackend::MakoDynamic};
+            }
+            if (mako_host) list[n++] = {true, PssrLive::FgBackend::MakoProgram};
+            if (lsfg_ok) list[n++] = {true, PssrLive::FgBackend::Lsfg};
+            int cur = 0;
+            for (int i = 0; i < n; ++i) {
+                if (list[i].fg == next.fg && (!next.fg || list[i].backend == next.fg_backend)) {
+                    cur = i;
+                    break;
+                }
+            }
+            const auto picked = list[(cur + (step < 0 ? n - 1 : 1)) % n];
+            next.fg           = picked.fg;
+            next.fg_backend   = picked.backend;
+            next.fg_lines     = picked.fg ? (next.fg_lines != 0 ? next.fg_lines : 1440u) : 0u;
+        } else if (item == UpItemFrameGenRes) {
+            if (!next.fg) return;
+            next.fg_lines = next.fg_lines == FgQuality::Full(PssrLive::kOutputHeight) ? 1440u : FgQuality::Full(PssrLive::kOutputHeight);
         } else return;
         (void)PssrLive::Request(next);
         g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -416,7 +449,7 @@ void Activate(const MenuState& state) {
         return;
     }
     if (state.page == Page::Upscaling) {
-        if (!NativeUpscaler::TitleSupported() || state.selected == UpItemBack) {
+        if (!NativeUpscaler::TitleSupported() || state.selected == UpscalingBackItem()) {
             SetState({Page::Main, ItemUpscaling, 0});
         } else {
             StepUpscaling(state.selected, 1);
@@ -953,12 +986,15 @@ void DrawGameMenu(vk::Extent2D extent) {
             const std::string up_lbl = wrap(c.dlss ? "HLX DLSS Model E (HDR bridge)" : "HLX FSR 4 (KHL2 exposure)");
             const std::string res_lbl = wrap(c.height == 1080 ? "Performance  1920 x 1080" :
                                              c.height == 1296 ? "Balanced  2304 x 1296" : "Quality  2560 x 1440");
-            const std::string fg_lbl = wrap(!c.fg ? "Off" : c.fg_lines == FgQuality::Full(PssrLive::kOutputHeight)
-                                                                 ? "FSR 3 fixed 2x  3840 x 2160 (full output)"
-                                                                 : "FSR 3 fixed 2x  2560 x 1440");
+            const std::string fg_lbl = wrap(!c.fg ? "Off" : PssrLive::FgBackendName(c.fg_backend));
+            const std::string fgr_lbl = !c.fg ? std::string("Off")
+                                              : wrap(c.fg_lines == FgQuality::Full(PssrLive::kOutputHeight)
+                                                         ? "3840 x 2160 (full output)"
+                                                         : "2560 x 1440");
             row(UpItemUpscaler, view.ready ? "Upscaler (live)" : "Upscaler", up_lbl.c_str());
             row(UpItemRender, view.ready ? "Render resolution (live)" : "Render resolution", res_lbl.c_str());
             row(UpItemFrameGen, view.ready ? "Frame generation (live)" : "Frame generation", fg_lbl.c_str());
+            row(UpItemFrameGenRes, view.ready && c.fg ? "FG resolution (live)" : "FG resolution", fgr_lbl.c_str());
             row(UpItemBack, "Back", nullptr);
             ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
@@ -1016,7 +1052,7 @@ void DrawGameMenu(vk::Extent2D extent) {
                 ? std::string(can_change_fg ? "< " : "") + fg_name + (can_change_fg ? " >" : " (wait)")
                 : std::string("< ") + FrameGenName(pending_fg) + " >" + (g_pending_framegen >= 0 ? " (restart)" : "");
             row(UpItemFrameGen, live_fg ? "Frame generation (live)" : "Frame generation", fg.c_str());
-            row(UpItemBack, "Back", nullptr);
+            row(UpItemFrameGenRes, "Back", nullptr);
             ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
             uint32_t rw = 0, rh = 0, ow = 0, oh = 0;

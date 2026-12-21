@@ -27,6 +27,9 @@ namespace Libs::Graphics::FrameGen {
 [[nodiscard]] bool Mako();
 // LSFG is selected (makoFrameGen.h, Backend::Lsfg: MAKO FG's 2x path) instead of FSR 3. Any thread.
 [[nodiscard]] bool Lsfg();
+// Native-motion backend (KYTY_FRAMEGEN_BACKEND=native-motion, changeable live on PssrLive). Any thread.
+void SetNativeMotion(bool on);
+[[nodiscard]] bool NativeMotion();
 // The setting is on and frame generation is not paused for lack of memory (checked every 250 ms).
 // Presenter thread only.
 [[nodiscard]] bool Active();

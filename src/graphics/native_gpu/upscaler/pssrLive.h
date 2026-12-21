@@ -9,16 +9,42 @@
 namespace NativeUpscaler::PssrLive {
 // The mode-5 route's output is boot-locked to 3840 x 2160 (NativeReady), so FG offers 2160 (full) or 1440 lines.
 inline constexpr uint32_t kOutputHeight = 2160;
+enum class FgBackend : uint8_t {
+	Fsr3 = 0,
+	NativeMotion = 1,
+	MakoFlow = 2,
+	MakoGame = 3,
+	MakoDynamic = 4,
+	MakoProgram = 5,
+	Lsfg = 6,
+	Count = 7
+};
+inline const char* FgBackendName(FgBackend b) {
+	constexpr const char* names[] = {"FSR 3 (2x)", "Native-motion (2x)", "MAKO Flow (2x)", "MAKO Game (2x)",
+	                                 "MAKO Dynamic", "MAKO Program (2x)", "LSFG (2x)"};
+	const auto i = static_cast<unsigned>(b);
+	return i < static_cast<unsigned>(FgBackend::Count) ? names[i] : "FSR 3 (2x)";
+}
+inline const char* FgBackendKey(FgBackend b) {
+	constexpr const char* keys[] = {"fsr3", "native", "mako_flow", "mako_game", "mako_dyn", "mako_prog", "lsfg"};
+	const auto i = static_cast<unsigned>(b);
+	return i < static_cast<unsigned>(FgBackend::Count) ? keys[i] : "fsr3";
+}
 struct Choice {
 	uint32_t height = 1080;
 	bool dlss = true, fg = false;
 	uint32_t fg_lines = 0; // FSR interpolation height while fg; 0 when off (Normalize)
+	FgBackend fg_backend = FgBackend::Fsr3;
 	bool operator==(const Choice&) const = default;
 };
-// FG on without a height means full output; FG off carries no height. Invalid heights are rejected by Request.
+// FG on without a height means full output; FG off carries no height or non-default backend. Invalid heights are rejected by Request.
 constexpr Choice Normalize(Choice c) {
-	if (!c.fg) c.fg_lines = 0;
-	else if (c.fg_lines == 0) c.fg_lines = FgQuality::Full(kOutputHeight);
+	if (!c.fg) {
+		c.fg_lines = 0;
+		c.fg_backend = FgBackend::Fsr3;
+	} else if (c.fg_lines == 0) {
+		c.fg_lines = FgQuality::Full(kOutputHeight);
+	}
 	return c;
 }
 enum class Phase { Boot, Idle, DrainFg, DrainHelper, Resize, Start, Verify, Failed };

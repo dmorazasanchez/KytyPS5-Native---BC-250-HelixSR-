@@ -1095,6 +1095,7 @@ private:
 		VmaAllocationCreateInfo a {};
 		a.usage = host ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 		if (host) a.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+		if (size >= (1ull << 20)) a.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 		VmaAllocationInfo r {};
 		VkBuffer          vb = VK_NULL_HANDLE;
 		if (vmaCreateBuffer(m_g.allocator, reinterpret_cast<const VkBufferCreateInfo*>(&info), &a, &vb, &b.allocation, &r) != VK_SUCCESS) {
