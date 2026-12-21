@@ -96,8 +96,61 @@ struct RuntimeSetting {
 	double cached_orig_value = 0.0;
 };
 
+struct GtaViAddresses {
+	const char* title_id;
+	const char* version;
+	const char* game_name;
+	uint64_t    settings_mgr_ptr;
+	uint64_t    lod_scale;
+	uint64_t    tex_lod_scale_block;
+	uint64_t    small_cull_threshold;
+	uint64_t    max_tex_upgrades;
+	uint64_t    vehicle_lod_bias;
+	uint64_t    lod_fade_dist_block;
+	uint64_t    light_cutoff_dist;
+	uint64_t    light_shadow_cutoff;
+	uint64_t    soft_shadow_filter;
+	uint64_t    world_height_count;
+	uint64_t    world_height_dist;
+	uint64_t    shadow_particle;
+	uint64_t    shadow_alpha_tinted;
+	uint64_t    reflection_map_size;
+	uint64_t    reflection_tree_clip;
+	uint64_t    vol_raymarch;
+	uint64_t    vol_lighting;
+	uint64_t    tree_tessellation;
+	uint64_t    terrain_quality;
+	uint64_t    tessellation_scale;
+	uint64_t    ped_fur_lod_dist;
+	uint64_t    decal_quality;
+	uint64_t    ambient_lighting;
+	uint64_t    bvh_quality;
+	uint64_t    rt_dynamic_shadows;
+	uint64_t    motion_blur;
+	uint64_t    motion_blur_scale;
+	uint64_t    sharpen_enabled;
+	uint64_t    sharpen_intensity;
+	uint64_t    shadow_texel_size;
+	// Startup code patches
+	uint64_t                 patch_directional_shadow_map;
+	uint64_t                 patch_reflection_map_watch0;
+	uint64_t                 patch_reflection_map_size;
+	uint64_t                 patch_hair_sim_quality;
+	uint64_t                 patch_bvh_quality;
+	uint64_t                 patch_rt_lod_light_shadows;
+	// Conflict-watched RVAs
+	uint64_t                 bloom_flare_shared;
+	uint64_t                 watch_rt_dynamic_shadows;
+	std::array<uint64_t, 4>  watch_motion_blur;
+	std::array<uint64_t, 2>  watch_motion_blur_scale;
+	// Binary fingerprints & lod_lock sites
+	std::array<uint64_t, 13> lod_lock_rvas;
+	bool                     is_01547;
+};
+
 // Captured multi-value originals for atomic restore
 struct GtaViCaptured {
+	const GtaViAddresses* addrs = nullptr;
 	bool                  ready = false;
 	std::array<float, 13> tex_lod {};
 	std::array<float, 7>  lod_fade {};
@@ -529,8 +582,8 @@ void LoadRenderPresetRanges(const std::filesystem::path& preset_path,
 void DetectConflicts(EngineState& s) {
 	s.conflict_summary.clear();
 	const auto cheats = GamePatch::ListCheats();
-	// Specifically audit PPSA38500's shared No Bloom / No lens flare write at 0xa727e9.
-	if (s.game == GameId::GtaVi) {
+	// Specifically audit GTA VI's shared No Bloom / No lens flare write (0xa727e9 / 0x97323f).
+	if (s.game == GameId::GtaVi && s.gta.addrs != nullptr) {
 		bool bloom_on = false;
 		bool flare_on = false;
 		for (const auto& c: cheats) {
@@ -539,7 +592,11 @@ void DetectConflicts(EngineState& s) {
 			if (Common::EqualNoCase(c.name, "No lens flare")) flare_on = true;
 		}
 		if (bloom_on && flare_on) {
-			s.conflict_summary = "VI-Patch note: active cheats 'No Bloom' and 'No lens flare' share 0xa727e9 (kept separate from Graphics Settings).";
+			char rva_buf[32];
+			std::snprintf(rva_buf, sizeof(rva_buf), "0x%llx",
+			              static_cast<unsigned long long>(s.gta.addrs->bloom_flare_shared));
+			s.conflict_summary = std::string("VI-Patch note: active cheats 'No Bloom' and 'No lens flare' share ") +
+			                     rva_buf + " (kept separate from Graphics Settings).";
 		}
 	}
 
@@ -575,43 +632,57 @@ void DetectConflicts(EngineState& s) {
 }
 
 // ============================================================================
-// Game 1: PPSA38500 — PPSA38500, 01.002.001 (RAGE 9)
+// Game 1: GTA VI — PPSA38500 01.002.001 & PPSA01547 01.003.001 (RAGE 9)
 // ============================================================================
 namespace GtaVi {
 
-constexpr uint64_t kRvaSettingsMgrPtr      = 0xe76f510;
-constexpr uint64_t kRvaLodScale            = 0xd796908;
-constexpr uint64_t kRvaTexLodScaleBlock    = 0xc38ce00; // float[13]
-constexpr uint64_t kRvaSmallCullThreshold  = 0xa97b700;
-constexpr uint64_t kRvaMaxTexUpgrades      = 0xa97b6fc;
-constexpr uint64_t kRvaVehicleLodBias      = 0xb03b7d0;
-constexpr uint64_t kRvaLodFadeDistBlock    = 0xc684298; // float[7]
-constexpr uint64_t kRvaLightCutoffDist     = 0xb536620;
-constexpr uint64_t kRvaLightShadowCutoff   = 0xb536624;
-constexpr uint64_t kRvaSoftShadowFilter    = 0xbe86d14;
-constexpr uint64_t kRvaWorldHeightCount    = 0xbe87758;
-constexpr uint64_t kRvaWorldHeightDist     = 0xbe8775c;
-constexpr uint64_t kRvaShadowParticle      = 0xbe85dec;
-constexpr uint64_t kRvaShadowAlphaTinted   = 0xbe85ddd;
-constexpr uint64_t kRvaReflectionMapSize   = 0xbed22b8;
-constexpr uint64_t kRvaReflectionTreeClip  = 0xa921c5c;
-constexpr uint64_t kRvaVolRaymarch         = 0xbe44d68;
-constexpr uint64_t kRvaVolLighting         = 0xbe44d6c;
-constexpr uint64_t kRvaTreeTessellation    = 0xc08bb1d;
-constexpr uint64_t kRvaTerrainQuality      = 0xbe8472c;
-constexpr uint64_t kRvaTessellationScale   = 0xa91d250;
-constexpr uint64_t kRvaPedFurLodDist       = 0xc036ce0;
-constexpr uint64_t kRvaDecalQuality        = 0xd3fb78c;
-constexpr uint64_t kRvaAmbientLighting     = 0xd0b548c;
-constexpr uint64_t kRvaBvhQuality          = 0xa919914;
-constexpr uint64_t kRvaRtDynamicShadows    = 0xbe77800;
-constexpr uint64_t kRvaMotionBlur          = 0xc62c3ec;
-constexpr uint64_t kRvaMotionBlurScale     = 0xc62c3f4;
-constexpr uint64_t kRvaSharpenEnabled      = 0xbf0e53f;
-constexpr uint64_t kRvaSharpenIntensity    = 0xbf0e548;
-constexpr uint64_t kRvaShadowTexelSize     = 0xbe86b80; // float[4], 1024.0 / map_size
+constexpr GtaViAddresses kPpsa38500 {
+    "PPSA38500", "01.002.001", "PPSA38500",
+    0xe76f510, 0xd796908, 0xc38ce00, 0xa97b700, 0xa97b6fc, 0xb03b7d0, 0xc684298,
+    0xb536620, 0xb536624, 0xbe86d14, 0xbe87758, 0xbe8775c, 0xbe85dec, 0xbe85ddd,
+    0xbed22b8, 0xa921c5c, 0xbe44d68, 0xbe44d6c, 0xc08bb1d, 0xbe8472c, 0xa91d250,
+    0xc036ce0, 0xd3fb78c, 0xd0b548c, 0xa919914, 0xbe77800, 0xc62c3ec, 0xc62c3f4,
+    0xbf0e53f, 0xbf0e548, 0xbe86b80,
+    0x3f74417, 0x3f73f11, 0x3f73f1f, 0x3f7446d, 0x3f7444f, 0x2f2e07d,
+    0xa727e9, 0x41bc678,
+    {0x38ec0ef, 0x38ec232, 0x4067792, 0x64bbf36},
+    {0x38ec0ef, 0x38ec232},
+    {0x623a11b, 0x623a24b, 0x623a25c, 0x623a264, 0x623a289, 0x623a291, 0x623a2b7, 0x623a2d6,
+     0x623a2e7, 0x623a306, 0x623a337, 0x623a359, 0x623a367},
+    false,
+};
 
-std::vector<ByteSig> Fingerprints() {
+constexpr GtaViAddresses kPpsa01547 {
+    "PPSA01547", "01.003.001", "PPSA01547",
+    0xe68bc40, 0xd6b2348, 0xc2f0c20, 0xa8d2170, 0xa8d216c, 0xaf961e0, 0xc59ea58,
+    0xb4932e0, 0xb4932e4, 0xbde3ab4, 0xbde44f8, 0xbde44fc, 0xbde2b8c, 0xbde2b7d,
+    0xbe2f058, 0xa87dedc, 0xbda1b18, 0xbda1b1c, 0xbfe8eed, 0xbde14cc, 0xa8794d0,
+    0xbf93c40, 0xd3170cc, 0xcfd0dcc, 0xa875ba4, 0xbdd45a0, 0xc546a5c, 0xc546a64,
+    0xbe6b3bf, 0xbe6b3c8, 0xbde3920,
+    0x3d1e2d8, 0x3d1ddc4, 0x3d1ddd2, 0x3d1e32e, 0x3d1e310, 0x2eaba7d,
+    0x97323f, 0x2238f88,
+    {0x37cf7ef, 0x37cf932, 0x3f53ac2, 0x63d20f6},
+    {0x37cf7ef, 0x37cf932},
+    {0x61476f8, 0x6147828, 0x6147839, 0x6147841, 0x6147866, 0x614786e, 0x6147894, 0x61478b3,
+     0x61478c4, 0x61478e3, 0x6147914, 0x6147936, 0x6147944},
+    true,
+};
+
+std::string Hex(uint64_t v) {
+	char buf[24];
+	std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+	return buf;
+}
+
+std::vector<ByteSig> Fingerprints(const GtaViAddresses& a) {
+	if (a.is_01547) {
+		return {
+		    {0x3d1dc6d, {0x4c, 0x8d, 0xa3, 0x18, 0x0c, 0x00, 0x00}},
+		    {0x3d1ddfa, {0xc5, 0xfa, 0x10, 0x83, 0xe8, 0x0c, 0x00, 0x00}},
+		    {0x614764d, {0xc5, 0xfa, 0x10, 0x05, 0xf3, 0xac, 0x56, 0x07}},
+		    {0x1654ff2, {0x48, 0x8d, 0x0d, 0x27, 0xbc, 0xc9, 0x0a}},
+		};
+	}
 	return {
 	    {0x3f73dba, {0x4c, 0x8d, 0xa3, 0x18, 0x0c, 0x00, 0x00}},
 	    {0x3f73f47, {0xc5, 0xfa, 0x10, 0x83, 0xe8, 0x0c, 0x00, 0x00}},
@@ -621,8 +692,9 @@ std::vector<ByteSig> Fingerprints() {
 }
 
 void BuildCatalog(EngineState& s) {
-	s.game_name  = "PPSA38500";
-	s.categories = {
+	const auto& a = *s.gta.addrs;
+	s.game_name   = a.game_name;
+	s.categories  = {
 	    "LOD & Draw Distance",
 	    "Texture Streaming",
 	    "Shadows",
@@ -633,196 +705,213 @@ void BuildCatalog(EngineState& s) {
 	};
 
 	auto add = [&](RuntimeSetting st) { s.settings.push_back(std::move(st)); };
+	const std::vector<uint64_t> lod_watched(a.lod_lock_rvas.begin(), a.lod_lock_rvas.end());
+	const std::vector<uint64_t> mb_watched(a.watch_motion_blur.begin(), a.watch_motion_blur.end());
+	const std::vector<uint64_t> mbs_watched(a.watch_motion_blur_scale.begin(), a.watch_motion_blur_scale.end());
 
 	// 1. LOD & Draw Distance
 	add({"lod_scale", "LOD & Draw Distance", "Geometry LOD Scale",
-	     "Scales world geometry LOD switch distance live (0xd796908). Lower improves CPU/GPU frame time; higher extends detail.",
+	     "Scales world geometry LOD switch distance live (" + Hex(a.lod_scale) + "). Lower improves CPU/GPU frame time; higher extends detail.",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.50, 1.50, 0.05, 1.00, "x"});
 	add({"small_cull_threshold", "LOD & Draw Distance", "Small Object Cull Threshold",
-	     "Screen-size culling threshold for small objects (0xa97b700). Higher culls distant small props sooner.",
+	     "Screen-size culling threshold for small objects (" + Hex(a.small_cull_threshold) + "). Higher culls distant small props sooner.",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.50, 3.00, 0.10, 1.00, "x"});
 	add({"vehicle_lod_bias", "LOD & Draw Distance", "Vehicle LOD Bias",
-	     "Bias applied to vehicle mesh LOD selection (0xb03b7d0).",
+	     "Bias applied to vehicle mesh LOD selection (" + Hex(a.vehicle_lod_bias) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, -1.00, 2.00, 0.10, 0.00, ""});
 	add({"lod_fade_distance", "LOD & Draw Distance", "LOD Fade Transition Distance",
-	     "Coherently scales all 7 LOD fade bands (HD through SLOD4, 0xc684298..0xc6842b0).",
+	     "Coherently scales all 7 LOD fade bands (HD through SLOD4, " + Hex(a.lod_fade_dist_block) + ".." + Hex(a.lod_fade_dist_block + 0x18) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 5.0, 40.0, 2.5, 20.0, "m"});
 	add({"light_cutoff_distance", "LOD & Draw Distance", "Local Light Draw Distance",
-	     "Cutoff distance for local lights and light shadows (0xb536620 / 0xb536624).",
+	     "Cutoff distance for local lights and light shadows (" + Hex(a.light_cutoff_dist) + " / " + Hex(a.light_shadow_cutoff) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 200.0, 1500.0, 50.0, 1000.0, "m"});
 	add({"lod_lock", "LOD & Draw Distance", "Lock Timecycle LOD Multipliers (1.0x)",
 	     "Prevents area/timecycle presets from lowering terrain, grass and environment LOD below 1.0x (13 code sites).",
 	     ControlKind::Toggle, ApplyMode::RestartRequired, {}, 0.0, 1.0, 1.0, 0.0, "",
 	     false, 0, false, 0, false, 0, false, 0, true, 0.0, false, false, false, "",
-	     {0x623a11b, 0x623a24b, 0x623a25c, 0x623a264, 0x623a289, 0x623a291, 0x623a2b7, 0x623a2d6,
-	      0x623a2e7, 0x623a306, 0x623a337, 0x623a359, 0x623a367}});
+	     lod_watched});
 
 	// 2. Texture Streaming
 	add({"tex_lod_scale", "Texture Streaming", "Texture LOD Distance Scale",
-	     "Atomically scales all 13 TexLodScale bands (Global through SLOD4, 0xc38ce00) after engine init.",
+	     "Atomically scales all 13 TexLodScale bands (Global through SLOD4, " + Hex(a.tex_lod_scale_block) + ") after engine init.",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.50, 1.50, 0.10, 1.00, "x"});
 	add({"max_tex_upgrades", "Texture Streaming", "Max Texture Upgrades / Frame",
-	     "Number of streaming texture mip upgrades processed per frame (0xa97b6fc).",
+	     "Number of streaming texture mip upgrades processed per frame (" + Hex(a.max_tex_upgrades) + ").",
 	     ControlKind::IntSlider, ApplyMode::Live, {}, 1.0, 16.0, 1.0, 5.0, ""});
 
 	// 3. Shadows
 	add({"directional_shadow_map", "Shadows", "Directional Shadow Map Size",
-	     "Sets DirectionalShadowQuality tier in ApplySettings (0x3f74417). Affects shadow map GPU allocation.",
+	     "Sets DirectionalShadowQuality tier in ApplySettings (" + Hex(a.patch_directional_shadow_map) + "). Affects shadow map GPU allocation.",
 	     ControlKind::Selector, ApplyMode::RestartRequired,
 	     {"Low (1280)", "Medium (1536)", "High (2048)", "Ultra (4096)"}, 0, 3, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
-	     {0x3f74417}});
+	     {a.patch_directional_shadow_map}});
 	add({"soft_shadow_filter", "Shadows", "Soft Shadow Filter Quality",
-	     "Runtime soft-shadow filter kernel (0xbe86d14: 2=Low, 7=Med, 11=High, 12=Ultra).",
+	     "Runtime soft-shadow filter kernel (" + Hex(a.soft_shadow_filter) + ": 2=Low, 7=Med, 11=High, 12=Ultra).",
 	     ControlKind::Selector, ApplyMode::Live,
 	     {"Low (2)", "Medium (7)", "High (11)", "Ultra (12)"}, 0, 3, 1, 3, ""});
 	add({"world_height_shadows", "Shadows", "World Height Shadows",
-	     "Coherently updates world height shadow cascade count (1..8) and distance (50..400m) (0xbe87758/75c).",
+	     "Coherently updates world height shadow cascade count (1..8) and distance (50..400m) (" + Hex(a.world_height_count) + " / " + Hex(a.world_height_dist) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.0, 1.0, 0.25, 0.0, ""});
 	add({"shadow_particle", "Shadows", "Particle Shadows",
-	     "Enables or disables shadow casting from particles (0xbe85dec).",
+	     "Enables or disables shadow casting from particles (" + Hex(a.shadow_particle) + ").",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, ""});
 	add({"shadow_alpha_tinted", "Shadows", "Alpha-Tinted Shadows",
-	     "Enables or disables alpha-tinted shadow rendering (0xbe85ddd).",
+	     "Enables or disables alpha-tinted shadow rendering (" + Hex(a.shadow_alpha_tinted) + ").",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, ""});
 
 	// 4. Reflections & Volumetrics
 	add({"reflection_map_size", "Reflections & Volumetrics", "Environment Reflection Map",
-	     "Sets environment reflection cubemap size in ApplySettings (0x3f73f1f: 128 vs 256).",
+	     "Sets environment reflection cubemap size in ApplySettings (" + Hex(a.patch_reflection_map_size) + ": 128 vs 256).",
 	     ControlKind::Selector, ApplyMode::RestartRequired,
 	     {"Low (128)", "High (256)"}, 0, 1, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
-	     {0x3f73f11, 0x3f73f1f}});
+	     {a.patch_reflection_map_watch0, a.patch_reflection_map_size}});
 	add({"reflection_tree_clip", "Reflections & Volumetrics", "Reflection Tree Clip Distance",
-	     "Distance beyond which trees are clipped in reflections (0xa921c5c).",
+	     "Distance beyond which trees are clipped in reflections (" + Hex(a.reflection_tree_clip) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.5, 10.0, 0.5, 2.5, "m"});
 	add({"volumetrics_raymarch", "Reflections & Volumetrics", "Volumetrics Raymarch Quality",
-	     "Runtime volumetric fog & cloud raymarch tier (0xbe44d68).",
+	     "Runtime volumetric fog & cloud raymarch tier (" + Hex(a.vol_raymarch) + ").",
 	     ControlKind::Selector, ApplyMode::Live,
 	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
 	add({"volumetrics_lighting", "Reflections & Volumetrics", "Volumetrics Lighting Quality",
-	     "Runtime volumetric lighting tier (0xbe44d6c).",
+	     "Runtime volumetric lighting tier (" + Hex(a.vol_lighting) + ").",
 	     ControlKind::Selector, ApplyMode::Live,
 	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
 
 	// 5. Vegetation, Terrain & Hair
 	add({"tree_tessellation", "Vegetation, Terrain & Hair", "Tree Tessellation",
-	     "Enables or disables tree trunk/branch tessellation (0xc08bb1d).",
+	     "Enables or disables tree trunk/branch tessellation (" + Hex(a.tree_tessellation) + ").",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 0, ""});
 	add({"terrain_quality", "Vegetation, Terrain & Hair", "Terrain Quality",
-	     "Runtime terrain detail quality tier (0xbe8472c).",
+	     "Runtime terrain detail quality tier (" + Hex(a.terrain_quality) + ").",
 	     ControlKind::Selector, ApplyMode::Live,
 	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
 	add({"tessellation_scale", "Vegetation, Terrain & Hair", "Tessellation Scale",
-	     "Runtime geometric tessellation scale factor (0xa91d250).",
+	     "Runtime geometric tessellation scale factor (" + Hex(a.tessellation_scale) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.0, 1.5, 0.25, 1.0, "x"});
 	add({"ped_fur_lod_dist", "Vegetation, Terrain & Hair", "Character Fur / Hair LOD Distance",
-	     "Distance at which character fur/hair simplifies (0xc036ce0).",
+	     "Distance at which character fur/hair simplifies (" + Hex(a.ped_fur_lod_dist) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 5.0, 40.0, 2.5, 23.0, "m"});
 	add({"hair_sim_quality", "Vegetation, Terrain & Hair", "Hair Simulation Quality",
-	     "Sets HairSimulationQuality iteration tier in ApplySettings (0x3f7446d).",
+	     "Sets HairSimulationQuality iteration tier in ApplySettings (" + Hex(a.patch_hair_sim_quality) + ").",
 	     ControlKind::Selector, ApplyMode::RestartRequired,
 	     {"Low (6/40)", "Medium (7/80)", "High (8/100)", "Ultra (10/120)"}, 0, 3, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
-	     {0x3f7446d}});
+	     {a.patch_hair_sim_quality}});
 	add({"decal_quality", "Vegetation, Terrain & Hair", "Decal Quality",
-	     "Runtime surface decal quality tier (0xd3fb78c).",
+	     "Runtime surface decal quality tier (" + Hex(a.decal_quality) + ").",
 	     ControlKind::Selector, ApplyMode::Live,
 	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 2, ""});
 	add({"ambient_lighting_quality", "Vegetation, Terrain & Hair", "Ambient Lighting Quality",
-	     "Runtime ambient lighting tier (0xd0b548c).",
+	     "Runtime ambient lighting tier (" + Hex(a.ambient_lighting) + ").",
 	     ControlKind::Selector, ApplyMode::Live,
 	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, ""});
 
 	// 6. Ray Tracing
 	add({"bvh_quality", "Ray Tracing", "RT BVH Geometry Quality",
-	     "Sets ray-tracing BVH acceleration structure quality tier in ApplySettings (0x3f7444f). Preserves native RT.",
+	     "Sets ray-tracing BVH acceleration structure quality tier in ApplySettings (" + Hex(a.patch_bvh_quality) + "). Preserves native RT.",
 	     ControlKind::Selector, ApplyMode::RestartRequired,
 	     {"Low", "Medium", "High", "Ultra"}, 0, 3, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
-	     {0x3f7444f}});
+	     {a.patch_bvh_quality}});
 	add({"rt_dynamic_shadows", "Ray Tracing", "RT Dynamic Shadows",
-	     "Enables or disables dynamic ray-traced shadows runtime flag (0xbe77800).",
+	     "Enables or disables dynamic ray-traced shadows runtime flag (" + Hex(a.rt_dynamic_shadows) + ").",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
-	     {0x41bc678}});
+	     {a.watch_rt_dynamic_shadows}});
 	add({"rt_lod_light_shadows", "Ray Tracing", "RT LOD Light Shadows",
-	     "Controls ray-traced shadows on distant LOD lights (0x2f2e07d).",
+	     "Controls ray-traced shadows on distant LOD lights (" + Hex(a.patch_rt_lod_light_shadows) + ").",
 	     ControlKind::Toggle, ApplyMode::RestartRequired, {}, 0, 1, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
-	     {0x2f2e07d}});
+	     {a.patch_rt_lod_light_shadows}});
 
 	// 7. Post-Processing
 	add({"motion_blur", "Post-Processing", "Motion Blur",
-	     "Runtime motion blur enable toggle (0xc62c3ec). Detects conflict with VI-Patch No Motion Blur.",
+	     "Runtime motion blur enable toggle (" + Hex(a.motion_blur) + "). Detects conflict with VI-Patch No Motion Blur.",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, "",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
-	     {0x38ec0ef, 0x38ec232, 0x4067792, 0x64bbf36}, {"No Motion Blur"}});
+	     mb_watched, {"No Motion Blur"}});
 	add({"motion_blur_scale", "Post-Processing", "Motion Blur Strength",
-	     "Runtime motion blur intensity scale (0xc62c3f4). Detects conflict with VI-Patch No Motion Blur.",
+	     "Runtime motion blur intensity scale (" + Hex(a.motion_blur_scale) + "). Detects conflict with VI-Patch No Motion Blur.",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.0, 1.5, 0.10, 1.0, "x",
 	     false, 0, false, 0, false, 0, false, 0, false, 0, false, false, false, "",
-	     {0x38ec0ef, 0x38ec232}, {"No Motion Blur"}});
+	     mbs_watched, {"No Motion Blur"}});
 	add({"sharpen_enabled", "Post-Processing", "In-Game Sharpening",
-	     "Runtime post-process sharpening toggle (0xbf0e53f).",
+	     "Runtime post-process sharpening toggle (" + Hex(a.sharpen_enabled) + ").",
 	     ControlKind::Toggle, ApplyMode::Live, {}, 0, 1, 1, 1, ""});
 	add({"sharpen_intensity", "Post-Processing", "Sharpening Intensity",
-	     "Runtime post-process sharpening strength (0xbf0e548).",
+	     "Runtime post-process sharpening strength (" + Hex(a.sharpen_intensity) + ").",
 	     ControlKind::FloatSlider, ApplyMode::Live, {}, 0.0, 1.0, 0.05, 0.15, ""});
 }
 
 void ApplyStartup(EngineState& s) {
-	// 1. DirectionalShadowQuality (0x3f74417): UI 0=1280(tier 1), 1=1536(tier 0), 2=2048(tier 2), 3=4096(tier 3)
+	const auto& a = *s.gta.addrs;
+	// 1. DirectionalShadowQuality: UI 0=1280(tier 1), 1=1536(tier 0), 2=2048(tier 2), 3=4096(tier 3)
 	if (auto* st = FindSetting(s, "directional_shadow_map"); st && st->has_override && !st->conflict) {
 		static constexpr uint32_t kMap[4] = {1u, 0u, 2u, 3u};
 		const int idx = std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 3);
 		const uint32_t tier = kMap[idx];
 		std::vector<uint8_t> patch = {0xb8, static_cast<uint8_t>(tier & 0xff), 0x00, 0x00, 0x00, 0x90};
-		if (ApplyStartupCodePatches(s, {{0x3f74417, {0x8b, 0x83, 0x64, 0x0c, 0x00, 0x00}, patch}})) {
+		if (ApplyStartupCodePatches(s, {{a.patch_directional_shadow_map, {0x8b, 0x83, 0x64, 0x0c, 0x00, 0x00}, patch}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] PPSA38500 startup applied directional_shadow_map=%d (tier %u)\n", idx, tier);
+			::printf("[GraphicsSettings] %s startup applied directional_shadow_map=%d (tier %u)\n", s.title_id.c_str(), idx, tier);
 		}
 	}
-	// 2. ReflectionQuality map size (0x3f73f1f: setg cl -> mov cl, 0/1; nop)
+	// 2. ReflectionQuality map size (setg cl -> mov cl, 0/1; nop)
 	if (auto* st = FindSetting(s, "reflection_map_size"); st && st->has_override && !st->conflict) {
 		const uint8_t high = st->desired_value >= 0.5 ? 1u : 0u;
-		if (ApplyStartupCodePatches(s, {{0x3f73f1f, {0x0f, 0x9f, 0xc1}, {0xb1, high, 0x90}}})) {
+		if (ApplyStartupCodePatches(s, {{a.patch_reflection_map_size, {0x0f, 0x9f, 0xc1}, {0xb1, high, 0x90}}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] PPSA38500 startup applied reflection_map_size=%s\n", high ? "256" : "128");
+			::printf("[GraphicsSettings] %s startup applied reflection_map_size=%s\n", s.title_id.c_str(), high ? "256" : "128");
 		}
 	}
-	// 3. HairSimulationQuality (0x3f7446d: mov eax, [rbx+0xce4] -> mov eax, tier; nop)
+	// 3. HairSimulationQuality (mov eax, [rbx+0xce4] -> mov eax, tier; nop)
 	if (auto* st = FindSetting(s, "hair_sim_quality"); st && st->has_override && !st->conflict) {
 		const uint8_t tier = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 3));
-		if (ApplyStartupCodePatches(s, {{0x3f7446d, {0x8b, 0x83, 0xe4, 0x0c, 0x00, 0x00}, {0xb8, tier, 0, 0, 0, 0x90}}})) {
+		if (ApplyStartupCodePatches(s, {{a.patch_hair_sim_quality, {0x8b, 0x83, 0xe4, 0x0c, 0x00, 0x00}, {0xb8, tier, 0, 0, 0, 0x90}}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] PPSA38500 startup applied hair_sim_quality=%u\n", tier);
+			::printf("[GraphicsSettings] %s startup applied hair_sim_quality=%u\n", s.title_id.c_str(), tier);
 		}
 	}
-	// 4. BvhQuality (0x3f7444f: mov eax, [rbx+0xcbc] -> mov eax, tier; nop)
+	// 4. BvhQuality (mov eax, [rbx+0xcbc] -> mov eax, tier; nop)
 	if (auto* st = FindSetting(s, "bvh_quality"); st && st->has_override && !st->conflict) {
 		const uint8_t tier = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(st->desired_value)), 0, 3));
-		if (ApplyStartupCodePatches(s, {{0x3f7444f, {0x8b, 0x83, 0xbc, 0x0c, 0x00, 0x00}, {0xb8, tier, 0, 0, 0, 0x90}}})) {
+		if (ApplyStartupCodePatches(s, {{a.patch_bvh_quality, {0x8b, 0x83, 0xbc, 0x0c, 0x00, 0x00}, {0xb8, tier, 0, 0, 0, 0x90}}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] PPSA38500 startup applied bvh_quality=%u\n", tier);
+			::printf("[GraphicsSettings] %s startup applied bvh_quality=%u\n", s.title_id.c_str(), tier);
 		}
 	}
-	// 5. RtLODLightShadows (0x2f2e07d: mov cl, [rbx+0x13c] -> mov cl, 0/1; nop*4)
+	// 5. RtLODLightShadows (mov cl, [rbx+0x13c] -> mov cl, 0/1; nop*4)
 	if (auto* st = FindSetting(s, "rt_lod_light_shadows"); st && st->has_override && !st->conflict) {
 		const uint8_t on = st->desired_value >= 0.5 ? 1u : 0u;
-		if (ApplyStartupCodePatches(s, {{0x2f2e07d, {0x8a, 0x8b, 0x3c, 0x01, 0x00, 0x00}, {0xb1, on, 0x90, 0x90, 0x90, 0x90}}})) {
+		if (ApplyStartupCodePatches(s, {{a.patch_rt_lod_light_shadows, {0x8a, 0x8b, 0x3c, 0x01, 0x00, 0x00}, {0xb1, on, 0x90, 0x90, 0x90, 0x90}}})) {
 			st->applied_at_startup = true;
 			st->startup_value      = st->desired_value;
-			::printf("[GraphicsSettings] PPSA38500 startup applied rt_lod_light_shadows=%u\n", on);
+			::printf("[GraphicsSettings] %s startup applied rt_lod_light_shadows=%u\n", s.title_id.c_str(), on);
 		}
 	}
-	// 6. LOD Lock (13 verified instructions from Issue #20)
+	// 6. LOD Lock (13 verified instructions redirecting to aligned 8x 1.0f rodata)
 	if (auto* st = FindSetting(s, "lod_lock"); st && st->has_override && st->desired_value >= 0.5 && !st->conflict) {
-		const std::vector<CodePatch> patches = {
+		const std::vector<CodePatch> patches = a.is_01547 ? std::vector<CodePatch> {
+		    {0x61476f8, {0xc5, 0xfa, 0x10, 0x2d, 0xc0, 0xed, 0x56, 0x07}, {0xc5, 0xfa, 0x10, 0x2d, 0x20, 0x26, 0xbe, 0x03}},
+		    {0x6147828, {0xc5, 0xfa, 0x10, 0x05, 0xf0, 0xec, 0x56, 0x07}, {0xc5, 0xfa, 0x10, 0x05, 0xf0, 0x24, 0xbe, 0x03}},
+		    {0x6147839, {0xc5, 0xf8, 0x10, 0x05, 0x83, 0xec, 0x56, 0x07}, {0xc5, 0xf8, 0x10, 0x05, 0xdf, 0x24, 0xbe, 0x03}},
+		    {0x6147841, {0xc5, 0xf8, 0xc6, 0x05, 0x86, 0xec, 0x56, 0x07, 0x48}, {0xc5, 0xf8, 0xc6, 0x05, 0xd6, 0x24, 0xbe, 0x03, 0x48}},
+		    {0x6147866, {0xc5, 0xf8, 0x10, 0x05, 0x6a, 0xec, 0x56, 0x07}, {0xc5, 0xf8, 0x10, 0x05, 0xb2, 0x24, 0xbe, 0x03}},
+		    {0x614786e, {0xc4, 0xe3, 0x79, 0x21, 0x05, 0x50, 0xec, 0x56, 0x07, 0x10}, {0xc4, 0xe3, 0x79, 0x21, 0x05, 0xa8, 0x24, 0xbe, 0x03, 0x10}},
+		    {0x6147894, {0xc5, 0xfa, 0x10, 0x05, 0x40, 0xec, 0x56, 0x07}, {0xc5, 0xfa, 0x10, 0x05, 0x84, 0x24, 0xbe, 0x03}},
+		    {0x61478b3, {0xc5, 0xfb, 0x10, 0x0d, 0x5d, 0xec, 0x56, 0x07}, {0xc5, 0xfb, 0x10, 0x0d, 0x65, 0x24, 0xbe, 0x03}},
+		    {0x61478c4, {0xc5, 0xf8, 0x10, 0x05, 0x34, 0xec, 0x56, 0x07}, {0xc5, 0xf8, 0x10, 0x05, 0x54, 0x24, 0xbe, 0x03}},
+		    {0x61478e3, {0xc5, 0xf9, 0x10, 0x0d, 0x39, 0xec, 0x56, 0x07}, {0xc5, 0xf9, 0x10, 0x0d, 0x35, 0x24, 0xbe, 0x03}},
+		    {0x6147914, {0xc5, 0xfc, 0x10, 0x05, 0xc4, 0xeb, 0x56, 0x07}, {0xc5, 0xfc, 0x10, 0x05, 0x04, 0x24, 0xbe, 0x03}},
+		    {0x6147936, {0xc5, 0xf8, 0x10, 0x05, 0xc6, 0xeb, 0x56, 0x07}, {0xc5, 0xf8, 0x10, 0x05, 0xe2, 0x23, 0xbe, 0x03}},
+		    {0x6147944, {0xc5, 0xfa, 0x10, 0x05, 0xc8, 0xeb, 0x56, 0x07}, {0xc5, 0xfa, 0x10, 0x05, 0xd4, 0x23, 0xbe, 0x03}},
+		} : std::vector<CodePatch> {
 		    {0x623a11b, {0xc5, 0xfa, 0x10, 0x2d, 0x29, 0x09, 0x56, 0x07}, {0xc5, 0xfa, 0x10, 0x2d, 0x25, 0x4e, 0xa4, 0x03}},
 		    {0x623a24b, {0xc5, 0xfa, 0x10, 0x05, 0x59, 0x08, 0x56, 0x07}, {0xc5, 0xfa, 0x10, 0x05, 0xf5, 0x4c, 0xa4, 0x03}},
 		    {0x623a25c, {0xc5, 0xf8, 0x10, 0x05, 0xec, 0x07, 0x56, 0x07}, {0xc5, 0xf8, 0x10, 0x05, 0xe4, 0x4c, 0xa4, 0x03}},
@@ -840,31 +929,32 @@ void ApplyStartup(EngineState& s) {
 		if (ApplyStartupCodePatches(s, patches)) {
 			st->applied_at_startup = true;
 			st->startup_value      = 1.0;
-			::printf("[GraphicsSettings] PPSA38500 startup applied lod_lock (13/13 sites)\n");
+			::printf("[GraphicsSettings] %s startup applied lod_lock (13/13 sites)\n", s.title_id.c_str());
 		}
 	}
 }
 
 bool TryCaptureOriginals(EngineState& s) {
 	if (s.gta.ready) return true;
+	const auto&    a = *s.gta.addrs;
 	const uint64_t b = s.base_vaddr;
 	float lod = 0.0f;
 	float tex0 = 0.0f;
 	uint64_t mgr_outer = 0;
-	if (!SafeRead(b + kRvaLodScale, &lod) || !SafeRead(b + kRvaTexLodScaleBlock, &tex0) ||
-	    !SafeRead(b + kRvaSettingsMgrPtr, &mgr_outer)) {
+	if (!SafeRead(b + a.lod_scale, &lod) || !SafeRead(b + a.tex_lod_scale_block, &tex0) ||
+	    !SafeRead(b + a.settings_mgr_ptr, &mgr_outer)) {
 		return false;
 	}
 	// Wait until CSettingsManager::ApplySettings has initialized the runtime globals cleanly!
 	if (mgr_outer == 0 || lod < 0.05f || lod > 10.0f || tex0 < 0.05f || tex0 > 10.0f) {
 		return false;
 	}
-	if (!SafeReadMem(b + kRvaTexLodScaleBlock, s.gta.tex_lod.data(), sizeof(s.gta.tex_lod)) ||
-	    !SafeReadMem(b + kRvaLodFadeDistBlock, s.gta.lod_fade.data(), sizeof(s.gta.lod_fade))) {
+	if (!SafeReadMem(b + a.tex_lod_scale_block, s.gta.tex_lod.data(), sizeof(s.gta.tex_lod)) ||
+	    !SafeReadMem(b + a.lod_fade_dist_block, s.gta.lod_fade.data(), sizeof(s.gta.lod_fade))) {
 		return false;
 	}
 	float lc = 0.0f, lsc = 0.0f;
-	if (!SafeRead(b + kRvaLightCutoffDist, &lc) || !SafeRead(b + kRvaLightShadowCutoff, &lsc)) {
+	if (!SafeRead(b + a.light_cutoff_dist, &lc) || !SafeRead(b + a.light_shadow_cutoff, &lsc)) {
 		return false;
 	}
 	// Wait until late-initialized world/renderer globals (lod_fade, light_cutoff, reflection_tree_clip,
@@ -874,8 +964,8 @@ bool TryCaptureOriginals(EngineState& s) {
 	}
 	s.gta.light_cutoff        = lc;
 	s.gta.light_shadow_cutoff = lsc;
-	SafeRead(b + kRvaWorldHeightCount, &s.gta.whs_count);
-	SafeRead(b + kRvaWorldHeightDist, &s.gta.whs_dist);
+	SafeRead(b + a.world_height_count, &s.gta.whs_count);
+	SafeRead(b + a.world_height_dist, &s.gta.whs_dist);
 	s.gta.ready = true;
 	return true;
 }
@@ -894,6 +984,7 @@ int32_t IndexToSoftShadowFilter(int idx) {
 
 void ReadbackAll(EngineState& s, bool capture_originals) {
 	if (!s.gta.ready) return;
+	const auto&    a = *s.gta.addrs;
 	const uint64_t b = s.base_vaddr;
 	auto set_eff = [&](const char* id, double val) {
 		if (auto* st = FindSetting(s, id)) {
@@ -916,15 +1007,15 @@ void ReadbackAll(EngineState& s, bool capture_originals) {
 	int32_t i32 = 0;
 	uint8_t u8 = 0;
 
-	if (SafeRead(b + kRvaLodScale, &f)) set_eff("lod_scale", f);
-	if (SafeRead(b + kRvaSmallCullThreshold, &f)) set_eff("small_cull_threshold", f);
-	if (SafeRead(b + kRvaVehicleLodBias, &f)) set_eff("vehicle_lod_bias", f);
-	if (SafeRead(b + kRvaLodFadeDistBlock, &f) && f > 0.0f) set_eff("lod_fade_distance", f);
-	if (SafeRead(b + kRvaLightCutoffDist, &f) && f > 0.0f) set_eff("light_cutoff_distance", f);
-	if (SafeRead(b + kRvaTexLodScaleBlock, &f) && s.gta.tex_lod[0] > 0.01f) set_eff("tex_lod_scale", f / s.gta.tex_lod[0]);
-	if (SafeRead(b + kRvaMaxTexUpgrades, &i32)) set_eff("max_tex_upgrades", i32);
+	if (SafeRead(b + a.lod_scale, &f)) set_eff("lod_scale", f);
+	if (SafeRead(b + a.small_cull_threshold, &f)) set_eff("small_cull_threshold", f);
+	if (SafeRead(b + a.vehicle_lod_bias, &f)) set_eff("vehicle_lod_bias", f);
+	if (SafeRead(b + a.lod_fade_dist_block, &f) && f > 0.0f) set_eff("lod_fade_distance", f);
+	if (SafeRead(b + a.light_cutoff_dist, &f) && f > 0.0f) set_eff("light_cutoff_distance", f);
+	if (SafeRead(b + a.tex_lod_scale_block, &f) && s.gta.tex_lod[0] > 0.01f) set_eff("tex_lod_scale", f / s.gta.tex_lod[0]);
+	if (SafeRead(b + a.max_tex_upgrades, &i32)) set_eff("max_tex_upgrades", i32);
 
-	if (SafeRead(b + kRvaShadowTexelSize, &f) && f > 0.01f) {
+	if (SafeRead(b + a.shadow_texel_size, &f) && f > 0.01f) {
 		const int map_sz = static_cast<int>(std::llround(1024.0 / f));
 		int idx = 1; // 1536
 		if (map_sz <= 1350) idx = 0;      // 1280
@@ -933,30 +1024,30 @@ void ReadbackAll(EngineState& s, bool capture_originals) {
 		else idx = 3;                     // 4096
 		set_eff("directional_shadow_map", idx);
 	}
-	if (SafeRead(b + kRvaSoftShadowFilter, &i32)) set_eff("soft_shadow_filter", SoftShadowFilterToIndex(i32));
-	if (SafeRead(b + kRvaWorldHeightDist, &f)) set_eff("world_height_shadows", std::clamp((f - 50.0) / 350.0, 0.0, 1.0));
-	if (SafeRead(b + kRvaShadowParticle, &u8)) set_eff("shadow_particle", u8 != 0 ? 1.0 : 0.0);
-	if (SafeRead(b + kRvaShadowAlphaTinted, &u8)) set_eff("shadow_alpha_tinted", u8 != 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.soft_shadow_filter, &i32)) set_eff("soft_shadow_filter", SoftShadowFilterToIndex(i32));
+	if (SafeRead(b + a.world_height_dist, &f)) set_eff("world_height_shadows", std::clamp((f - 50.0) / 350.0, 0.0, 1.0));
+	if (SafeRead(b + a.shadow_particle, &u8)) set_eff("shadow_particle", u8 != 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.shadow_alpha_tinted, &u8)) set_eff("shadow_alpha_tinted", u8 != 0 ? 1.0 : 0.0);
 
-	if (SafeRead(b + kRvaReflectionMapSize, &i32) && i32 > 0) set_eff("reflection_map_size", i32 >= 200 ? 1.0 : 0.0);
-	if (SafeRead(b + kRvaReflectionTreeClip, &f)) set_eff("reflection_tree_clip", f);
-	if (SafeRead(b + kRvaVolRaymarch, &i32)) set_eff("volumetrics_raymarch", std::clamp(i32, 0, 3));
-	if (SafeRead(b + kRvaVolLighting, &i32)) set_eff("volumetrics_lighting", std::clamp(i32, 0, 3));
+	if (SafeRead(b + a.reflection_map_size, &i32) && i32 > 0) set_eff("reflection_map_size", i32 >= 200 ? 1.0 : 0.0);
+	if (SafeRead(b + a.reflection_tree_clip, &f)) set_eff("reflection_tree_clip", f);
+	if (SafeRead(b + a.vol_raymarch, &i32)) set_eff("volumetrics_raymarch", std::clamp(i32, 0, 3));
+	if (SafeRead(b + a.vol_lighting, &i32)) set_eff("volumetrics_lighting", std::clamp(i32, 0, 3));
 
-	if (SafeRead(b + kRvaTreeTessellation, &u8)) set_eff("tree_tessellation", u8 != 0 ? 1.0 : 0.0);
-	if (SafeRead(b + kRvaTerrainQuality, &i32)) set_eff("terrain_quality", std::clamp(i32, 0, 3));
-	if (SafeRead(b + kRvaTessellationScale, &f)) set_eff("tessellation_scale", f);
-	if (SafeRead(b + kRvaPedFurLodDist, &f)) set_eff("ped_fur_lod_dist", f);
-	if (SafeRead(b + kRvaDecalQuality, &i32)) set_eff("decal_quality", std::clamp(i32, 0, 3));
-	if (SafeRead(b + kRvaAmbientLighting, &i32)) set_eff("ambient_lighting_quality", std::clamp(i32, 0, 3));
+	if (SafeRead(b + a.tree_tessellation, &u8)) set_eff("tree_tessellation", u8 != 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.terrain_quality, &i32)) set_eff("terrain_quality", std::clamp(i32, 0, 3));
+	if (SafeRead(b + a.tessellation_scale, &f)) set_eff("tessellation_scale", f);
+	if (SafeRead(b + a.ped_fur_lod_dist, &f)) set_eff("ped_fur_lod_dist", f);
+	if (SafeRead(b + a.decal_quality, &i32)) set_eff("decal_quality", std::clamp(i32, 0, 3));
+	if (SafeRead(b + a.ambient_lighting, &i32)) set_eff("ambient_lighting_quality", std::clamp(i32, 0, 3));
 
-	if (SafeRead(b + kRvaBvhQuality, &i32)) set_eff("bvh_quality", std::clamp(i32, 0, 3));
-	if (SafeRead(b + kRvaRtDynamicShadows, &u8)) set_eff("rt_dynamic_shadows", u8 != 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.bvh_quality, &i32)) set_eff("bvh_quality", std::clamp(i32, 0, 3));
+	if (SafeRead(b + a.rt_dynamic_shadows, &u8)) set_eff("rt_dynamic_shadows", u8 != 0 ? 1.0 : 0.0);
 
-	if (SafeRead(b + kRvaMotionBlur, &u8)) set_eff("motion_blur", u8 != 0 ? 1.0 : 0.0);
-	if (SafeRead(b + kRvaMotionBlurScale, &f)) set_eff("motion_blur_scale", f);
-	if (SafeRead(b + kRvaSharpenEnabled, &u8)) set_eff("sharpen_enabled", u8 != 0 ? 1.0 : 0.0);
-	if (SafeRead(b + kRvaSharpenIntensity, &f)) set_eff("sharpen_intensity", f);
+	if (SafeRead(b + a.motion_blur, &u8)) set_eff("motion_blur", u8 != 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.motion_blur_scale, &f)) set_eff("motion_blur_scale", f);
+	if (SafeRead(b + a.sharpen_enabled, &u8)) set_eff("sharpen_enabled", u8 != 0 ? 1.0 : 0.0);
+	if (SafeRead(b + a.sharpen_intensity, &f)) set_eff("sharpen_intensity", f);
 	if (auto* st = FindSetting(s, "lod_lock")) {
 		st->effective_known = true;
 		st->effective_value = st->applied_at_startup ? 1.0 : 0.0;
@@ -965,6 +1056,7 @@ void ReadbackAll(EngineState& s, bool capture_originals) {
 
 bool ApplyLiveTransaction(EngineState& s) {
 	if (!s.gta.ready) return false;
+	const auto&    a = *s.gta.addrs;
 	const uint64_t b = s.base_vaddr;
 
 	// Build full validated write list first to guarantee zero partial application!
@@ -985,11 +1077,11 @@ bool ApplyLiveTransaction(EngineState& s) {
 		const double val = st.has_override ? st.desired_value : st.original_value;
 
 		if (st.id == "lod_scale") {
-			push_val(kRvaLodScale, static_cast<float>(val));
+			push_val(a.lod_scale, static_cast<float>(val));
 		} else if (st.id == "small_cull_threshold") {
-			push_val(kRvaSmallCullThreshold, static_cast<float>(val));
+			push_val(a.small_cull_threshold, static_cast<float>(val));
 		} else if (st.id == "vehicle_lod_bias") {
-			push_val(kRvaVehicleLodBias, static_cast<float>(val));
+			push_val(a.vehicle_lod_bias, static_cast<float>(val));
 		} else if (st.id == "lod_fade_distance") {
 			std::array<float, 7> arr = s.gta.lod_fade;
 			if (st.has_override && s.gta.lod_fade[0] > 0.01f) {
@@ -998,12 +1090,12 @@ bool ApplyLiveTransaction(EngineState& s) {
 			}
 			std::vector<uint8_t> bytes(sizeof(arr));
 			std::memcpy(bytes.data(), arr.data(), sizeof(arr));
-			writes.push_back({b + kRvaLodFadeDistBlock, std::move(bytes)});
+			writes.push_back({b + a.lod_fade_dist_block, std::move(bytes)});
 		} else if (st.id == "light_cutoff_distance") {
 			const float d = st.has_override ? static_cast<float>(val) : s.gta.light_cutoff;
 			const float sd = st.has_override ? (d + 1.0f) : s.gta.light_shadow_cutoff;
-			push_val(kRvaLightCutoffDist, d);
-			push_val(kRvaLightShadowCutoff, sd);
+			push_val(a.light_cutoff_dist, d);
+			push_val(a.light_shadow_cutoff, sd);
 		} else if (st.id == "tex_lod_scale") {
 			std::array<float, 13> arr = s.gta.tex_lod;
 			if (st.has_override) {
@@ -1012,48 +1104,48 @@ bool ApplyLiveTransaction(EngineState& s) {
 			}
 			std::vector<uint8_t> bytes(sizeof(arr));
 			std::memcpy(bytes.data(), arr.data(), sizeof(arr));
-			writes.push_back({b + kRvaTexLodScaleBlock, std::move(bytes)});
+			writes.push_back({b + a.tex_lod_scale_block, std::move(bytes)});
 		} else if (st.id == "max_tex_upgrades") {
-			push_val(kRvaMaxTexUpgrades, static_cast<int32_t>(std::llround(val)));
+			push_val(a.max_tex_upgrades, static_cast<int32_t>(std::llround(val)));
 		} else if (st.id == "soft_shadow_filter") {
-			push_val(kRvaSoftShadowFilter, IndexToSoftShadowFilter(static_cast<int>(std::llround(val))));
+			push_val(a.soft_shadow_filter, IndexToSoftShadowFilter(static_cast<int>(std::llround(val))));
 		} else if (st.id == "world_height_shadows") {
 			const float cnt = st.has_override ? static_cast<float>(1.0 + 7.0 * val) : s.gta.whs_count;
 			const float dst = st.has_override ? static_cast<float>(50.0 + 350.0 * val) : s.gta.whs_dist;
-			push_val(kRvaWorldHeightCount, cnt);
-			push_val(kRvaWorldHeightDist, dst);
+			push_val(a.world_height_count, cnt);
+			push_val(a.world_height_dist, dst);
 		} else if (st.id == "shadow_particle") {
-			push_val(kRvaShadowParticle, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
+			push_val(a.shadow_particle, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
 		} else if (st.id == "shadow_alpha_tinted") {
-			push_val(kRvaShadowAlphaTinted, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
+			push_val(a.shadow_alpha_tinted, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
 		} else if (st.id == "reflection_tree_clip") {
-			push_val(kRvaReflectionTreeClip, static_cast<float>(val));
+			push_val(a.reflection_tree_clip, static_cast<float>(val));
 		} else if (st.id == "volumetrics_raymarch") {
-			push_val(kRvaVolRaymarch, static_cast<int32_t>(std::llround(val)));
+			push_val(a.vol_raymarch, static_cast<int32_t>(std::llround(val)));
 		} else if (st.id == "volumetrics_lighting") {
-			push_val(kRvaVolLighting, static_cast<int32_t>(std::llround(val)));
+			push_val(a.vol_lighting, static_cast<int32_t>(std::llround(val)));
 		} else if (st.id == "tree_tessellation") {
-			push_val(kRvaTreeTessellation, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
+			push_val(a.tree_tessellation, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
 		} else if (st.id == "terrain_quality") {
-			push_val(kRvaTerrainQuality, static_cast<int32_t>(std::llround(val)));
+			push_val(a.terrain_quality, static_cast<int32_t>(std::llround(val)));
 		} else if (st.id == "tessellation_scale") {
-			push_val(kRvaTessellationScale, static_cast<float>(val));
+			push_val(a.tessellation_scale, static_cast<float>(val));
 		} else if (st.id == "ped_fur_lod_dist") {
-			push_val(kRvaPedFurLodDist, static_cast<float>(val));
+			push_val(a.ped_fur_lod_dist, static_cast<float>(val));
 		} else if (st.id == "decal_quality") {
-			push_val(kRvaDecalQuality, static_cast<int32_t>(std::llround(val)));
+			push_val(a.decal_quality, static_cast<int32_t>(std::llround(val)));
 		} else if (st.id == "ambient_lighting_quality") {
-			push_val(kRvaAmbientLighting, static_cast<int32_t>(std::llround(val)));
+			push_val(a.ambient_lighting, static_cast<int32_t>(std::llround(val)));
 		} else if (st.id == "rt_dynamic_shadows") {
-			push_val(kRvaRtDynamicShadows, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
+			push_val(a.rt_dynamic_shadows, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
 		} else if (st.id == "motion_blur") {
-			push_val(kRvaMotionBlur, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
+			push_val(a.motion_blur, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
 		} else if (st.id == "motion_blur_scale") {
-			push_val(kRvaMotionBlurScale, static_cast<float>(val));
+			push_val(a.motion_blur_scale, static_cast<float>(val));
 		} else if (st.id == "sharpen_enabled") {
-			push_val(kRvaSharpenEnabled, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
+			push_val(a.sharpen_enabled, static_cast<uint8_t>(val >= 0.5 ? 1 : 0));
 		} else if (st.id == "sharpen_intensity") {
-			push_val(kRvaSharpenIntensity, static_cast<float>(val));
+			push_val(a.sharpen_intensity, static_cast<float>(val));
 		}
 	}
 
@@ -1959,10 +2051,10 @@ void StepSmokeTestLocked(EngineState& s) {
 	if (s.smoke_stage == 0) {
 		// Refresh originals at flip 240 in case late-init globals (e.g. PPSA38500 fade/cutoff) initialized after flip 1!
 		ReadbackGame(s, true);
-		if (s.game == GameId::GtaVi) {
+		if (s.game == GameId::GtaVi && s.gta.addrs != nullptr) {
 			float f1 = -1.0f, f2 = -1.0f;
-			SafeRead(s.base_vaddr + GtaVi::kRvaLodFadeDistBlock, &f1);
-			SafeRead(s.base_vaddr + GtaVi::kRvaLightCutoffDist, &f2);
+			SafeRead(s.base_vaddr + s.gta.addrs->lod_fade_dist_block, &f1);
+			SafeRead(s.base_vaddr + s.gta.addrs->light_cutoff_dist, &f2);
 			::printf("[graphics-settings-smoke] gtavi_late_probe lod_fade0=%.3f light_cutoff=%.3f flip=%llu\n",
 			         f1, f2, static_cast<unsigned long long>(s.flip_count));
 		}
@@ -2078,12 +2170,15 @@ void Initialize(Program* main_program, const std::filesystem::path& render_prese
 	}
 
 	// Match exact Title ID + executable version + binary instruction fingerprints!
-	if (Common::EqualNoCase(title_id, "PPSA38500") && version == "01.002.001") {
-		if (!VerifySignatures(g_state, GtaVi::Fingerprints())) {
-			g_state.status_message = "PPSA38500 01.002.001 fingerprint mismatch; graphics overrides disabled";
+	if ((Common::EqualNoCase(title_id, "PPSA38500") && version == "01.002.001") ||
+	    (Common::EqualNoCase(title_id, "PPSA01547") && version == "01.003.001")) {
+		const auto& addrs = Common::EqualNoCase(title_id, "PPSA01547") ? GtaVi::kPpsa01547 : GtaVi::kPpsa38500;
+		if (!VerifySignatures(g_state, GtaVi::Fingerprints(addrs))) {
+			g_state.status_message = title_id + " " + version + " fingerprint mismatch; graphics overrides disabled";
 			return;
 		}
 		g_state.game      = GameId::GtaVi;
+		g_state.gta.addrs = &addrs;
 		g_state.supported = true;
 		GtaVi::BuildCatalog(g_state);
 	} else if (Common::EqualNoCase(title_id, "PPSA26344") && version == "02.002.000") {

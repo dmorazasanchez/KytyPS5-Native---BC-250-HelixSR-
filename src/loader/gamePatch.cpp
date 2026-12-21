@@ -375,7 +375,7 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
         }
         // Identical shared hooks are safe at startup because the plan deduplicates
         // exact writes. Keep actual differing writes and alternative modes exclusive.
-        if (plan->title_id == "PPSA38500") {
+        if (plan->title_id == "PPSA38500" || plan->title_id == "PPSA01547") {
             const bool bloom = cheat.name.starts_with("No Bloom");
             const bool flare = cheat.name.starts_with("No lens flare");
             if (bloom || flare) std::erase_if(cheat.conflicts, [&](const std::string& n) {
