@@ -3194,9 +3194,6 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 			             why == nullptr ? "" : why);
 			if (why == nullptr) {
 				direct_slots[static_cast<size_t>(i)].import_carves[0] = {info.data.address, info.data.size};
-			} else if (dcc) {
-				// No carve, no import: an unreadable DCC layout is drawn without DCC from the first frame.
-				Graphics::NativeGpu::ShadowDisplayNoImport(reg.data_address, why);
 			}
 			// The registered metadata too (KYTY_PRESENT_DCC_COMPARE imports the metadata the title draws with, learned
 			// later; when that is the registered one, it is then one piece).

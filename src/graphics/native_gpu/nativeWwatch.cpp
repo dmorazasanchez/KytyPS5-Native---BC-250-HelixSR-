@@ -553,23 +553,6 @@ void WwGuestWaits(const std::vector<std::string>& maps) {
 		}
 		std::fflush(g_ww_out);
 	}
-	// The guest waits first: the table is read at once, while the thread states below read /proc and the stack of each
-	// thread and may not finish within the stop's 500 ms.
-	std::fprintf(g_ww_out, "-- guest waits now (CLOCK_MONOTONIC %.4f; a wait began at that less its age): %zu thread(s)%s%s\n", now, n,
-	             full != 0 ? " (wait table full for some threads)" : "", n > 300 ? ", the first 300 listed" : "");
-	std::fflush(g_ww_out);
-	for (size_t i = 0; i < n && i < 300; i++) {
-		char     held[256];
-		uint64_t next = 0;
-		owner_text(e[i], held, sizeof(held), &next);
-		std::fprintf(g_ww_out, "  tid %u (%s) %s on %s, caller %s, for %.1f ms, detail 0x%llx%s\n", e[i].tid, WwComm(e[i].tid).c_str(),
-		             e[i].v.kind, WwWhere(reinterpret_cast<uint64_t>(e[i].v.object), maps).c_str(),
-		             WwWhere(reinterpret_cast<uint64_t>(e[i].v.caller), maps).c_str(), (now - e[i].v.t0) * 1e3,
-		             static_cast<unsigned long long>(e[i].v.detail), held);
-		if ((i & 15u) == 15u) {
-			std::fflush(g_ww_out);
-		}
-	}
 	// The threads in no tracked wait (running, or blocked somewhere LongWait does not wrap: a mutex owner that does not
 	// let go is among them), each with its state, system call and the title code words on its stack. At most 64; before
 	// the full wait list, so they are written within the stop's wait for the flush.
@@ -586,6 +569,21 @@ void WwGuestWaits(const std::vector<std::string>& maps) {
 	}
 	std::fprintf(g_ww_out, "-- %u thread(s) in no tracked guest wait, %u listed\n", untracked, listed);
 	std::fflush(g_ww_out);
+	std::fprintf(g_ww_out, "-- guest waits now (CLOCK_MONOTONIC %.4f; a wait began at that less its age): %zu thread(s)%s%s\n", now, n,
+	             full != 0 ? " (wait table full for some threads)" : "", n > 300 ? ", the first 300 listed" : "");
+	std::fflush(g_ww_out);
+	for (size_t i = 0; i < n && i < 300; i++) {
+		char     held[256];
+		uint64_t next = 0;
+		owner_text(e[i], held, sizeof(held), &next);
+		std::fprintf(g_ww_out, "  tid %u (%s) %s on %s, caller %s, for %.1f ms, detail 0x%llx%s\n", e[i].tid, WwComm(e[i].tid).c_str(),
+		             e[i].v.kind, WwWhere(reinterpret_cast<uint64_t>(e[i].v.object), maps).c_str(),
+		             WwWhere(reinterpret_cast<uint64_t>(e[i].v.caller), maps).c_str(), (now - e[i].v.t0) * 1e3,
+		             static_cast<unsigned long long>(e[i].v.detail), held);
+		if ((i & 15u) == 15u) {
+			std::fflush(g_ww_out);
+		}
+	}
 	std::fflush(g_ww_out);
 }
 
@@ -903,28 +901,6 @@ bool WwOn() {
 			std::thread(WwLoop).detach();
 		}
 	});
-	// KYTY_NATIVE_GPU_WWATCH_ADDR=0x...: also watch that word from the start (W itself; G69 parts hang's label).
-	static std::once_flag addr_once;
-	if (g_ww_state.load(std::memory_order_acquire) == 1) {
-		std::call_once(addr_once, [] {
-			if (const char* a = std::getenv("KYTY_NATIVE_GPU_WWATCH_ADDR"); a != nullptr && a[0] != '\0') {
-				// A comma-separated list (at most the watch's slots).
-				for (const char* s = a; s != nullptr && *s != '\0';) {
-					char*          end = nullptr;
-					const uint64_t w   = std::strtoull(s, &end, 0);
-					if (w > kWwLabelStep) {
-						std::fprintf(stderr, "native shadow: W watch: 0x%llx from the start (KYTY_NATIVE_GPU_WWATCH_ADDR)\n",
-						             static_cast<unsigned long long>(w));
-						WwatchArm(w - kWwLabelStep);
-					}
-					if (end == nullptr || *end != ',') {
-						break;
-					}
-					s = end + 1;
-				}
-			}
-		});
-	}
 	return g_ww_state.load(std::memory_order_acquire) == 1;
 }
 
