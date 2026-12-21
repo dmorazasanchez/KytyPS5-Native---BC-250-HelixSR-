@@ -1218,14 +1218,15 @@ static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_sto
 	return 0;
 }
 
-// KYTY_NET_OFFLINE_ISOLATE=1 (read once at the first check; unset or anything else: off): while the configuration says
-// the network is not connected, DNS lookups other than localhost fail with ENETDOWN, a wildcard bind is narrowed to
-// 127.0.0.1, other non-loopback binds fail with ENETDOWN, non-loopback connect / send / sendto fail with ENETUNREACH,
-// and the host's network information is reported empty (Teo, KytyPS5-Native 7fac0a29). Unset: none of this, as before.
+// Offline isolation (on by default since the 2026-12-21 merge, as in superkeka's dev 762501a8c, PR 69 by txjc06;
+// KYTY_NET_OFFLINE_ISOLATE=0 turns it off, read once at the first check): while the configuration says the network is
+// not connected, DNS lookups other than localhost fail with ENETDOWN, a wildcard bind is narrowed to 127.0.0.1, other
+// non-loopback binds fail with ENETDOWN, non-loopback connect / send / sendto fail with ENETUNREACH, and the host's
+// network information is reported empty.
 static bool OfflineIsolated() {
 	static const bool isolate = [] {
 		const char* v = std::getenv("KYTY_NET_OFFLINE_ISOLATE");
-		return v != nullptr && v[0] == '1';
+		return v == nullptr || v[0] != '0';
 	}();
 	return isolate && !Config::IsNetworkConnected();
 }
