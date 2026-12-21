@@ -8862,6 +8862,15 @@ void SetFrameGen(FrameGenMode m) {
 uint32_t FgPresenterWorkingHeight() {
 	return FgWorkingHeight();
 }
+void FgNoteExternalPresenter(uint64_t bytes) {
+	if (!LiveFrameGenOptIn()) return;
+	const uint32_t lines = g_fg.lines.load(std::memory_order_acquire);
+	if (lines == 0 || g_fg_live_lines.load(std::memory_order_acquire) == lines) return;
+	g_fg_presenter_bytes.store(bytes, std::memory_order_relaxed);
+	g_fg_live_lines.store(lines, std::memory_order_release);
+	LogJson("{\"event\":\"framegen_quality\",\"side\":\"presenter_external\",\"lines\":%u,\"bytes\":%llu}", lines,
+	        static_cast<unsigned long long>(bytes));
+}
 void FgNotePresenterMemory(uint32_t display_w, uint32_t display_h, uint64_t bytes) {
 	if (!LiveFrameGenOptIn()) return;
 	if (display_w != display_h * 16u / 9u || display_h != g_fg.lines.load()) return;
@@ -9951,6 +9960,7 @@ int FgBufferFd(const FgFrame&, uint64_t*) {
 int FgBufferFd(uint64_t*, uint64_t*) {
 	return -1;
 }
+void FgNoteExternalPresenter(uint64_t) {}
 void FgNoteFlip(int) {}
 uint64_t FgFlipBoundary(int) {
 	return 0;

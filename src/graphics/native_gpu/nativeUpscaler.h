@@ -289,6 +289,9 @@ int FgBufferFd(const FgFrame& frame, uint64_t* size);
 // The current guide buffer whatever set is held (MAKO FG's runtime imports it once per buffer): a dup'd DMA-BUF fd and
 // its size and generation (a new buffer after a re-init or a quality change), -1 while frame generation has none.
 int FgBufferFd(uint64_t* size, uint64_t* generation);
+// MAKO FG / LSFG (makoFrameGen.h), after a generated frame: they interpolate at the frame's own size, so the live FG
+// session's interpolation height is the one the guides were made at (FSR 3 reports its own: FgNotePresenterMemory).
+void FgNoteExternalPresenter(uint64_t bytes);
 // Presenter, at a flip: the set of boundary `want` (the boundary that flip follows, FgFlipBoundary), held until
 // FgRelease; older ones are dropped. `want` 0 (unknown): the newest complete set newer than `after`.
 bool FgTake(uint64_t after, FgFrame* out, uint64_t want = 0);

@@ -1634,8 +1634,13 @@ Generator::Generator(GraphicContext& graphics, CommandScheduler& scheduler, Back
 	} else {
 		m_impl = std::make_unique<Impl>(graphics, scheduler);
 	}
+	NativeUpscaler::FgPresenterInUse(true); // (the live FG session waits for the presenter to release its images)
 }
-Generator::~Generator() = default;
+Generator::~Generator() {
+	m_local.reset();
+	m_impl.reset();
+	NativeUpscaler::FgPresenterInUse(false);
+}
 
 bool Generator::Failed() const {
 	if (m_local) return LocalFailed(*m_local);

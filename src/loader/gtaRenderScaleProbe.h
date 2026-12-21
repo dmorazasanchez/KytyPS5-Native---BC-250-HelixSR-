@@ -212,7 +212,8 @@ inline uint32_t MaxHeightForPool(uint64_t pages) {
 inline bool LiveResetAllowed(bool product, const char* fg, const char* live_fg, const char* up) {
     if (!fg || !up) return false;
     if (!std::strcmp(fg, "off")) return true;
-    return product && live_fg && !std::strcmp(live_fg, "1") && !std::strcmp(fg, "fsr3") &&
+    const bool route_fg = !std::strcmp(fg, "fsr3") || !std::strcmp(fg, "mako") || !std::strcmp(fg, "mako_dynamic") || !std::strcmp(fg, "lsfg");
+    return product && live_fg && !std::strcmp(live_fg, "1") && route_fg &&
            (!std::strcmp(up, "hlx_fsr4") || !std::strcmp(up, "hlx_dlss_e"));
 }
 // Five non-native presets at 3840x2160 output: the exact float32 the validated startup patches use.

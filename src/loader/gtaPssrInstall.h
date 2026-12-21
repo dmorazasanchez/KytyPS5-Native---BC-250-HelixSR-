@@ -136,8 +136,10 @@ inline bool Install(Program* p) {
 	                  !std::getenv("KYTY_PSSR_AUTO_EXPOSURE") && !std::getenv("KYTY_UPSCALE_OUTPUT") &&
 	                  !std::getenv("KYTY_GTA_LIVE_SCALE_TEST") && !std::getenv("KYTY_GTA_LIVE_SCALE_PROBE");
 	if (eq("KYTY_PSSR_LIVE", "1") && !live) return false;
-	const bool  framegen = eq("KYTY_FRAMEGEN", "off") ||
-	                      (native && eq("KYTY_FRAMEGEN", "fsr3") && eq("KYTY_PSSR_FRAMEGEN", "1"));
+	// (2026-12-21: MAKO FG, 2x or dynamic, and LSFG take the route's guides as FSR 3 does: nativeUpscaler PssrRouteFg)
+	const bool  fg_route = eq("KYTY_FRAMEGEN", "fsr3") || eq("KYTY_FRAMEGEN", "mako") || eq("KYTY_FRAMEGEN", "mako_dynamic") ||
+	                      eq("KYTY_FRAMEGEN", "lsfg");
+	const bool  framegen = eq("KYTY_FRAMEGEN", "off") || (native && fg_route && eq("KYTY_PSSR_FRAMEGEN", "1"));
 	std::string title, version;
 	const GtaBuild::Build* build = nullptr;
 	if ((!capture && !native) || Enabled() || !p || !p->elf || p->elf->IsShared() ||

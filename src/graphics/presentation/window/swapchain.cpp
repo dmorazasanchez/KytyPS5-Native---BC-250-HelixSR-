@@ -2823,6 +2823,7 @@ bool Presenter::Impl::DynamicTick() {
 		if (mk) { // (MAKO FG reads its own history copies of A and B)
 			shown = static_cast<bool>(generated->image.usage & vk::ImageUsageFlagBits::eStorage) && ensure_view(*generated);
 			if (shown) {
+				NativeUpscaler::FgNoteExternalPresenter(105ull << 20);
 				mako->RecordOutputAt(command->Handle(),
 				                     {generated->view, out_extent, B->frame->IsHdr(), B->frame->IsLinear(), generated->image.format, 0, generated->image.image},
 				                     phase);
@@ -2965,6 +2966,8 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 	generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
 	const uint64_t tick    = present_scheduler.Submit(out_submit);
 	mako->Submitted(tick);
+	// The live PSSR session counts real/generated pairs once the presenter reports its interpolation height.
+	NativeUpscaler::FgNoteExternalPresenter(mako->IsLsfg() ? (95ull << 20) : (105ull << 20));
 	generated->present_tick = tick;
 	auto& main              = layers[0];
 	if (main.frame != nullptr) frames.Release(main.frame);
