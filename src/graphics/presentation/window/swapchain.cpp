@@ -2591,14 +2591,25 @@ MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
 		mako_fail_told = false;
 		mako_epoch     = e;
 	}
+	// LSFG (Cralant's PR 68) is the Generator's other backend: one Generator, made for the one chosen.
+	if (mako != nullptr && mako->IsLsfg() != FrameGen::Lsfg()) {
+		mako.reset();
+		if (mako_fail_told) ImagePipeline::ClearFallback("framegen");
+		mako_fail_told = false;
+	}
 	if (mako == nullptr) {
 		if (!NativeUpscaler::FgPresenterCanStart()) return nullptr;
-		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler);
+		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler,
+		                                                 FrameGen::Lsfg() ? MakoFrameGen::Backend::Lsfg : MakoFrameGen::Backend::Mako);
 	}
 	if (mako->Failed() && !mako_fail_told) {
-		// (MAKO off until the variant or the setting changes; its reason is in the log above)
+		// (off until the variant or the setting changes; its reason is in the log above)
 		mako_fail_told = true;
-		ImagePipeline::ReportFallback("framegen", "MAKO FG", "Off", "MAKO FG did not start (its program or model: see the log)");
+		if (mako->IsLsfg()) {
+			ImagePipeline::ReportFallback("framegen", "LSFG (2x)", "Off", "LSFG did not start or stopped (libkyty-lsfg.so or Lossless.dll: see the log)");
+		} else {
+			ImagePipeline::ReportFallback("framegen", "MAKO FG", "Off", "MAKO FG did not start (its program or model: see the log)");
+		}
 	}
 	return mako.get();
 }
@@ -2626,6 +2637,7 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 	}
 	if (mk) {
 		fg.reset();
+		if (mako != nullptr && mako->IsLsfg()) mako.reset(); // (LSFG runs 2x only)
 		if (MakoGenerator() == nullptr) return false;
 		static bool told = false;
 		if (!mako->CanDynamic() && !told) {
@@ -2964,7 +2976,7 @@ bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
 }
 
 bool Presenter::Impl::TryFrameGen(Frame& real) {
-    if (FrameGen::Mako()) {
+    if (FrameGen::Mako() || FrameGen::Lsfg()) { // (MAKO FG and LSFG: the same 2x path, makoFrameGen.h)
         fg.reset(); // (FSR 3's FidelityFX contexts and images go: one generator at a time)
         if (!FrameGen::Active()) { mako.reset(); return false; } // (its program ends and the shared images go)
         return TryMakoFrameGen(real);

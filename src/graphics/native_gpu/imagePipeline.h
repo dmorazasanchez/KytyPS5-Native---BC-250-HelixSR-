@@ -57,7 +57,7 @@ enum class Backend : uint8_t { None, Live, Table, Step, Mode, Bounds, Tier };
 // The Upscaler row's options in catalog order (menu-file values game, fsr3, hlx_fsr4, hlx_fsr4_full, hlx_dlss_e).
 enum class Upscaler : uint8_t { Game, Fsr31, Fsr4Lite, Fsr4Full, Dlss, Count };
 enum class Source : uint8_t { Standard, Pssr };
-enum class FrameGen : uint8_t { Off, Fsr3, Fsr3Dynamic, Mako, MakoDynamic }; // (catalog order: off, fsr3, fsr3_dynamic, mako, mako_dynamic)
+enum class FrameGen : uint8_t { Off, Fsr3, Fsr3Dynamic, Mako, MakoDynamic, Lsfg }; // (catalog order: off, fsr3, fsr3_dynamic, mako, mako_dynamic, lsfg)
 enum class When : uint8_t { Live, Apply, NextStart };
 
 struct TitleCaps {
@@ -79,6 +79,7 @@ struct TitleCaps {
 	bool             mako_at_start   = false;     // KYTY_FRAMEGEN=mako at start (MAKO FG's own program can run only then)
 	bool             mako_live       = false;     // MAKO FG can start during play: Kyty's MAKO runtime and a title profile (G67)
 	bool             mako_dynamic    = false;     // this Kyty runs MAKO FG at the dynamic cadence (KYTY_MAKO_DYNAMIC; gaps.md G52)
+	std::string      lsfg_missing    = "missing:lsfg_build"; // why LSFG cannot run here (missing:lsfg_library, _dll), empty: it can
 	bool             fg_dynamic_only = false;     // the profile sets framegen_cadence: dynamic_only (none today; G37)
 	bool             hlx_full        = true;      // HLX FSR 4.1.2 Full's DLL is in the HelixSR release
 	bool             hlx_dlss        = true;      // HLX DLSS's network is built on this PC (dlls/hlx-dlss/helixsr.dll)

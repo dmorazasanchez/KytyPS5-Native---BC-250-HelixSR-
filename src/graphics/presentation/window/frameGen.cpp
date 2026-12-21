@@ -177,6 +177,10 @@ bool Mako() {
 	return NativeUpscaler::IsMako(NativeUpscaler::FrameGen());
 }
 
+bool Lsfg() {
+	return NativeUpscaler::IsLsfg(NativeUpscaler::FrameGen());
+}
+
 bool Active() {
 	static std::chrono::steady_clock::time_point checked {};
 	if (!Enabled()) {
@@ -2242,6 +2246,9 @@ bool Dynamic() {
 	return false;
 }
 bool Mako() {
+	return false;
+}
+bool Lsfg() {
 	return false;
 }
 bool Active() {

@@ -11,6 +11,8 @@
 #include "loader/graphicsSettings.h"
 #include "libs/controller.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/window/makoFrameGen.h"
+#include "graphics/presentation/window/makoVariant.h"
 #include "imgui.h"
 
 #include <SDL3/SDL.h>
@@ -205,7 +207,8 @@ void SaveMenuChoice(bool write_upscaler, bool write_framegen, int pending_up = -
 	std::string up = write_upscaler ? kUpscaler[pending_up >= 0 ? pending_up : static_cast<int>(CurrentSettings().upscaler)] : read_key("upscaler");
 	const auto  fg = pending_fg >= 0 ? static_cast<FrameGenMode>(pending_fg) : FrameGen();
 	std::string fg_str = write_framegen
-	                         ? (fg == FrameGenMode::Off ? "off" : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic" : fg == FrameGenMode::Mako ? "mako" : "fsr3")
+	                         ? (fg == FrameGenMode::Off ? "off" : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic" : fg == FrameGenMode::Mako ? "mako"
+	                            : fg == FrameGenMode::MakoDynamic ? "mako_dynamic" : fg == FrameGenMode::Lsfg ? "lsfg" : "fsr3")
 	                         : read_key("framegen");
 
 	std::error_code ec;
@@ -309,9 +312,17 @@ void StepUpscaling(int item, int step) {
     const auto* path = std::getenv("KYTY_MENU_SETTINGS");
     if (!path || !*path) return;
     if (item == UpItemFrameGen) {
-        const int n = static_cast<int>(FrameGenMode::Fsr3Dynamic);
-        const int old = g_pending_framegen >= 0 ? g_pending_framegen : static_cast<int>(FrameGen());
-        g_pending_framegen = (old + (step < 0 ? n - 1 : 1)) % n;
+        // Next start: Off -> FSR 3 -> MAKO FG (2x) -> MAKO FG (dynamic 60) -> LSFG (2x, where libkyty-lsfg.so and a
+        // Lossless.dll are on this PC) -> Off. MAKO FG needs its model (the Decky plugin's Setup tab, or
+        // kytyps5_mako.py); which MAKO runs is KYTY_MAKO_FG_VARIANT (flow, game or program).
+        FrameGenMode cycle[] = {FrameGenMode::Off, FrameGenMode::Fsr3, FrameGenMode::Mako, FrameGenMode::MakoDynamic, FrameGenMode::Lsfg};
+        const int    n       = Libs::Graphics::MakoFrameGen::LsfgMissing()[0] == '\0' ? 5 : 4;
+        const int    old     = g_pending_framegen >= 0 ? g_pending_framegen : static_cast<int>(FrameGen());
+        int          at      = 0;
+        for (int i = 0; i < n; i++) {
+            if (static_cast<int>(cycle[i]) == old) at = i;
+        }
+        g_pending_framegen = static_cast<int>(cycle[(at + (step < 0 ? n - 1 : 1)) % n]);
         SaveMenuChoice(false, true, -1, g_pending_framegen);
     } else if (item == UpItemUpscaler) {
         const int old = g_pending_upscaler >= 0 ? g_pending_upscaler : static_cast<int>(CurrentSettings().upscaler);
@@ -1037,6 +1048,14 @@ void DrawGameMenu(vk::Extent2D extent) {
                 ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (FSR 3.1); the game runs at half the refresh rate.");
             } else if (FrameGen() == FrameGenMode::Fsr3Dynamic) {
                 ImGui::TextWrapped("Frame generation: interpolated frames (FSR 3.1) only for the refreshes the game misses; none at 60 FPS.");
+            } else if (IsMako(FrameGen())) {
+                ImGui::TextWrapped("Frame generation: MAKO FG by Eugenio Segala (CC BY-NC 4.0, non-commercial), %s, %s.",
+                                   FrameGen() == FrameGenMode::MakoDynamic ? "only for the refreshes the game misses" : "one frame between real frames",
+                                   Libs::Graphics::MakoVariant::Current() == Libs::Graphics::MakoVariant::Kind::Program ? "MAKO FG's own program"
+                                   : Libs::Graphics::MakoVariant::Current() == Libs::Graphics::MakoVariant::Kind::Game ? "Kyty's runtime on the game's motion vectors"
+                                                                                                                       : "Kyty's runtime on FSR 3 optical flow");
+            } else if (FrameGen() == FrameGenMode::Lsfg) {
+                ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (LSFG, Lossless Scaling's model from your own Lossless.dll); the game runs at half the refresh rate.");
             }
             if (level > 15) {
                 ImGui::TextWrapped("Below 1920 x 1080 (the game's lowest built-in level) is experimental.");

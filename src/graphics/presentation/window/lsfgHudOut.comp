@@ -1,0 +1,36 @@
+#version 450
+// Kyty frame generation with LSFG (makoFrameGen.cpp, Backend::Lsfg), the HUD-less feed's output pass, in place of
+// makoCopy.comp's output copy: the generated frame (interpolated from HUD-less frames) with lsfgHudIn.comp's UI layer
+// over it (the real frame's UI pixels, alpha 1), into the presenter's frame.
+//   mode 0: the values as they are; mode 2: back from sRGB-encoded to linear (a linear SDR title, as makoCopy.comp).
+// Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kLsfgHudOutSpv -o lsfgHudOut.spv.h lsfgHudOut.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D u_generated;
+layout(binding = 1) uniform sampler2D u_ui;
+layout(binding = 2) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Pc {
+	ivec2 size;
+	int   mode;
+} pc;
+
+vec3 ToLinear(vec3 c) {
+	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= pc.size.x || p.y >= pc.size.y) {
+		return;
+	}
+	vec4       c  = texelFetch(u_generated, p, 0);
+	const vec4 ui = texelFetch(u_ui, p, 0);
+	if (ui.a > 0.5) {
+		c.rgb = ui.rgb;
+	}
+	if (pc.mode == 2) {
+		c.rgb = ToLinear(c.rgb);
+	}
+	imageStore(u_dst, p, c);
+}

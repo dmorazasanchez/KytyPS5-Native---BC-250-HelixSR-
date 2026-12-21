@@ -180,9 +180,14 @@ uint64_t StallStampAddr(uint64_t id, unsigned which);
 // the flip that shows that frame.
 // Fsr3: one generated frame per real one, the title at half the refresh rate. Fsr3Dynamic: frames generated only for
 // the vblanks the title misses (60 real frames: none; 45: 15; 30: one per real frame; 20: two).
-enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, MakoDynamic = 4, Count };
+// Lsfg: Lossless Scaling's LSFG model (the user's own Lossless.dll) through libkyty-lsfg.so, 2x on MAKO FG's presenter
+// path (makoFrameGen.h; Cralant's MastaG PR 68), from the colour alone; the guides only carry the HUD-less frame.
+enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, MakoDynamic = 4, Lsfg = 5, Count };
 // MAKO FG, 2x or at the dynamic cadence (KYTY_FRAMEGEN=mako | mako_dynamic; which MAKO runs: makoVariant.h).
 constexpr bool IsMako(FrameGenMode m) { return m == FrameGenMode::Mako || m == FrameGenMode::MakoDynamic; }
+#define KYTY_MAKO_DYNAMIC 1
+#define KYTY_LSFG 1
+constexpr bool IsLsfg(FrameGenMode m) { return m == FrameGenMode::Lsfg; }
 // The title may run two frames ahead of the flip that shows one (with HLX's gate, further), and dynamic mode holds a
 // set from its flip until the generator has read it: 4 recycled a set still waiting for its flip every other frame.
 constexpr int kFgSets = 6;
@@ -221,6 +226,14 @@ uint32_t     FgPresenterWorkingHeight();
 // The presenter, once its interpolator exists: FSR's displaySize and the bytes its contexts and images really hold
 // (FidelityFX's own accounting plus the driver's image requirements). Live FG verifies the chosen height against it.
 void         FgNotePresenterMemory(uint32_t display_w, uint32_t display_h, uint64_t bytes);
+// LSFG's settings (KYTY_FRAMEGEN_LSFG_PERF, KYTY_FRAMEGEN_LSFG_FLOW, ...): set live (an empty value: the default), else
+// from the environment. A change bumps the revision; LSFG's context is re-opened.
+void         SetFgOption(const std::string& name, const std::string& value);
+std::string  FgOption(const char* name);
+uint32_t     FgOptionsRevision();
+// LSFG: interpolate the HUD-less frames and put the UI back from the real frame (titles whose profile gives a HUD-less
+// frame). KYTY_FRAMEGEN_LSFG_HUDLESS: 0 off, else on (the default).
+bool         FgExternalHudless();
 const char*  FrameGenName(FrameGenMode m);
 // Why frame generation is off (not enough free memory to start, or it stopped itself), else empty.
 std::string  FrameGenStatus();

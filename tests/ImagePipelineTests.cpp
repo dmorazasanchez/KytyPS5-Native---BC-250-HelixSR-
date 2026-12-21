@@ -173,6 +173,7 @@ void CatalogMatchesJson() {
 	}
 	CHECK(C::kFrameGenFsr3MiB == j["memory"]["framegen_fsr3"].get<int>());
 	CHECK(C::kFrameGenMakoMiB == j["memory"]["framegen_mako"].get<int>());
+	CHECK(C::kFrameGenLsfgMiB == j["memory"]["framegen_lsfg"].get<int>());
 	CHECK(C::kPssrMiB == j["memory"]["pssr"].get<int>());
 	CHECK(j["costs"].size() == std::size(C::kCosts));
 	CHECK(j["titles"].size() == std::size(C::kTitles));
@@ -197,6 +198,8 @@ void CatalogMatchesJson() {
 	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 2), "steady 60") != nullptr);
 	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 3), "MAKO FG by Eugenio Segala") != nullptr);
 	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 3), "https://creativecommons.org/licenses/by-nc/4.0/") != nullptr);
+	CHECK(Eq(OptionLabel(RowKey::FrameGen, 5), "LSFG (2x)") && Eq(OptionValue(RowKey::FrameGen, 5), "lsfg"));
+	CHECK(std::strstr(OptionDescription(RowKey::FrameGen, 5), "your own Lossless.dll") != nullptr);
 	CHECK(OptionCount(RowKey::Sharpen) == 12 && Eq(OptionLabel(RowKey::Sharpen, 0), "Game") && Eq(OptionLabel(RowKey::Sharpen, 1), "Off"));
 	CHECK(Eq(OptionLabel(RowKey::Despeckle, 2), "Specks and glints"));
 }
@@ -322,6 +325,32 @@ void Ppsa38500Block() {
 	cs.mako_at_start = true;
 	p                = R(cs, s);
 	CHECK(O(p, RowKey::FrameGen, "mako").when == When::Apply && O(p, RowKey::FrameGen, "fsr3").when == When::Apply);
+	// LSFG: greyed with the file it lacks (the build's code by default), any title, during play; not with PSSR, and PSSR
+	// not with it (pssrUnlockInstall.h); its memory is added.
+	CHECK(Why(p, RowKey::FrameGen, "lsfg") == "missing:lsfg_build");
+	cs.lsfg_missing = "missing:lsfg_dll";
+	CHECK(Why(R(cs, s), RowKey::FrameGen, "lsfg") == "missing:lsfg_dll");
+	CHECK(ReasonText("missing:lsfg_dll").find("Lossless.dll") != std::string::npos);
+	cs.lsfg_missing = "";
+	p               = R(cs, s);
+	CHECK(Ok(p, RowKey::FrameGen, "lsfg") && O(p, RowKey::FrameGen, "lsfg").when == When::Apply);
+	CHECK(O(p, RowKey::FrameGen, "lsfg").mib == Catalog::kFrameGenLsfgMiB);
+	{
+		ImageSettings l = s;
+		l.upscaler      = Upscaler::Fsr4Lite;
+		l.framegen      = FrameGen::Lsfg;
+		Plan pl         = R(cs, l);
+		CHECK(pl.Row(RowKey::FrameGen).selected == 5 && pl.framegen_mib == Catalog::kFrameGenLsfgMiB);
+		CHECK(Why(pl, RowKey::Source, "pssr") == "needs:framegen=off");
+		CHECK(!Shown(pl, RowKey::MakoRuntime)); // (MAKO FG's rows: not LSFG's)
+		l.framegen = FrameGen::Off;
+		l.source   = Source::Pssr;
+		CHECK(Why(R(cs, l), RowKey::FrameGen, "lsfg") == "not_with:source=pssr");
+		TitleCaps none    = TitleCaps {};
+		none.lsfg_missing = "";
+		CHECK(Shown(R(none, ImageSettings {}), RowKey::FrameGen)); // (no profile: LSFG alone keeps the row)
+		CHECK(FrameGenOf("lsfg") == FrameGen::Lsfg);
+	}
 	// A row the env file sets is greyed with that reason.
 	s.env_set = 1u << static_cast<unsigned>(RowKey::Upscaler);
 	p         = R(c, s);

@@ -1,0 +1,74 @@
+#version 450
+// Kyty frame generation with LSFG (makoFrameGen.cpp, Backend::Lsfg), the HUD-less feed's input pass, in place of
+// makoCopy.comp's input copy when the title gives this frame's HUD-less frame (the frame generation guides' `hudless`
+// plane: the scene before the UI, in the real frame's format, as makoHud.comp reads it):
+//   u_in  (the input shared with LSFG's backend) = the HUD-less frame, so LSFG interpolates the scene alone;
+//   u_ui  (Kyty's UI layer)                      = the real frame's pixel wherever it differs from its HUD-less copy by
+//                                                  more than `threshold` in a channel, in that pixel or a 4-neighbour
+//                                                  (anti-aliased UI edges stay whole), alpha 1; elsewhere alpha 0.
+// lsfgHudOut.comp then puts the UI layer over the generated frame.
+//   mode 0: the values as they are; mode 1: a linear SDR frame, encoded to sRGB as makoCopy.comp's mode 1 (the HUD-less
+//   plane holds the display's encoded values).
+// Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kLsfgHudInSpv -o lsfgHudIn.spv.h lsfgHudIn.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D u_real;
+layout(std430, binding = 1) readonly buffer Guides {
+	uint g[];
+};
+layout(binding = 2) writeonly uniform image2D u_in;
+layout(binding = 3) writeonly uniform image2D u_ui;
+
+layout(push_constant) uniform Pc {
+	ivec2 size;
+	uint  hl_offset; // HUD-less plane, in 4-byte words
+	uint  hl_pitch;  // in texels
+	uint  packed10;  // 1: A2B10G10R10, 0: R8G8B8A8
+	int   mode;
+	float threshold; // per channel, normalized
+	uint  debug;     // 1: tint the UI pixels
+} pc;
+
+vec3 ToSrgb(vec3 c) {
+	c = clamp(c, 0.0, 1.0);
+	return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+vec4 Hudless(ivec2 p) {
+	const uint v = g[pc.hl_offset + uint(p.y) * pc.hl_pitch + uint(p.x)];
+	if (pc.packed10 != 0u) {
+		return vec4(vec3(float(v & 1023u), float((v >> 10u) & 1023u), float((v >> 20u) & 1023u)) / 1023.0, float(v >> 30u) / 3.0);
+	}
+	return unpackUnorm4x8(v);
+}
+
+vec4 Real(ivec2 p) {
+	vec4 c = texelFetch(u_real, p, 0);
+	if (pc.mode == 1) {
+		c.rgb = ToSrgb(c.rgb);
+	}
+	return c;
+}
+
+bool Ui(ivec2 p) {
+	p = clamp(p, ivec2(0), pc.size - 1);
+	const vec3 d = abs(Real(p).rgb - Hudless(p).rgb);
+	return max(d.r, max(d.g, d.b)) > pc.threshold;
+}
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= pc.size.x || p.y >= pc.size.y) {
+		return;
+	}
+	imageStore(u_in, p, vec4(Hudless(p).rgb, 1.0));
+	const bool ui = Ui(p) || Ui(p + ivec2(1, 0)) || Ui(p + ivec2(-1, 0)) || Ui(p + ivec2(0, 1)) || Ui(p + ivec2(0, -1));
+	vec4       c  = vec4(0.0);
+	if (ui) {
+		c = vec4(Real(p).rgb, 1.0);
+		if (pc.debug != 0u) {
+			c.rgb = mix(c.rgb, vec3(1.0, 0.0, 1.0), 0.5);
+		}
+	}
+	imageStore(u_ui, p, c);
+}

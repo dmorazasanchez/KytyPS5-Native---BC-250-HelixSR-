@@ -104,6 +104,7 @@ inline constexpr Option kOptions_framegen[] = {
     {"fsr3_dynamic", "fsr3_dynamic", "FSR 3.1.4 FG (dynamic 60)", "Generates only the frames the game misses for a steady 60: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. AMD FSR 3.1.4 frame generation (FidelityFX SDK 1.1.4) run by Kyty, with Kyty's fixes."},
     {"mako", "mako", "MAKO FG (2x)", "MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Runs in Kyty with the real frame drawn ahead, the HUD mask and the pacing lead (each under Advanced)."},
     {"mako_dynamic", "mako_dynamic", "MAKO FG (dynamic 60)", "Generates only the frames the game misses for a steady 60, at the time each refresh shows: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Kyty's runtime only."},
+    {"lsfg", "lsfg", "LSFG (2x)", "Lossless Scaling's frame generation model (LSFG 3) from your own Lossless.dll (Lossless Scaling on Steam), run by MAKO Renderer's GPL backend in libkyty-lsfg.so (tools/kyty-lsfg). From the picture alone, so any game; where the game's profile gives a HUD-less frame the HUD stays out of the interpolation. Paced as MAKO FG (2x)."},
 };
 inline constexpr Option kOptions_output[] = {
     {"game", "", "4K (as on PS5)", "The 4K image a PS5 makes."},
@@ -154,7 +155,7 @@ inline constexpr Row kRows[] = {
     {"source", "Image source", nullptr, "graphics", "KYTY_IMAGE_SOURCE", "What the upscaler is fed. Standard: the game's TAA inputs. PSSR: the game's PS5 Pro image path (colour, depth, motion, jitter); the chosen upscaler runs on it.", kOptions_source, 2},
     {"sharpen", "Sharpening", nullptr, "graphics", "KYTY_SHARPEN", "One sharpening for the picture: the upscaler's own with a Kyty upscaler (RCAS in FSR 3.1.4, the helper's in HLX), AMD CAS otherwise. Never both.", kOptions_sharpen, 12},
     {"despeckle", "Despeckle", nullptr, "graphics", "KYTY_HLX_DESPECKLE", "Cleans the game's picture before the upscaler on the composite route.", kOptions_despeckle, 3},
-    {"framegen", "Frame generation", nullptr, "graphics", "KYTY_FRAMEGEN", "One generated frame between two real ones: the screen shows twice the game's frame rate.", kOptions_framegen, 5},
+    {"framegen", "Frame generation", nullptr, "graphics", "KYTY_FRAMEGEN", "One generated frame between two real ones: the screen shows twice the game's frame rate.", kOptions_framegen, 6},
     {"output", "Upscale to", nullptr, "graphics", "KYTY_UPSCALE_OUTPUT", "The size the upscaler produces. Smaller is faster and uses less memory; the screen scales it to fit.", kOptions_output, 4},
     {"fps_cap", "Frame rate cap", nullptr, "display", "KYTY_FLIP_RATE", "How often the game may show a new frame. A game whose timing follows its frames can run too fast without its own cap.", kOptions_fps_cap, 4},
     {"hlx_backend", "HLX DLSS backend", nullptr, "advanced", "KYTY_HLX_BACKEND", "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms at 4K, one title).", kOptions_hlx_backend, 2},
@@ -177,6 +178,9 @@ inline constexpr Text kReasons[] = {
     {"missing:mako_program", "Not downloaded yet (MAKO FG's own program, 22 MB): choose it to see the terms and download"},
     {"not_with_mako_program", "Not with the Original MAKO FG program"},
     {"missing:mako_dynamic", "Not in this Kyty build"},
+    {"missing:lsfg_library", "Needs libkyty-lsfg.so next to Kyty or in ~/.local/lib/kyty-lsfg (build it from tools/kyty-lsfg)"},
+    {"missing:lsfg_dll", "Needs your own Lossless.dll (Lossless Scaling on Steam, ~/Lossless.dll or KYTY_FRAMEGEN_LSFG_DLL)"},
+    {"missing:lsfg_build", "Not in this Kyty build"},
     {"missing:hlx_full", "Not in this HelixSR release"},
     {"missing:hlx_dlss", "Not built on this PC yet: build it with no game running, in the Decky plugin's Setup tab or with --setup-helix-dlss"},
     {"missing:hlx_helper", "The HLX helper is not on this PC"},
@@ -234,6 +238,8 @@ inline constexpr int         kFrameGenFsr3MiB   = 200;
 inline constexpr const char* kFrameGenFsr3Source = "nativeUpscaler.cpp frame generation memory guard (its own ~200 MB); David's measurement 250-330 MiB MemAvailable (ISSUES.md 8b5f492d9 note)";
 inline constexpr int         kFrameGenMakoMiB   = 356;
 inline constexpr const char* kFrameGenMakoSource = "ISSUES.md 2026-12-17 MAKO FG first runs: mako-fg-host RSS 327-356 MB (n=1)";
+inline constexpr int         kFrameGenLsfgMiB   = 380;
+inline constexpr const char* kFrameGenLsfgSource = "BC-250 lab 2026-12-20: GTT 11923-12051 MiB off, 12433 MiB with LSFG on at 4K HDR10 (guide buffer and 95 MiB shared images included; +7 MiB VRAM, RSS unchanged)";
 inline constexpr int         kPssrMiB           = 310;
 inline constexpr const char* kPssrSource        = "ISSUES.md 2026-12-18 00:58 TAA vs PSSR comparison: MemAvailable about 280 MiB lower (n=2); the PSSR library's blocks 246 + 64 MiB";
 inline constexpr Title kTitles[] = {
@@ -270,6 +276,7 @@ inline constexpr Cost kCosts[] = {
     {"upscaler", "fsr3", "PPSA01341", "1920x1080 -> 2560x1440, composite route", 1.63, -1, 6, "ISSUES.md 2026-12-13 03:32 Demon's Souls composite-route series"},
     {"source", "pssr", "PPSA38500", "against the standard route, HLX FSR 4", 1.5, 280, 2, "ISSUES.md 2026-12-18 00:58 TAA vs PSSR comparison"},
     {"framegen", "mako", "PPSA38500", "MAKO stage per generated frame", 4.1, 356, 1, "ISSUES.md 2026-12-17 MAKO FG latency and host RSS"},
+    {"framegen", "lsfg", "PPSA38500", "LSFG backend GPU span per generated frame (Performance model, flow 0.75, HDR10 4K)", 3.2, -1, 1, "BC-250 lab 2026-12-18, pr/lsfg-framegen 57d06c5a (backend span p95 3.4-4.0 ms)"},
 };
 
 } // namespace ImagePipeline::Catalog

@@ -3,6 +3,8 @@
 #include "common/quietPlay.h"
 #include "common/threads.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "graphics/presentation/window/makoFrameGen.h"
+#include "graphics/presentation/window/makoVariant.h"
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "graphics/native_gpu/gemBacking.h"
@@ -1731,7 +1733,7 @@ PssrFgOffer MatchFgOfferLocked(const Snapshot& s);
 // Frame generation the PSSR route hands its guides to: FSR 3 (fixed 2x) or MAKO FG (2x or its dynamic cadence; Kyty's
 // runtime reads the same guides and HUD-less frame, MAKO FG's program only the real frames). g_pssr_fg_backend is the
 // last FG chosen (KYTY_FRAMEGEN at start, a later SetFrameGen): a live start on the route (PssrLive's StartFg) uses it.
-constexpr bool PssrRouteFg(FrameGenMode m) { return m == FrameGenMode::Fsr3 || IsMako(m); }
+constexpr bool PssrRouteFg(FrameGenMode m) { return m == FrameGenMode::Fsr3 || IsMako(m) || IsLsfg(m); }
 std::atomic<int> g_pssr_fg_backend {static_cast<int>(FrameGenMode::Fsr3)};
 FrameGenMode PssrFgBackend() { return static_cast<FrameGenMode>(g_pssr_fg_backend.load(std::memory_order_relaxed)); }
 std::mutex              g_work_mutex;
@@ -1889,7 +1891,23 @@ void PoolPromoteAsync() {
 }
 
 // ---- Frame generation guides --------------------------------------------------------------------------
-std::atomic<int> g_framegen {0}; // FrameGenMode
+// (KYTY_FRAMEGEN=lsfg, and mako with MAKO FG's own program, are set here: they need no title profile, so LoadSettings
+// may never run.)
+// Frame generation from the picture alone (LSFG; MAKO FG's own program), which needs no title profile.
+static bool FrameGenAnyTitle(FrameGenMode m) {
+	return IsLsfg(m) || (IsMako(m) && Libs::Graphics::MakoFrameGen::Selected() &&
+	                     Libs::Graphics::MakoVariant::Current() == Libs::Graphics::MakoVariant::Kind::Program);
+}
+static int FrameGenAtStart() {
+	const char* v = std::getenv("KYTY_FRAMEGEN");
+	if (v == nullptr) return 0;
+	if (std::strcmp(v, "lsfg") == 0) return static_cast<int>(FrameGenMode::Lsfg);
+	if (Libs::Graphics::MakoFrameGen::Selected() && Libs::Graphics::MakoVariant::Current() == Libs::Graphics::MakoVariant::Kind::Program) {
+		return static_cast<int>(std::strcmp(v, "mako_dynamic") == 0 ? FrameGenMode::MakoDynamic : FrameGenMode::Mako);
+	}
+	return 0;
+}
+std::atomic<int> g_framegen {FrameGenAtStart()}; // FrameGenMode
 // Memory guard. On the BC-250 the GPU's memory is the system's: Yotei holds ~12.7 GB of 15.2. Running out
 // makes the kernel evict GPU buffers under the native rings (GPU page fault, reset) and kill processes.
 // Frame generation needs about 260 MB (FidelityFX 145, guides 50, images 30, one more 4K frame 33).
@@ -2156,8 +2174,13 @@ bool FgWanted() {
 	return g_framegen.load(std::memory_order_relaxed) != static_cast<int>(FrameGenMode::Off) &&
 	       !g_fg_paused.load(std::memory_order_relaxed) && !Calibrating();
 }
-// The guide planes: for frame generation, or for the calibration (which reads them itself).
+// The guide planes: for frame generation, or for the calibration (which reads them itself). LSFG reads none, but its
+// HUD-less feed (FgExternalHudless) takes each flip's HUD-less frame, which comes with the guide sets: made for it where
+// the profile names a HUD-less frame.
 bool FgGuidesWanted() {
+	if (IsLsfg(static_cast<FrameGenMode>(g_framegen.load(std::memory_order_relaxed)))) {
+		return (FgWanted() && FgHasHudless() && FgExternalHudless()) || Calibrating();
+	}
 	return FgWanted() || Calibrating();
 }
 // Depth and motion planes of kFgSets sets, GTT, at the render size the chosen preset fixes (the output size
@@ -3903,6 +3926,7 @@ void LoadSettings() {
 		g_framegen = std::strcmp(f, "fsr3") == 0 || std::strcmp(f, "auto") == 0 ? static_cast<int>(FrameGenMode::Fsr3)
 		             : std::strcmp(f, "mako") == 0 ? static_cast<int>(FrameGenMode::Mako)
 		             : std::strcmp(f, "mako_dynamic") == 0 ? static_cast<int>(FrameGenMode::MakoDynamic)
+		             : std::strcmp(f, "lsfg") == 0 ? static_cast<int>(FrameGenMode::Lsfg)
 		             : std::strcmp(f, "fsr3_dynamic") == 0                      ? static_cast<int>(FrameGenMode::Fsr3Dynamic)
 		                                                                        : 0;
 		g_fg_when_slow = std::strcmp(f, "auto") == 0;
@@ -3950,7 +3974,7 @@ void LoadSettings() {
 		} else {
 			g_fg_lines = lines;
 			if (g_framegen.load() != int(FrameGenMode::Off)) {
-				if (!IsMako(FrameGenMode(g_framegen.load()))) g_framegen = int(FrameGenMode::Fsr3);
+				if (!IsMako(FrameGenMode(g_framegen.load())) && !IsLsfg(FrameGenMode(g_framegen.load()))) g_framegen = int(FrameGenMode::Fsr3);
 				// Launch also goes through the start guard, after the helper has acquired its memory.
 				g_fg_paused = true;
 			}
@@ -8799,8 +8823,12 @@ uint32_t FgDepthFlags() {
 }
 static std::mutex g_fg_mode_mutex;
 void SetFrameGen(FrameGenMode m) {
-	if (!TitleSupported() || (m != FrameGenMode::Off && !FrameGenOutputSupported())) return;
-	if (GtaFgQuality() && m != FrameGenMode::Off && !IsMako(m)) m = FrameGenMode::Fsr3;
+	if (!TitleSupported()) { // (no profile: only frame generation from the picture alone, FrameGenAnyTitle)
+		if (m == FrameGenMode::Off || FrameGenAnyTitle(m)) g_framegen.store(static_cast<int>(m));
+		return;
+	}
+	if (m != FrameGenMode::Off && !FrameGenOutputSupported()) return;
+	if (GtaFgQuality() && m != FrameGenMode::Off && !IsMako(m) && !IsLsfg(m)) m = FrameGenMode::Fsr3;
 	else if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
 	if (PssrRouteFg(m)) g_pssr_fg_backend.store(static_cast<int>(m), std::memory_order_relaxed);
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
@@ -9152,7 +9180,41 @@ bool FgMemoryTick() {
 	return FgWanted();
 }
 bool FrameGenActive() {
-	return TitleSupported() && FgWanted();
+	return (TitleSupported() || FrameGenAnyTitle(FrameGen())) && FgWanted();
+}
+namespace {
+std::mutex                         g_fg_opt_mutex;
+std::map<std::string, std::string> g_fg_opts;
+std::atomic<uint32_t>              g_fg_opt_rev {0};
+} // namespace
+void SetFgOption(const std::string& name, const std::string& value) {
+	{
+		std::lock_guard lock(g_fg_opt_mutex);
+		g_fg_opts[name] = value;
+	}
+	g_fg_opt_rev.fetch_add(1, std::memory_order_acq_rel);
+}
+std::string FgOption(const char* name) {
+	{
+		std::lock_guard lock(g_fg_opt_mutex);
+		if (const auto it = g_fg_opts.find(name); it != g_fg_opts.end()) return it->second;
+	}
+	const char* e = std::getenv(name);
+	return e != nullptr ? e : "";
+}
+uint32_t FgOptionsRevision() {
+	return g_fg_opt_rev.load(std::memory_order_acquire);
+}
+bool FgExternalHudless() {
+	static std::atomic<uint32_t> rev {~0u};
+	static std::atomic<bool>     on {true};
+	const uint32_t               r = FgOptionsRevision();
+	if (rev.load(std::memory_order_acquire) != r) {
+		const std::string o = FgOption("KYTY_FRAMEGEN_LSFG_HUDLESS");
+		on.store(o.empty() || o != "0", std::memory_order_relaxed);
+		rev.store(r, std::memory_order_release);
+	}
+	return on.load(std::memory_order_relaxed);
 }
 std::string FrameGenStatus() {
 	std::lock_guard lock(g_fg_status_mutex);
@@ -9165,6 +9227,7 @@ const char* FrameGenName(FrameGenMode m) {
 		case FrameGenMode::Fsr3Dynamic: return "FSR 3 (dynamic 60)";
 		case FrameGenMode::Mako: return "MAKO FG (2x)";
 		case FrameGenMode::MakoDynamic: return "MAKO FG (dynamic 60)";
+		case FrameGenMode::Lsfg: return "LSFG (2x)";
 		default: return "?";
 	}
 }
@@ -9848,6 +9911,32 @@ bool        FgMemoryTick() {
 	return false;
 }
 bool FrameGenActive() {
+	return false;
+}
+namespace { // (stub build)
+std::mutex                         g_fg_opt_mutex;
+std::map<std::string, std::string> g_fg_opts;
+std::atomic<uint32_t>              g_fg_opt_rev {0};
+} // namespace
+void SetFgOption(const std::string& name, const std::string& value) {
+	{
+		std::lock_guard lock(g_fg_opt_mutex);
+		g_fg_opts[name] = value;
+	}
+	g_fg_opt_rev.fetch_add(1, std::memory_order_acq_rel);
+}
+std::string FgOption(const char* name) {
+	{
+		std::lock_guard lock(g_fg_opt_mutex);
+		if (const auto it = g_fg_opts.find(name); it != g_fg_opts.end()) return it->second;
+	}
+	const char* e = std::getenv(name);
+	return e != nullptr ? e : "";
+}
+uint32_t FgOptionsRevision() {
+	return g_fg_opt_rev.load(std::memory_order_acquire);
+}
+bool FgExternalHudless() {
 	return false;
 }
 std::string FrameGenStatus() {

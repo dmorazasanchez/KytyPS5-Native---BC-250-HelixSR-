@@ -25,6 +25,8 @@ namespace Libs::Graphics::FrameGen {
 [[nodiscard]] bool Dynamic();
 // MAKO FG is selected (makoFrameGen.h) instead of FSR 3. Any thread.
 [[nodiscard]] bool Mako();
+// LSFG is selected (makoFrameGen.h, Backend::Lsfg: MAKO FG's 2x path) instead of FSR 3. Any thread.
+[[nodiscard]] bool Lsfg();
 // The setting is on and frame generation is not paused for lack of memory (checked every 250 ms).
 // Presenter thread only.
 [[nodiscard]] bool Active();

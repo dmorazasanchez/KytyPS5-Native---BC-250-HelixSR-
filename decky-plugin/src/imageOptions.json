@@ -265,6 +265,12 @@
           "value": "mako_dynamic",
           "label": "MAKO FG (dynamic 60)",
           "description": "Generates only the frames the game misses for a steady 60, at the time each refresh shows: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Kyty's runtime only."
+        },
+        {
+          "key": "lsfg",
+          "value": "lsfg",
+          "label": "LSFG (2x)",
+          "description": "Lossless Scaling's frame generation model (LSFG 3) from your own Lossless.dll (Lossless Scaling on Steam), run by MAKO Renderer's GPL backend in libkyty-lsfg.so (tools/kyty-lsfg). From the picture alone, so any game; where the game's profile gives a HUD-less frame the HUD stays out of the interpolation. Paced as MAKO FG (2x)."
         }
       ]
     },
@@ -534,6 +540,18 @@
       "text": "Not in this Kyty build"
     },
     {
+      "code": "missing:lsfg_library",
+      "text": "Needs libkyty-lsfg.so next to Kyty or in ~/.local/lib/kyty-lsfg (build it from tools/kyty-lsfg)"
+    },
+    {
+      "code": "missing:lsfg_dll",
+      "text": "Needs your own Lossless.dll (Lossless Scaling on Steam, ~/Lossless.dll or KYTY_FRAMEGEN_LSFG_DLL)"
+    },
+    {
+      "code": "missing:lsfg_build",
+      "text": "Not in this Kyty build"
+    },
+    {
       "code": "missing:hlx_full",
       "text": "Not in this HelixSR release"
     },
@@ -757,6 +775,8 @@
     "framegen_fsr3_source": "nativeUpscaler.cpp frame generation memory guard (its own ~200 MB); David's measurement 250-330 MiB MemAvailable (ISSUES.md 8b5f492d9 note)",
     "framegen_mako": 356,
     "framegen_mako_source": "ISSUES.md 2026-12-17 MAKO FG first runs: mako-fg-host RSS 327-356 MB (n=1)",
+    "framegen_lsfg": 380,
+    "framegen_lsfg_source": "BC-250 lab 2026-12-20: GTT 11923-12051 MiB off, 12433 MiB with LSFG on at 4K HDR10 (guide buffer and 95 MiB shared images included; +7 MiB VRAM, RSS unchanged)",
     "pssr": 310,
     "pssr_source": "ISSUES.md 2026-12-18 00:58 TAA vs PSSR comparison: MemAvailable about 280 MiB lower (n=2); the PSSR library's blocks 246 + 64 MiB"
   },
@@ -895,6 +915,15 @@
       "mib": 356,
       "n": 1,
       "source": "ISSUES.md 2026-12-17 MAKO FG latency and host RSS"
+    },
+    {
+      "row": "framegen",
+      "option": "lsfg",
+      "title": "PPSA38500",
+      "case": "LSFG backend GPU span per generated frame (Performance model, flow 0.75, HDR10 4K)",
+      "ms": 3.2,
+      "n": 1,
+      "source": "BC-250 lab 2026-12-18, pr/lsfg-framegen 57d06c5a (backend span p95 3.4-4.0 ms)"
     }
   ]
 }

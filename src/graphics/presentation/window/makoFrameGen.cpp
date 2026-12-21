@@ -12,6 +12,12 @@
 // Ownership of the shared images passes through VK_QUEUE_FAMILY_EXTERNAL each time, in GENERAL layout (the program's
 // rule). If the program ends or stops answering, the timeline is signalled from here so no presenter submission
 // waits for it, and frame generation stays off.
+//
+// LSFG (Impl::lsfg, makoFrameGen.h) runs the same steps with libkyty-lsfg.so's calls in place of the messages: klsfg_open
+// takes the same five descriptors, klsfg_schedule is Schedule {0.5} and klsfg_history Schedule {} (MAKO Renderer's
+// backend counts the timeline exactly as the program does: it serves both). The library runs in Kyty's process, so
+// there is no socket to watch: a thread waits for each generated frame's value and, after 1 s without it, signals the
+// timeline from here and has the next frame re-open the context (a fresh history).
 #include "graphics/presentation/window/makoFrameGen.h"
 #include "graphics/presentation/makoModel.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
@@ -20,11 +26,14 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/window/lsfgHudIn.spv.h"
+#include "graphics/presentation/window/lsfgHudOut.spv.h"
 #include "graphics/presentation/window/makoCopy.spv.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -38,6 +47,7 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <dlfcn.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -213,7 +223,110 @@ struct PushConstants {
 	int32_t width, height, mode;
 };
 
+// ---- LSFG: libkyty-lsfg.so (tools/kyty-lsfg/kyty_lsfg.cpp), interface version 2 ----
+constexpr int kLsfgAbi = 2;
+struct LsfgApi {
+	void* (*create)(const char*, int, char*, int)                                                        = nullptr;
+	int (*packed_hdr10)(void*)                                                                           = nullptr;
+	int (*open)(void*, int, int, int, int, uint32_t, uint32_t, int, float, int, int, float*, char*, int) = nullptr;
+	int (*schedule)(void*, int64_t, char*, int)                                                          = nullptr;
+	int (*history)(void*, int64_t, char*, int)                                                           = nullptr;
+	int (*profile)(void*, double*, double*)                                                              = nullptr;
+	int (*lost)(void*)                                                                                   = nullptr;
+	void (*close)(void*)                                                                                 = nullptr;
+	void (*destroy)(void*)                                                                               = nullptr;
+	std::string why; // empty: loaded
+	std::string path;
+};
+
+std::string Home() {
+	const char* h = std::getenv("HOME");
+	return h != nullptr ? h : "";
+}
+
+// Where the library may be: KYTY_LSFG_LIB, next to the emulator, ~/.local/lib/kyty-lsfg/.
+std::vector<std::string> LsfgLibPaths() {
+	std::vector<std::string> paths;
+	if (const char* e = Env("KYTY_LSFG_LIB")) paths.emplace_back(e);
+	std::array<char, 4096> exe {};
+	if (const ssize_t n = readlink("/proc/self/exe", exe.data(), exe.size() - 1); n > 0) {
+		std::string dir(exe.data(), static_cast<size_t>(n));
+		paths.push_back(dir.substr(0, dir.rfind('/')) + "/libkyty-lsfg.so");
+	}
+	paths.push_back(Home() + "/.local/lib/kyty-lsfg/libkyty-lsfg.so");
+	return paths;
+}
+
+// The user's Lossless.dll: KYTY_FRAMEGEN_LSFG_DLL, else Steam's Lossless Scaling, else ~/Lossless.dll ("" if none).
+std::string LsfgDll() {
+	if (const char* e = Env("KYTY_FRAMEGEN_LSFG_DLL")) return access(e, R_OK) == 0 ? e : "";
+	for (const auto& p: {Home() + "/.local/share/Steam/steamapps/common/Lossless Scaling/Lossless.dll", Home() + "/Lossless.dll"}) {
+		if (access(p.c_str(), R_OK) == 0) return p;
+	}
+	return "";
+}
+
+const LsfgApi& LsfgLoad() {
+	static const LsfgApi api = [] {
+		LsfgApi a {};
+		void*   h = nullptr;
+		for (const auto& p: LsfgLibPaths()) {
+			h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+			if (h != nullptr) {
+				a.path = p;
+				break;
+			}
+		}
+		if (h == nullptr) {
+			const char* e = dlerror();
+			a.why         = std::string("libkyty-lsfg.so not found (") + (e != nullptr ? e : "no such file") + ")";
+			return a;
+		}
+		auto sym = [&](auto& f, const char* name) {
+			f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(h, name));
+			return f != nullptr;
+		};
+		int (*abi)() = nullptr;
+		if (!sym(abi, "klsfg_abi_version") || abi() != kLsfgAbi) {
+			a.why = a.path + " has another interface version (rebuild it from this Kyty's tools/kyty-lsfg)";
+			return a;
+		}
+		if (!(sym(a.create, "klsfg_create") && sym(a.packed_hdr10, "klsfg_packed_hdr10") && sym(a.open, "klsfg_open") &&
+		      sym(a.schedule, "klsfg_schedule") && sym(a.history, "klsfg_history") && sym(a.profile, "klsfg_profile") &&
+		      sym(a.lost, "klsfg_lost") && sym(a.close, "klsfg_close") && sym(a.destroy, "klsfg_destroy"))) {
+			a.why = a.path + " lacks an entry point";
+		}
+		return a;
+	}();
+	return api;
+}
+
+// A setting: set live (the debug control socket's "framegen lsfg key=value") or from the environment.
+float LsfgOpt(const char* name, float def, float lo, float hi) {
+	const std::string o = NativeUpscaler::FgOption(name);
+	if (o.empty()) return def;
+	const float v = static_cast<float>(std::atof(o.c_str()));
+	return v >= lo && v <= hi ? v : def;
+}
+
+struct HudInPc {
+	int32_t  width, height;
+	uint32_t hl_offset, hl_pitch, packed10;
+	int32_t  mode;
+	float    threshold;
+	uint32_t debug;
+};
+
 } // namespace
+
+const char* LsfgMissing() {
+	static const char* const missing = [] {
+		bool lib = false;
+		for (const auto& p: LsfgLibPaths()) lib = lib || access(p.c_str(), R_OK) == 0;
+		return !lib ? "missing:lsfg_library" : LsfgDll().empty() ? "missing:lsfg_dll" : "";
+	}();
+	return missing;
+}
 
 struct Generator::Impl {
 	Impl(GraphicContext& graphics, CommandScheduler& scheduler)
@@ -224,6 +337,9 @@ struct Generator::Impl {
 	CommandScheduler& sched;
 	VkDevice          dev;
 	Fns               fn {};
+	bool              lsfg = false; // Backend::Lsfg: libkyty-lsfg.so in place of the program
+
+	const char* Tag() const { return lsfg ? "[LSFG]" : "[MAKO FG]"; }
 
 	bool              started = false;
 	bool              failed  = false;
@@ -355,7 +471,7 @@ struct Generator::Impl {
 	}
 
 	void Off(const std::string& why) {
-		if (!failed) std::fprintf(stderr, "[MAKO FG] off: %s\n", why.c_str());
+		if (!failed) std::fprintf(stderr, "%s off: %s\n", Tag(), why.c_str());
 		failed = true;
 	}
 
@@ -363,7 +479,7 @@ struct Generator::Impl {
 	void Lose(const char* why) {
 		bool expected = false;
 		if (!lost.compare_exchange_strong(expected, true)) return;
-		std::fprintf(stderr, "[MAKO FG] off: %s\n", why);
+		std::fprintf(stderr, "%s off: %s\n", Tag(), why);
 		std::lock_guard lock(timeline_mutex);
 		ReleaseWaits();
 	}
@@ -384,6 +500,7 @@ struct Generator::Impl {
 
 	bool Start() {
 		started = true;
+		if (lsfg) return LsfgStart();
 		// KYTY_MAKO_FG_HOST, else the program the Decky plugin's Setup tab downloaded (makoModel.h).
 		const std::string host_path = MakoModel::HostPath();
 		if (host_path.empty()) {
@@ -568,12 +685,13 @@ struct Generator::Impl {
 		return -1;
 	}
 
-	// An image the program imports: exactly STORAGE | SAMPLED, optimal, exclusive, dedicated memory, opaque fd.
+	// An image the program imports: exactly STORAGE | SAMPLED, optimal, exclusive, dedicated memory, opaque fd. (`fd`
+	// null: Kyty's own image, not exported: LSFG's UI layer.)
 	bool CreateShared(Shared* s, VkFormat format, int* fd) {
 		VkExternalMemoryImageCreateInfo ext {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
 		ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 		VkImageCreateInfo ci {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-		ci.pNext         = &ext;
+		ci.pNext         = fd != nullptr ? &ext : nullptr;
 		ci.imageType     = VK_IMAGE_TYPE_2D;
 		ci.format        = format;
 		ci.extent        = {extent.width, extent.height, 1};
@@ -595,7 +713,7 @@ struct Generator::Impl {
 		exp.pNext       = &dedicated;
 		exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 		VkMemoryAllocateInfo ai {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-		ai.pNext           = &exp;
+		ai.pNext           = fd != nullptr ? static_cast<const void*>(&exp) : static_cast<const void*>(&dedicated);
 		ai.allocationSize  = req.size;
 		ai.memoryTypeIndex = static_cast<uint32_t>(type);
 		if (fn.vkAllocateMemory(dev, &ai, nullptr, &s->memory) != VK_SUCCESS) return false;
@@ -606,6 +724,7 @@ struct Generator::Impl {
 		vi.format           = format;
 		vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 		if (fn.vkCreateImageView(dev, &vi, nullptr, &s->view) != VK_SUCCESS) return false;
+		if (fd == nullptr) return true;
 		VkMemoryGetFdInfoKHR gi {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
 		gi.memory     = s->memory;
 		gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -615,7 +734,10 @@ struct Generator::Impl {
 	bool OpenContext(vk::Extent2D size, int32_t enc) {
 		extent   = size;
 		encoding = enc;
-		const VkFormat format = enc == kEncHdr10Pq ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
+		// (LSFG: HDR10 as half floats holding the PQ code values when its device cannot store A2B10G10R10.)
+		const VkFormat format = enc != kEncHdr10Pq                ? VK_FORMAT_R8G8B8A8_UNORM
+		                        : lsfg && !lsfg_packed            ? VK_FORMAT_R16G16B16A16_SFLOAT
+		                                                          : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 		std::array<int, 5> fds {-1, -1, -1, -1, -1}; // context socket, input A, input B, timeline, output
 		auto               close_all = [&] {
             for (int& fd: fds) {
@@ -650,6 +772,7 @@ struct Generator::Impl {
 			Off("the shared timeline could not be created");
 			return false;
 		}
+		if (lsfg) return LsfgOpen(fds, format);
 		std::array<int, 2> sv {-1, -1};
 		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv.data()) != 0) {
 			close_all();
@@ -713,6 +836,7 @@ struct Generator::Impl {
 			std::lock_guard lock(lat_mutex);
 			lat_queue.clear();
 		}
+		if (lsfg) LsfgClose();
 		if (ctx >= 0) {
 			if (!lost.load()) {
 				// The program closes its end once the context's GPU work has finished.
@@ -743,11 +867,13 @@ struct Generator::Impl {
 		wait_max = 0;
 		extent   = {};
 		encoding = -1;
+		hud_ready = false;
 	}
 
 	void Shutdown() {
 		LatencyStop();
 		if (fn.vkDestroyImage != nullptr) CloseContext();
+		if (lsfg) LsfgShutdown();
 		if (watcher.joinable()) {
 			const uint64_t one = 1;
 			(void)write(stop_fd, &one, sizeof(one));
@@ -763,7 +889,7 @@ struct Generator::Impl {
 			if (module != VK_NULL_HANDLE) fn.vkDestroyShaderModule(dev, module, nullptr);
 			if (sampler != VK_NULL_HANDLE) fn.vkDestroySampler(dev, sampler, nullptr);
 		}
-		std::fprintf(stderr, "[MAKO FG] stopped: %llu frames generated, %llu histories primed\n",
+		std::fprintf(stderr, "%s stopped: %llu frames generated, %llu histories primed\n", Tag(),
 		             static_cast<unsigned long long>(generated), static_cast<unsigned long long>(primed));
 	}
 
@@ -811,8 +937,9 @@ struct Generator::Impl {
 	bool RecordInput(VkCommandBuffer cmd, const FrameRef& real, SubmitInfo* submit) {
 		if (!started && !Start()) return false;
 		if (Broken()) return false;
+		if (lsfg) LsfgBeforeInput();
 		const int32_t enc = real.hdr ? kEncHdr10Pq : kEncSdr8;
-		if (ctx < 0 || real.extent != extent || enc != encoding) {
+		if (!(lsfg ? lsfg_ctx : ctx >= 0) || real.extent != extent || enc != encoding) {
 			CloseContext();
 			if (Broken() || !OpenContext(real.extent, enc)) return false;
 		}
@@ -828,8 +955,15 @@ struct Generator::Impl {
 			interval = gap;
 		}
 		const Shared& in = img[inputs & 1u];
+		// LSFG with the title's HUD-less frame: that frame is the input, and the UI layer is kept for the output.
+		NativeUpscaler::FgFrame f {};
+		hud_ready = lsfg && TakeHudless(real, &f);
 		Ownership(cmd, in.image, true, VK_ACCESS_SHADER_WRITE_BIT);
-		Copy(cmd, static_cast<VkImageView>(real.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, in.view, linear ? 1 : 0);
+		if (hud_ready) {
+			HudInput(cmd, real, f, in.view);
+		} else {
+			Copy(cmd, static_cast<VkImageView>(real.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, in.view, linear ? 1 : 0);
+		}
 		Ownership(cmd, in.image, false, VK_ACCESS_SHADER_WRITE_BIT);
 		submit->AddSignal(static_cast<vk::Semaphore>(timeline), value);
 		input_t = Now();
@@ -838,6 +972,7 @@ struct Generator::Impl {
 
 	bool Schedule() {
 		if (Broken()) return false;
+		if (lsfg) return LsfgSchedule();
 		Request r {};
 		r.op       = OpSchedule;
 		r.interval = interval;
@@ -871,25 +1006,630 @@ struct Generator::Impl {
 		}
 		value += 2;
 		wait_max = pending_wait;
+		Generated();
+		return true;
+	}
+
+	void Generated() {
 		generated++;
 		if (generated <= 3 || generated % 3600 == 0) {
-			std::fprintf(stderr, "[MAKO FG] %llu frames generated (interval %.1f ms)\n", static_cast<unsigned long long>(generated),
+			std::fprintf(stderr, "%s %llu frames generated (interval %.1f ms)\n", Tag(), static_cast<unsigned long long>(generated),
 			             static_cast<double>(interval) * 1000.0);
 		}
-		return true;
+	}
+
+	void LatencyNote() { // (KYTY_MAKO_FG_LATENCY: the input's value and the output's, before `value` moves on)
+		if (!LatencyLog()) return;
+		if (!lat_thread.joinable()) lat_thread = std::thread([this] { LatencyThread(); });
+		{
+			std::lock_guard lock(lat_mutex);
+			if (lat_queue.size() >= 64) lat_queue.pop_front();
+			lat_queue.push_back({value, value + 1, input_t});
+		}
+		lat_cv.notify_one();
 	}
 
 	void RecordOutput(VkCommandBuffer cmd, const FrameRef& output, SubmitInfo* submit) {
 		const Shared& out = img[2];
 		Ownership(cmd, out.image, true, VK_ACCESS_SHADER_READ_BIT);
-		Copy(cmd, out.view, VK_IMAGE_LAYOUT_GENERAL, static_cast<VkImageView>(output.view), linear ? 2 : 0);
+		if (hud_ready) {
+			HudOutput(cmd, out.view, static_cast<VkImageView>(output.view), linear ? 2 : 0);
+		} else {
+			Copy(cmd, out.view, VK_IMAGE_LAYOUT_GENERAL, static_cast<VkImageView>(output.view), linear ? 2 : 0);
+		}
 		Ownership(cmd, out.image, false, VK_ACCESS_SHADER_READ_BIT);
 		submit->AddWait(static_cast<vk::Semaphore>(timeline), pending_wait, vk::PipelineStageFlagBits::eComputeShader);
 	}
+
+	// ======== LSFG (Backend::Lsfg) ========
+	void*                   lsfg_inst   = nullptr; // klsfg_create's handle (the backend's instance and device)
+	bool                    lsfg_ctx    = false;   // a context is open (the descriptors were handed over)
+	bool                    lsfg_packed = false;   // the backend's device stores A2B10G10R10 (HDR10 packed)
+	bool                    lsfg_fp16   = true;
+	bool                    lsfg_timing = false;   // KYTY_FRAMEGEN_LSFG_TIMING=1
+	uint32_t                lsfg_rev    = 0;       // NativeUpscaler::FgOptionsRevision at the last open
+	std::thread             lsfg_watch;
+	std::mutex              lsfg_wm;
+	std::condition_variable lsfg_wcv;
+	std::deque<std::pair<uint64_t, uint64_t>> lsfg_wq; // (lsfg_wm) the values generated frames are due at, with their context
+	bool                    lsfg_wstop = false; // (lsfg_wm)
+	std::atomic<uint64_t>   lsfg_gen {0};       // the context (LsfgClose counts them): a value of another one is not waited for
+	std::atomic<bool>       lsfg_stuck {false};
+	uint64_t                lsfg_profiled = 0;
+	std::vector<double>     lsfg_span, lsfg_pre;
+	// The HUD-less feed: the guide buffer (imported), the guide sets held until their submission completes, the UI layer.
+	VkShaderModule                       hud_in_module = VK_NULL_HANDLE, hud_out_module = VK_NULL_HANDLE;
+	VkDescriptorSetLayout                hud_in_set = VK_NULL_HANDLE, hud_out_set = VK_NULL_HANDLE;
+	VkPipelineLayout                     hud_in_layout = VK_NULL_HANDLE, hud_out_layout = VK_NULL_HANDLE;
+	VkPipeline                           hud_in_pipe = VK_NULL_HANDLE, hud_out_pipe = VK_NULL_HANDLE;
+	bool                                 hud_failed = false, hud_ready = false, hud_noted = false;
+	Shared                               ui {};
+	VkFormat                             ui_format = VK_FORMAT_UNDEFINED;
+	vk::Extent2D                         ui_extent {};
+	bool                                 ui_fresh = true; // (its layout is still UNDEFINED)
+	vk::Buffer                           guides     = nullptr;
+	vk::DeviceMemory                     guides_mem = nullptr;
+	uint64_t                             guides_gen = 0, last_seq = 0, hud_frames = 0, hud_missed = 0;
+	int                                  pending_set = -1;
+	std::deque<std::pair<int, uint64_t>> held; // (guide set, the tick of the submission that read it)
+
+	bool LsfgStart() {
+		if (!g.external_semaphore_fd_enabled) {
+			Off("the device has no VK_KHR_external_semaphore_fd");
+			return false;
+		}
+		if (!fn.Load(dev)) {
+			Off(std::string("missing Vulkan function ") + fn.missing);
+			return false;
+		}
+		if (!CreatePass()) {
+			Off("the copy pass could not be created");
+			return false;
+		}
+		const auto& api = LsfgLoad();
+		if (!api.why.empty()) {
+			Off(api.why);
+			return false;
+		}
+		lsfg_rev    = NativeUpscaler::FgOptionsRevision();
+		const char* t = Env("KYTY_FRAMEGEN_LSFG_TIMING");
+		lsfg_timing = t != nullptr && t[0] == '1';
+		if (!LsfgCreate()) return false;
+		std::fprintf(stderr, "[LSFG] %s\n", api.path.c_str());
+		return true;
+	}
+
+	bool LsfgCreate() {
+		const auto&       api = LsfgLoad();
+		const std::string dll = LsfgDll();
+		if (dll.empty()) {
+			Off("Lossless.dll not found (Lossless Scaling in Steam, ~/Lossless.dll or KYTY_FRAMEGEN_LSFG_DLL)");
+			return false;
+		}
+		lsfg_fp16 = LsfgOpt("KYTY_FRAMEGEN_FP16", 1.0F, 0.0F, 1.0F) != 0.0F;
+		std::array<char, 512> err {};
+		const auto            t0 = std::chrono::steady_clock::now();
+		lsfg_inst                = api.create(dll.c_str(), lsfg_fp16 ? 1 : 0, err.data(), static_cast<int>(err.size()));
+		if (lsfg_inst == nullptr) {
+			Off(std::string("the backend did not start: ") + err.data());
+			return false;
+		}
+		lsfg_packed = api.packed_hdr10(lsfg_inst) != 0;
+		std::fprintf(stderr, "[LSFG] backend ready in %.0f ms (%s, %s, HDR10 %s)\n",
+		             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), dll.c_str(),
+		             lsfg_fp16 ? "FP16" : "FP32", lsfg_packed ? "packed" : "as half floats");
+		return true;
+	}
+
+	// Before each input: a context the watcher gave up on, or changed settings (the control socket), is re-opened.
+	void LsfgBeforeInput() {
+		if (lsfg_stuck.exchange(false)) {
+			const bool device_lost = lsfg_inst != nullptr && LsfgLoad().lost(lsfg_inst) != 0;
+			std::fprintf(stderr, "[LSFG] no frame from the backend within 1 s%s: re-opening\n", device_lost ? " (its device was lost)" : "");
+			CloseContext();
+		}
+		const uint32_t rev = NativeUpscaler::FgOptionsRevision();
+		if (rev == lsfg_rev) return;
+		lsfg_rev = rev;
+		if (lsfg_ctx) {
+			std::fprintf(stderr, "[LSFG] settings changed: re-opening\n");
+			CloseContext();
+		}
+		if ((LsfgOpt("KYTY_FRAMEGEN_FP16", 1.0F, 0.0F, 1.0F) != 0.0F) != lsfg_fp16 && lsfg_inst != nullptr) {
+			LsfgLoad().destroy(lsfg_inst);
+			lsfg_inst = nullptr;
+			(void)LsfgCreate();
+		}
+	}
+
+	// OpenContext's LSFG half: the shared images and the timeline exist; the library takes their descriptors.
+	bool LsfgOpen(std::array<int, 5>& fds, VkFormat format) {
+		const auto& api = LsfgLoad();
+		if (lsfg_inst == nullptr) {
+			for (int& fd: fds) {
+				if (fd >= 0) close(fd);
+				fd = -1;
+			}
+			return false; // (Off already said why)
+		}
+		const bool  perf     = LsfgOpt("KYTY_FRAMEGEN_LSFG_PERF", 0.0F, 0.0F, 1.0F) != 0.0F;
+		const float flow     = LsfgOpt("KYTY_FRAMEGEN_LSFG_FLOW", 1.0F, 0.25F, 1.0F);
+		const int   enc      = encoding != kEncHdr10Pq ? 0 : lsfg_packed ? 1 : 2; // (klsfg_open's encodings)
+		float       applied  = flow;
+		std::array<char, 512> err {};
+		// (The library owns the four descriptors from here, also when it fails.)
+		const int ok = api.open(lsfg_inst, fds[1], fds[2], fds[4], fds[3], extent.width, extent.height, enc, flow, perf ? 1 : 0,
+		                        lsfg_timing ? 1 : 0, &applied, err.data(), static_cast<int>(err.size()));
+		fds = {-1, -1, -1, -1, -1};
+		if (ok == 0) {
+			Off(std::string("open: ") + err.data());
+			return false;
+		}
+		lsfg_ctx = true;
+		std::fprintf(stderr, "[LSFG] context %ux%u %s, %s model, flow scale %.2f (applied %.2f), %.0f MB shared\n", extent.width,
+		             extent.height, enc == 0 ? "SDR 8-bit" : enc == 1 ? "HDR10 PQ packed" : "HDR10 PQ half float", perf ? "performance" : "quality",
+		             static_cast<double>(flow), static_cast<double>(applied),
+		             3.0 * extent.width * extent.height * (format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8.0 : 4.0) / (1024.0 * 1024.0));
+		value  = 1;
+		inputs = 0;
+		prime  = true;
+		if (!lsfg_watch.joinable()) lsfg_watch = std::thread([this] { LsfgWatch(); });
+		return true;
+	}
+
+	// Waits until the timeline reaches `v`, at most `ms` milliseconds (20 ms steps, so CloseContext is not held up).
+	// True: reached, or nothing to wait for any more (no timeline, the watcher stops).
+	bool LsfgReached(uint64_t v, int ms, uint64_t gen) {
+		const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+		for (;;) {
+			{
+				std::lock_guard tl(timeline_mutex);
+				if (timeline == VK_NULL_HANDLE || gen != lsfg_gen.load()) return true;
+				VkSemaphoreWaitInfo wi {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+				wi.semaphoreCount = 1;
+				wi.pSemaphores    = &timeline;
+				wi.pValues        = &v;
+				const VkResult r  = fn.vkWaitSemaphores(dev, &wi, 20'000'000);
+				if (r == VK_SUCCESS) return true;
+				if (r != VK_TIMEOUT) return false;
+			}
+			{
+				std::lock_guard lock(lsfg_wm);
+				if (lsfg_wstop) return true;
+			}
+			if (std::chrono::steady_clock::now() >= until) return false;
+		}
+	}
+
+	// The watcher: each generated frame's value within 1 s, else the presenter's waits are released and the next
+	// input re-opens the context.
+	void LsfgWatch() {
+		for (;;) {
+			std::pair<uint64_t, uint64_t> v {};
+			{
+				std::unique_lock lock(lsfg_wm);
+				lsfg_wcv.wait(lock, [&] { return lsfg_wstop || !lsfg_wq.empty(); });
+				if (lsfg_wstop) return;
+				v = lsfg_wq.front();
+				lsfg_wq.pop_front();
+			}
+			if (LsfgReached(v.first, 1000, v.second)) continue;
+			{
+				std::lock_guard tl(timeline_mutex);
+				if (v.second != lsfg_gen.load()) continue;
+				ReleaseWaits();
+			}
+			{
+				std::lock_guard lock(lsfg_wm);
+				lsfg_wq.clear();
+			}
+			lsfg_stuck = true;
+		}
+	}
+
+	void LsfgWatchFor(uint64_t v) {
+		{
+			std::lock_guard lock(lsfg_wm);
+			lsfg_wq.emplace_back(v, lsfg_gen.load());
+		}
+		lsfg_wcv.notify_one();
+	}
+
+	bool LsfgSchedule() {
+		const auto& api = LsfgLoad();
+		if (!lsfg_ctx) return false;
+		if (api.lost(lsfg_inst) != 0) {
+			Lose("LSFG's device was lost");
+			return false;
+		}
+		LsfgProfile(api);
+		const auto ns = static_cast<int64_t>(static_cast<double>(interval) * 1e9);
+		std::array<char, 256> err {};
+		if (prime) { // the first frame of a history: the backend's history only, no output (value + 1 is not signalled)
+			if (api.history(lsfg_inst, ns, err.data(), static_cast<int>(err.size())) == 0) {
+				Lose((std::string("history: ") + err.data()).c_str());
+				return false;
+			}
+			inputs++;
+			prime = false;
+			value += 1;
+			primed++;
+			return false;
+		}
+		if (api.schedule(lsfg_inst, ns, err.data(), static_cast<int>(err.size())) == 0) {
+			Lose((std::string("schedule: ") + err.data()).c_str());
+			return false;
+		}
+		inputs++;
+		pending_wait = value + 1;
+		LatencyNote();
+		value += 2;
+		wait_max = pending_wait;
+		LsfgWatchFor(pending_wait);
+		Generated();
+		return true;
+	}
+
+	// KYTY_FRAMEGEN_LSFG_TIMING=1: the last batch's GPU times on the backend's device, once its value is reached (no
+	// wait), and every 300 frames their summary.
+	void LsfgProfile(const LsfgApi& api) {
+		if (!lsfg_timing || wait_max == 0 || lsfg_profiled == wait_max) return;
+		uint64_t now = 0;
+		if (fn.vkGetSemaphoreCounterValue(dev, timeline, &now) != VK_SUCCESS || now < wait_max) return;
+		lsfg_profiled = wait_max;
+		double span = 0, pre = 0;
+		if (api.profile(lsfg_inst, &span, &pre) == 0 || span <= 0) return;
+		lsfg_span.push_back(span * 1e-3);
+		lsfg_pre.push_back(pre * 1e-3);
+		if (lsfg_span.size() < 300) return;
+		auto line = [](std::vector<double>& v, char* out, size_t n) {
+			std::sort(v.begin(), v.end());
+			double sum = 0;
+			for (double x: v) sum += x;
+			std::snprintf(out, n, "mean %.2f, p50 %.2f, p95 %.2f, max %.2f", sum / static_cast<double>(v.size()), v[v.size() / 2],
+			              v[v.size() * 95 / 100], v.back());
+			v.clear();
+		};
+		std::array<char, 128> a {}, b {};
+		line(lsfg_span, a.data(), a.size());
+		line(lsfg_pre, b.data(), b.size());
+		std::fprintf(stderr, "[LSFG] backend GPU ms over 300 frames: %s (motion/preprocess %s)\n", a.data(), b.data());
+	}
+
+	// CloseContext's LSFG half: every value a presenter submission waits for reached (by the backend, or after 1 s from
+	// here), the presenter's submissions done, then the backend's context closed (it waits for its own work).
+	void LsfgClose() {
+		{
+			std::lock_guard lock(lsfg_wm);
+			lsfg_wq.clear();
+		}
+		if (!lsfg_ctx) return;
+		if (!LsfgReached(wait_max.load(), 1000, lsfg_gen.load())) {
+			std::lock_guard tl(timeline_mutex);
+			ReleaseWaits();
+		}
+		if (last_tick != 0) {
+			sched.Wait(last_tick);
+			last_tick = 0;
+		}
+		ReleaseHeld(true);
+		LsfgLoad().close(lsfg_inst);
+		{
+			std::lock_guard tl(timeline_mutex); // (the watcher's pending value belongs to the closed context)
+			lsfg_gen++;
+		}
+		lsfg_ctx      = false;
+		lsfg_profiled = 0;
+	}
+
+	void LsfgShutdown() {
+		{
+			std::lock_guard lock(lsfg_wm);
+			lsfg_wstop = true;
+		}
+		lsfg_wcv.notify_all();
+		if (lsfg_watch.joinable()) lsfg_watch.join();
+		if (lsfg_inst != nullptr) LsfgLoad().destroy(lsfg_inst);
+		lsfg_inst = nullptr;
+		ReleaseHeld(true);
+		if (pending_set >= 0) NativeUpscaler::FgRelease(pending_set);
+		pending_set = -1;
+		FreeGuides();
+		if (fn.vkDestroyImage != nullptr) {
+			if (ui.view != VK_NULL_HANDLE) fn.vkDestroyImageView(dev, ui.view, nullptr);
+			if (ui.image != VK_NULL_HANDLE) fn.vkDestroyImage(dev, ui.image, nullptr);
+			if (ui.memory != VK_NULL_HANDLE) fn.vkFreeMemory(dev, ui.memory, nullptr);
+			ui = {};
+		}
+		if (fn.vkDestroyPipeline != nullptr) {
+			for (VkPipeline p: {hud_in_pipe, hud_out_pipe}) {
+				if (p != VK_NULL_HANDLE) fn.vkDestroyPipeline(dev, p, nullptr);
+			}
+			for (VkPipelineLayout l: {hud_in_layout, hud_out_layout}) {
+				if (l != VK_NULL_HANDLE) fn.vkDestroyPipelineLayout(dev, l, nullptr);
+			}
+			for (VkDescriptorSetLayout l: {hud_in_set, hud_out_set}) {
+				if (l != VK_NULL_HANDLE) fn.vkDestroyDescriptorSetLayout(dev, l, nullptr);
+			}
+			for (VkShaderModule m: {hud_in_module, hud_out_module}) {
+				if (m != VK_NULL_HANDLE) fn.vkDestroyShaderModule(dev, m, nullptr);
+			}
+		}
+		if (hud_frames + hud_missed != 0) {
+			std::fprintf(stderr, "[LSFG] HUD-less feed: %llu frames, %llu without the HUD-less frame\n",
+			             static_cast<unsigned long long>(hud_frames), static_cast<unsigned long long>(hud_missed));
+		}
+	}
+
+	// ---- The HUD-less feed ----
+	void ReleaseHeld(bool all) {
+		while (!held.empty() && (all || held.size() > 3 || sched.IsFree(held.front().second))) {
+			if (!sched.IsFree(held.front().second)) sched.Wait(held.front().second);
+			NativeUpscaler::FgRelease(held.front().first);
+			held.pop_front();
+		}
+	}
+
+	void FreeGuides() {
+		if (guides) g.device.destroyBuffer(guides);
+		if (guides_mem) g.device.freeMemory(guides_mem);
+		guides     = nullptr;
+		guides_mem = nullptr;
+	}
+
+	// The guide buffer, imported from its DMA-BUF (as makoRuntime.cpp's EnsureGuideBuffer), re-imported when the native
+	// path made a new one.
+	bool EnsureGuides() {
+		uint64_t  size = 0, gen = 0;
+		const int fd = NativeUpscaler::FgBufferFd(&size, &gen);
+		if (fd < 0) return false;
+		if (guides && gen == guides_gen) {
+			close(fd);
+			return true;
+		}
+		if (!g.dma_buf_import_enabled) {
+			close(fd);
+			return false;
+		}
+		if (last_tick != 0) sched.Wait(last_tick);
+		ReleaseHeld(true);
+		FreeGuides();
+		vk::ExternalMemoryBufferCreateInfo ext {};
+		ext.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+		vk::BufferCreateInfo info {};
+		info.pNext       = &ext;
+		info.size        = size;
+		info.usage       = vk::BufferUsageFlagBits::eStorageBuffer;
+		info.sharingMode = vk::SharingMode::eExclusive;
+		const auto b     = g.device.createBuffer(info);
+		uint32_t   types = 0;
+		vk::MemoryRequirements req {};
+		if (b.result == vk::Result::eSuccess) {
+			req              = g.device.getBufferMemoryRequirements(b.value);
+			const auto props = g.device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, fd);
+			types            = props.result == vk::Result::eSuccess ? props.value.memoryTypeBits & req.memoryTypeBits : 0u;
+		}
+		if (types == 0) {
+			close(fd);
+			if (b.result == vk::Result::eSuccess) g.device.destroyBuffer(b.value);
+			return false;
+		}
+		vk::ImportMemoryFdInfoKHR imp {};
+		imp.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+		imp.fd         = fd; // (owned by the import from here)
+		vk::MemoryAllocateInfo ai {};
+		ai.pNext           = &imp;
+		ai.allocationSize  = req.size;
+		ai.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
+		const auto mem     = g.device.allocateMemory(ai);
+		if (mem.result != vk::Result::eSuccess) {
+			close(fd);
+			g.device.destroyBuffer(b.value);
+			return false;
+		}
+		if (g.device.bindBufferMemory(b.value, mem.value, 0) != vk::Result::eSuccess) {
+			g.device.freeMemory(mem.value);
+			g.device.destroyBuffer(b.value);
+			return false;
+		}
+		guides     = b.value;
+		guides_mem = mem.value;
+		guides_gen = gen;
+		std::fprintf(stderr, "[LSFG] guide buffer imported for the HUD-less feed (%llu MiB)\n", static_cast<unsigned long long>(size >> 20u));
+		return true;
+	}
+
+	bool MakePass(const uint32_t* code, size_t size, std::initializer_list<VkDescriptorType> types, uint32_t push, VkShaderModule* m,
+	              VkDescriptorSetLayout* sl, VkPipelineLayout* pl, VkPipeline* p) {
+		VkShaderModuleCreateInfo mi {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+		mi.codeSize = size;
+		mi.pCode    = code;
+		if (fn.vkCreateShaderModule(dev, &mi, nullptr, m) != VK_SUCCESS) return false;
+		std::vector<VkDescriptorSetLayoutBinding> b;
+		for (VkDescriptorType t: types) {
+			VkDescriptorSetLayoutBinding x {};
+			x.binding         = static_cast<uint32_t>(b.size());
+			x.descriptorType  = t;
+			x.descriptorCount = 1;
+			x.stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
+			b.push_back(x);
+		}
+		VkDescriptorSetLayoutCreateInfo li {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+		li.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+		li.bindingCount = static_cast<uint32_t>(b.size());
+		li.pBindings    = b.data();
+		if (fn.vkCreateDescriptorSetLayout(dev, &li, nullptr, sl) != VK_SUCCESS) return false;
+		VkPushConstantRange        pr {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
+		VkPipelineLayoutCreateInfo pli {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+		pli.setLayoutCount         = 1;
+		pli.pSetLayouts            = sl;
+		pli.pushConstantRangeCount = 1;
+		pli.pPushConstantRanges    = &pr;
+		if (fn.vkCreatePipelineLayout(dev, &pli, nullptr, pl) != VK_SUCCESS) return false;
+		VkComputePipelineCreateInfo ci {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+		ci.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		ci.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+		ci.stage.module = *m;
+		ci.stage.pName  = "main";
+		ci.layout       = *pl;
+		return fn.vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, p) == VK_SUCCESS;
+	}
+
+	bool EnsureHudPasses() {
+		if (hud_failed) return false;
+		if (hud_in_pipe != VK_NULL_HANDLE) return true;
+		using T = VkDescriptorType;
+		const bool ok =
+		    MakePass(kLsfgHudInSpv, sizeof(kLsfgHudInSpv),
+		             {T::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, T::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, T::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+		              T::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+		             sizeof(HudInPc), &hud_in_module, &hud_in_set, &hud_in_layout, &hud_in_pipe) &&
+		    MakePass(kLsfgHudOutSpv, sizeof(kLsfgHudOutSpv),
+		             {T::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, T::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, T::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+		             sizeof(PushConstants), &hud_out_module, &hud_out_set, &hud_out_layout, &hud_out_pipe);
+		if (!ok) {
+			hud_failed = true;
+			std::fprintf(stderr, "[LSFG] the HUD-less feed's passes could not be created: interpolating the real frames\n");
+		}
+		return ok;
+	}
+
+	// The UI layer: the real frame's pixels where its UI is (alpha 1), at the shared images' size and format.
+	bool EnsureUi() {
+		const VkFormat format = encoding != kEncHdr10Pq ? VK_FORMAT_R8G8B8A8_UNORM
+		                        : lsfg_packed           ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+		                                                : VK_FORMAT_R16G16B16A16_SFLOAT;
+		if (ui.image != VK_NULL_HANDLE && ui_format == format && ui_extent == extent) return true;
+		if (last_tick != 0) sched.Wait(last_tick);
+		if (ui.view != VK_NULL_HANDLE) fn.vkDestroyImageView(dev, ui.view, nullptr);
+		if (ui.image != VK_NULL_HANDLE) fn.vkDestroyImage(dev, ui.image, nullptr);
+		if (ui.memory != VK_NULL_HANDLE) fn.vkFreeMemory(dev, ui.memory, nullptr);
+		ui        = {};
+		ui_fresh  = true;
+		ui_format = format;
+		ui_extent = extent;
+		if (!CreateShared(&ui, format, nullptr)) {
+			hud_failed = true;
+			std::fprintf(stderr, "[LSFG] the HUD-less feed's UI layer could not be created: interpolating the real frames\n");
+			return false;
+		}
+		return true;
+	}
+
+	// This flip's HUD-less frame (the guides of the real frame's boundary), when the feed is on and the title gives one
+	// at the frame's size. The guide set is held until the input's submission completes.
+	bool TakeHudless(const FrameRef& real, NativeUpscaler::FgFrame* f) {
+		ReleaseHeld(false);
+		if (pending_set >= 0) { // (a set taken for an input whose submission never came)
+			NativeUpscaler::FgRelease(pending_set);
+			pending_set = -1;
+		}
+		if (hud_failed || !NativeUpscaler::FgHasHudless() || !NativeUpscaler::FgExternalHudless()) return false;
+		if (!NativeUpscaler::FgTake(last_seq, f, real.guides)) {
+			hud_missed++;
+			return false;
+		}
+		last_seq    = std::max(last_seq, f->seq);
+		pending_set = f->set;
+		const bool packed10 = real.format == vk::Format::eA2B10G10R10UnormPack32;
+		if (!f->hudless_ok || f->hudless.width != real.extent.width || f->hudless.height != real.extent.height ||
+		    (!packed10 && real.format != vk::Format::eR8G8B8A8Unorm) || !EnsureGuides() ||
+		    !EnsureHudPasses() || !EnsureUi()) {
+			hud_missed++;
+			return false;
+		}
+		hud_frames++;
+		if (!hud_noted) {
+			hud_noted = true;
+			std::fprintf(stderr, "[LSFG] interpolating the title's HUD-less frames, the UI from the real frame (format %d, UI threshold %.4f)\n",
+			             static_cast<int>(real.format), static_cast<double>(UiThreshold(packed10)));
+		}
+		return true;
+	}
+
+	static float UiThreshold(bool packed10) {
+		static const float steps = [] {
+			const char* e = Env("KYTY_FRAMEGEN_LSFG_UI_THRESHOLD");
+			const float v = e != nullptr ? static_cast<float>(std::atof(e)) : 1.5F;
+			return v > 0.0F ? v : 1.5F;
+		}();
+		return steps / (packed10 ? 1023.0F : 255.0F);
+	}
+
+	// lsfgHudIn.comp: the HUD-less frame into the shared input `dst`, and the UI layer.
+	void HudInput(VkCommandBuffer cmd, const FrameRef& real, const NativeUpscaler::FgFrame& f, VkImageView dst) {
+		VkImageMemoryBarrier ub {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+		ub.srcAccessMask       = VK_ACCESS_SHADER_READ_BIT;
+		ub.dstAccessMask       = VK_ACCESS_SHADER_WRITE_BIT;
+		ub.oldLayout           = ui_fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+		ub.newLayout           = VK_IMAGE_LAYOUT_GENERAL;
+		ub.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		ub.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		ub.image               = ui.image;
+		ub.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		fn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+		                        &ub);
+		ui_fresh = false;
+		VkDescriptorImageInfo  src {sampler, static_cast<VkImageView>(real.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+		VkDescriptorBufferInfo gb {static_cast<VkBuffer>(guides), 0, VK_WHOLE_SIZE};
+		VkDescriptorImageInfo  in {VK_NULL_HANDLE, dst, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo  layer {VK_NULL_HANDLE, ui.view, VK_IMAGE_LAYOUT_GENERAL};
+		std::array<VkWriteDescriptorSet, 4> w {};
+		for (uint32_t i = 0; i < 4; i++) {
+			w[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			w[i].dstBinding      = i;
+			w[i].descriptorCount = 1;
+		}
+		w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		w[0].pImageInfo     = &src;
+		w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		w[1].pBufferInfo    = &gb;
+		w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		w[2].pImageInfo     = &in;
+		w[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		w[3].pImageInfo     = &layer;
+		const bool  packed10 = real.format == vk::Format::eA2B10G10R10UnormPack32;
+		const char* dbg      = Env("KYTY_FRAMEGEN_LSFG_UI_DEBUG");
+		const HudInPc pc {static_cast<int32_t>(extent.width),
+		                  static_cast<int32_t>(extent.height),
+		                  static_cast<uint32_t>(f.hudless.offset / 4),
+		                  f.hudless.pitch,
+		                  packed10 ? 1u : 0u,
+		                  linear ? 1 : 0,
+		                  UiThreshold(packed10),
+		                  dbg != nullptr && dbg[0] == '1' ? 1u : 0u};
+		fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hud_in_pipe);
+		fn.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hud_in_layout, 0, 4, w.data());
+		fn.vkCmdPushConstants(cmd, hud_in_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+		fn.vkCmdDispatch(cmd, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+	}
+
+	// lsfgHudOut.comp: the generated frame with the UI layer over it into the presenter's frame.
+	void HudOutput(VkCommandBuffer cmd, VkImageView generated, VkImageView dst, int mode) const {
+		VkDescriptorImageInfo s0 {sampler, generated, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo s1 {sampler, ui.view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo d {VK_NULL_HANDLE, dst, VK_IMAGE_LAYOUT_GENERAL};
+		std::array<VkWriteDescriptorSet, 3> w {};
+		for (uint32_t i = 0; i < 3; i++) {
+			w[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			w[i].dstBinding      = i;
+			w[i].descriptorCount = 1;
+			w[i].descriptorType  = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			w[i].pImageInfo      = i == 0 ? &s0 : i == 1 ? &s1 : &d;
+		}
+		fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hud_out_pipe);
+		fn.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hud_out_layout, 0, 3, w.data());
+		const PushConstants pc {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), mode};
+		fn.vkCmdPushConstants(cmd, hud_out_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+		fn.vkCmdDispatch(cmd, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+	}
 };
 
-Generator::Generator(GraphicContext& graphics, CommandScheduler& scheduler) {
-	if (LocalSelected()) {
+Generator::Generator(GraphicContext& graphics, CommandScheduler& scheduler, Backend backend) {
+	if (backend == Backend::Lsfg) {
+		m_impl       = std::make_unique<Impl>(graphics, scheduler);
+		m_impl->lsfg = true;
+	} else if (LocalSelected()) {
 		m_local = MakeLocal(graphics, scheduler); // no program is started
 	} else {
 		m_impl = std::make_unique<Impl>(graphics, scheduler);
@@ -900,6 +1640,10 @@ Generator::~Generator() = default;
 bool Generator::Failed() const {
 	if (m_local) return LocalFailed(*m_local);
 	return m_impl->Broken();
+}
+
+bool Generator::IsLsfg() const {
+	return m_impl != nullptr && m_impl->lsfg;
 }
 
 void Generator::Reset() {
@@ -925,6 +1669,10 @@ void Generator::RecordOutput(vk::CommandBuffer command, const FrameRef& output, 
 void Generator::Submitted(uint64_t tick) {
 	if (m_local) return LocalSubmitted(*m_local, tick);
 	m_impl->last_tick = std::max(m_impl->last_tick, tick);
+	if (m_impl->pending_set >= 0) { // (LSFG's HUD-less feed: the input's guide set, until this submission completes)
+		m_impl->held.emplace_back(m_impl->pending_set, tick);
+		m_impl->pending_set = -1;
+	}
 }
 
 bool Generator::CanDynamic() const {
@@ -951,10 +1699,16 @@ void Generator::RecordOutputAt(vk::CommandBuffer command, const FrameRef& output
 
 struct Generator::Impl {};
 void LocalDeleter::operator()(Local* /*p*/) const {}
-Generator::Generator(GraphicContext& /*graphics*/, CommandScheduler& /*scheduler*/): m_impl(std::make_unique<Impl>()) {}
+const char* LsfgMissing() {
+	return "missing:lsfg_build";
+}
+Generator::Generator(GraphicContext& /*graphics*/, CommandScheduler& /*scheduler*/, Backend /*backend*/): m_impl(std::make_unique<Impl>()) {}
 Generator::~Generator() = default;
 bool Generator::Failed() const {
 	return true;
+}
+bool Generator::IsLsfg() const {
+	return false;
 }
 void Generator::Reset() {}
 bool Generator::RecordInput(vk::CommandBuffer /*command*/, const FrameRef& /*real*/, SubmitInfo* /*submit*/) {

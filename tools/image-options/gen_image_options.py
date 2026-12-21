@@ -147,6 +147,8 @@ def generate(cat):
     w("inline constexpr const char* kFrameGenFsr3Source = %s;" % cstr(m["framegen_fsr3_source"]))
     w("inline constexpr int         kFrameGenMakoMiB   = %d;" % m["framegen_mako"])
     w("inline constexpr const char* kFrameGenMakoSource = %s;" % cstr(m["framegen_mako_source"]))
+    w("inline constexpr int         kFrameGenLsfgMiB   = %d;" % m["framegen_lsfg"])
+    w("inline constexpr const char* kFrameGenLsfgSource = %s;" % cstr(m["framegen_lsfg_source"]))
     w("inline constexpr int         kPssrMiB           = %d;" % m["pssr"])
     w("inline constexpr const char* kPssrSource        = %s;" % cstr(m["pssr_source"]))
     w("inline constexpr Title kTitles[] = {")
