@@ -125,9 +125,10 @@ inline constexpr Option kOptions_fit[] = {
     {"off", "0", "Off", "The 4K layout."},
     {"on", "1", "On", "Sized to the job (FSR 3.1 706 -> 334 MiB, HLX FSR 4 677 -> 477 MiB at 1440p)."},
 };
-inline constexpr Option kOptions_mako_runtime[] = {
-    {"kyty", "kyty", "Kyty (default)", "No extra program; 46.70 against 46.53 fps with the program, its 327-356 MB not needed (n=3+3, one title)."},
-    {"host", "host", "MAKO FG's program", "mako-fg-host from MAKO FG's release (KYTY_MAKO_FG_HOST)."},
+inline constexpr Option kOptions_mako_variant[] = {
+    {"flow", "flow", "Kyty + FSR 3 optical flow (default)", "Motion measured between the two frames (AMD FidelityFX optical flow, the pass FSR 3 frame generation runs): it also follows what moves only in the picture, such as a vehicle's shadow. One title, standing, 120 s, n=1 per arm: 32.40 real fps against 32.33 with the game's motion vectors (31.62 with FSR 3 frame generation); a vehicle's shadow and rear wheel ghost far less (by eye, one drive)."},
+    {"game", "game", "Kyty + game motion vectors", "The game's own motion vectors: what moves only in the picture (shadows, dust) ghosts."},
+    {"program", "program", "Original MAKO FG program", "MAKO FG's own program (mako-fg-host), started as a separate program: its own motion search and edge handling. 46.53 against 46.70 fps with Kyty's runtime and 327-356 MB more memory (n=3+3, one title, before optical flow). A 22 MB download, or KYTY_MAKO_FG_HOST."},
 };
 inline constexpr Option kOptions_mako_draw_ahead[] = {
     {"on", "1", "On", "Default."},
@@ -158,9 +159,9 @@ inline constexpr Row kRows[] = {
     {"fps_cap", "Frame rate cap", nullptr, "display", "KYTY_FLIP_RATE", "How often the game may show a new frame. A game whose timing follows its frames can run too fast without its own cap.", kOptions_fps_cap, 4},
     {"hlx_backend", "HLX DLSS backend", nullptr, "advanced", "KYTY_HLX_BACKEND", "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms at 4K, one title).", kOptions_hlx_backend, 2},
     {"fit", "Upscaler memory fit", nullptr, "advanced", "KYTY_UPSCALER_FIT", "Sizes the upscaler's shared textures and context to the render and output sizes instead of 4K.", kOptions_fit, 2},
-    {"mako_runtime", "MAKO FG runtime", nullptr, "advanced", "KYTY_MAKO_FG_RUNTIME", "Who runs MAKO FG's frame blend. Kyty (default): Kyty itself, from MAKO FG's model files, with the game's own motion vectors. MAKO FG's program: the mako-fg-host program (the default only when KYTY_MAKO_FG_HOST is set).", kOptions_mako_runtime, 2},
+    {"mako_variant", "MAKO FG variant", nullptr, "advanced", "KYTY_MAKO_FG_VARIANT", "Which MAKO FG runs (MAKO FG by Eugenio Segala). Kyty runs MAKO FG's frame blend itself from the model files, along motion it takes from FSR 3 optical flow or from the game; or MAKO FG's own program does all of it. An option whose files are missing offers the download when chosen.", kOptions_mako_variant, 3},
     {"mako_draw_ahead", "MAKO FG real frame drawn ahead", nullptr, "advanced", "KYTY_MAKO_FG_DRAW_AHEAD", "The real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3, one title).", kOptions_mako_draw_ahead, 2},
-    {"mako_hud_mask", "MAKO FG HUD mask", nullptr, "advanced", "KYTY_MAKO_FG_HUD_MASK", "With Kyty's runtime: MAKO FG interpolates the game's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene. Needs a profile with a HUD-less frame. Not measured yet.", kOptions_mako_hud_mask, 2},
+    {"mako_hud_mask", "MAKO FG HUD mask", nullptr, "advanced", "KYTY_MAKO_FG_HUD_MASK", "With the Kyty variants: MAKO FG interpolates the game's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene. Needs a profile with a HUD-less frame. Not measured yet.", kOptions_mako_hud_mask, 2},
     {"mako_pace_lead", "MAKO FG pacing lead", nullptr, "advanced", "KYTY_MAKO_FG_PACE_LEAD", "The real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. With draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 % (n=1, one title).", kOptions_mako_pace_lead, 2},
     {"pro_mode", "Pro console mode", nullptr, "advanced", "KYTYPS5_TRINITY", "PS5 Pro mode (--trinity) for a game whose param.sfo allows it: the game takes its PS5 Pro paths (PSSR among them) and Kyty adds 1216 MiB to its memory. The game's env file sets it (KYTYPS5_TRINITY=1).", kOptions_pro_mode, 2},
 };
@@ -172,7 +173,9 @@ inline constexpr Text kReasons[] = {
     {"hdr_only", "HDR only"},
     {"sdr_only", "SDR only"},
     {"untested", "Not checked on this game yet"},
-    {"missing:mako_package", "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)"},
+    {"missing:mako_package", "Not downloaded yet (MAKO FG's model, 75 KB): choose it to see the licence and download"},
+    {"missing:mako_program", "Not downloaded yet (MAKO FG's own program, 22 MB): choose it to see the terms and download"},
+    {"not_with_mako_program", "Not with the Original MAKO FG program"},
     {"missing:mako_dynamic", "Not in this Kyty build"},
     {"missing:hlx_full", "Not in this HelixSR release"},
     {"missing:hlx_dlss", "Not built on this PC yet: build it with no game running, in the Decky plugin's Setup tab or with --setup-helix-dlss"},

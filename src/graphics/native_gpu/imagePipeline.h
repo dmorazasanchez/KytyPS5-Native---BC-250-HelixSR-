@@ -43,7 +43,7 @@ enum class RowKey : uint8_t {
 	FpsCap,
 	HlxBackend,
 	Fit,
-	MakoRuntime,
+	MakoVariant,
 	MakoDrawAhead,
 	MakoHudMask,
 	MakoPaceLead,
@@ -75,6 +75,7 @@ struct TitleCaps {
 	bool             fg_guides       = false;     // the profile gives depth and motion (FSR 3 frame generation, MAKO FG in Kyty)
 	bool             hudless         = false;     // the profile gives a HUD-less frame (MAKO FG's HUD mask)
 	bool             mako_package    = false;     // the MAKO FG program or model package is on this PC
+	bool             mako_program    = false;     // MAKO FG's own program is on this PC (KYTY_MAKO_FG_HOST, or downloaded)
 	bool             mako_at_start   = false;     // KYTY_FRAMEGEN=mako at start (MAKO FG's own program can run only then)
 	bool             mako_live       = false;     // MAKO FG can start during play: Kyty's MAKO runtime and a title profile (G67)
 	bool             mako_dynamic    = false;     // this Kyty runs MAKO FG at the dynamic cadence (KYTY_MAKO_DYNAMIC; gaps.md G52)
@@ -102,7 +103,9 @@ struct ImageSettings {
 	int                      fps_cap   = -1;  // -1 the game's, 0 every refresh, 1 every 2nd, 2 every 3rd
 	bool                     hlx_vulkan = false;
 	bool                     fit        = false; // KYTY_UPSCALER_FIT
-	bool                     mako_kyty       = true; // KYTY_MAKO_FG_RUNTIME (kyty by default; host with KYTY_MAKO_FG_HOST)
+	// The MAKO FG variant row (makoVariant.h): flow = kyty && flow, game = kyty && !flow, program = !kyty.
+	bool                     mako_kyty       = true; // Kyty's runtime (false: MAKO FG's own program)
+	bool                     mako_flow       = true;  // with Kyty's runtime: FSR 3 optical flow (false: the title's motion vectors)
 	bool                     mako_draw_ahead = true; // KYTY_MAKO_FG_DRAW_AHEAD, _HUD_MASK, _PACE_LEAD (on by default)
 	bool                     mako_hud_mask   = true;
 	bool                     mako_pace_lead  = true;

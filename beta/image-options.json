@@ -377,23 +377,29 @@
       ]
     },
     {
-      "key": "mako_runtime",
-      "label": "MAKO FG runtime",
+      "key": "mako_variant",
+      "label": "MAKO FG variant",
       "group": "advanced",
-      "menu_key": "KYTY_MAKO_FG_RUNTIME",
-      "description": "Who runs MAKO FG's frame blend. Kyty (default): Kyty itself, from MAKO FG's model files, with the game's own motion vectors. MAKO FG's program: the mako-fg-host program (the default only when KYTY_MAKO_FG_HOST is set).",
+      "menu_key": "KYTY_MAKO_FG_VARIANT",
+      "description": "Which MAKO FG runs (MAKO FG by Eugenio Segala). Kyty runs MAKO FG's frame blend itself from the model files, along motion it takes from FSR 3 optical flow or from the game; or MAKO FG's own program does all of it. An option whose files are missing offers the download when chosen.",
       "options": [
         {
-          "key": "kyty",
-          "value": "kyty",
-          "label": "Kyty (default)",
-          "description": "No extra program; 46.70 against 46.53 fps with the program, its 327-356 MB not needed (n=3+3, one title)."
+          "key": "flow",
+          "value": "flow",
+          "label": "Kyty + FSR 3 optical flow (default)",
+          "description": "Motion measured between the two frames (AMD FidelityFX optical flow, the pass FSR 3 frame generation runs): it also follows what moves only in the picture, such as a vehicle's shadow. One title, standing, 120 s, n=1 per arm: 32.40 real fps against 32.33 with the game's motion vectors (31.62 with FSR 3 frame generation); a vehicle's shadow and rear wheel ghost far less (by eye, one drive)."
         },
         {
-          "key": "host",
-          "value": "host",
-          "label": "MAKO FG's program",
-          "description": "mako-fg-host from MAKO FG's release (KYTY_MAKO_FG_HOST)."
+          "key": "game",
+          "value": "game",
+          "label": "Kyty + game motion vectors",
+          "description": "The game's own motion vectors: what moves only in the picture (shadows, dust) ghosts."
+        },
+        {
+          "key": "program",
+          "value": "program",
+          "label": "Original MAKO FG program",
+          "description": "MAKO FG's own program (mako-fg-host), started as a separate program: its own motion search and edge handling. 46.53 against 46.70 fps with Kyty's runtime and 327-356 MB more memory (n=3+3, one title, before optical flow). A 22 MB download, or KYTY_MAKO_FG_HOST."
         }
       ]
     },
@@ -423,7 +429,7 @@
       "label": "MAKO FG HUD mask",
       "group": "advanced",
       "menu_key": "KYTY_MAKO_FG_HUD_MASK",
-      "description": "With Kyty's runtime: MAKO FG interpolates the game's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene. Needs a profile with a HUD-less frame. Not measured yet.",
+      "description": "With the Kyty variants: MAKO FG interpolates the game's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene. Needs a profile with a HUD-less frame. Not measured yet.",
       "options": [
         {
           "key": "on",
@@ -513,7 +519,15 @@
     },
     {
       "code": "missing:mako_package",
-      "text": "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)"
+      "text": "Not downloaded yet (MAKO FG's model, 75 KB): choose it to see the licence and download"
+    },
+    {
+      "code": "missing:mako_program",
+      "text": "Not downloaded yet (MAKO FG's own program, 22 MB): choose it to see the terms and download"
+    },
+    {
+      "code": "not_with_mako_program",
+      "text": "Not with the Original MAKO FG program"
     },
     {
       "code": "missing:mako_dynamic",

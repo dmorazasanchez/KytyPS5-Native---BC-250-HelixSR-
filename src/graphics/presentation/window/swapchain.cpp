@@ -27,7 +27,10 @@
 #include "graphics/presentation/window/directPresent.h"
 #include "graphics/presentation/window/frameGen.h"
 #include "graphics/presentation/window/framePoolPolicy.h"
+#include "graphics/presentation/window/makoFrameGen.h"
 #include "graphics/presentation/window/makoRuntime.h"
+#include "graphics/presentation/window/makoVariant.h"
+#include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
@@ -569,9 +572,11 @@ struct Presenter::Impl {
 		uint64_t                tick  = 0;
 		bool                    guides_ok = false;
 		NativeUpscaler::FgFrame guides {};
+		double                  time = 0; // content time in ticks (DynSmooth: where in its tick it arrived, smoothed)
 	};
 	bool EnqueueDynamic(Frame& real);
 	bool DynamicTick();
+	MakoFrameGen::Generator* MakoGenerator();
 	void FlushDynamic();
 	void ShowFrame(Frame* f); // makes `f` the main layer and presents it
 	void Unref(Frame* f);     // back to the pool unless queued or shown
@@ -600,7 +605,15 @@ struct Presenter::Impl {
 	std::atomic<uint32_t> direct_streak {0};
 	std::atomic_bool      hdr_ever {false};
 	std::unique_ptr<FrameGen::Generator> fg;
-	MakoFrameGen::LocalPtr mako;
+	// KYTY_FRAMEGEN=mako / mako_dynamic (one at a time with fg): Kyty's MAKO FG runtime or MAKO FG's own program
+	// (makoFrameGen.h; which one: the variant, makoVariant.h). A new variant (its epoch) makes a new one.
+	std::unique_ptr<MakoFrameGen::Generator> mako;
+	uint32_t                             mako_epoch     = 0;
+	bool                                 mako_fail_told = false;
+	// The dynamic cadence's content clock (DynSmooth): the vblank period and the last tick's time (SteadySec), the
+	// last arrival's raw time, the frames' smoothed interval, the latency shown, and what each recent frame needed.
+	double                               dyn_period = 0, dyn_tick_t = 0, dyn_prev_raw = 0, dyn_interval = 0, dyn_latency = 1.0;
+	std::deque<double>                   dyn_need;
     // Own the asynchronous retirement; its future joins before the presenter/device is destroyed.
     std::future<void> fg_reclaim;
 	Frame*                               fg_real = nullptr;
@@ -2524,12 +2537,14 @@ void Presenter::Impl::FlushDynamic() {
 	}
 	Frame* newest = fg_reals.back().frame;
 	for (auto& r: fg_reals) {
-		if (r.guides_ok && fg != nullptr) fg->DropGuides(r.guides);
+		if (r.guides_ok) NativeUpscaler::FgRelease(r.guides.set); // (FSR 3's DropGuides, or MAKO FG's)
 	}
 	std::vector<Frame*> queued;
 	for (auto& r: fg_reals) queued.push_back(r.frame);
 	fg_reals.clear();
 	fg_gaps.clear();
+	dyn_need.clear();
+	dyn_interval = 0;
 	fg_pair_a = fg_pair_b = nullptr;
 	Frame* previously_shown = layers[0].frame;
 	const bool replaced = newest != previously_shown;
@@ -2540,11 +2555,61 @@ void Presenter::Impl::FlushDynamic() {
 }
 
 // A flip's real frame in dynamic mode (`real` owned: busy). False: not this mode or not such a frame.
+static double SteadySec() {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// KYTY_FRAMEGEN_DYNAMIC_CLOCK=tick|smooth (read once; unset: smooth; Etisare 536f865e4): how the dynamic cadence (FSR 3
+// and MAKO FG) decides what each vblank shows.
+//  tick    a real frame's content time is the whole tick it arrived at, and the vblank shows the time (gap - 1) ticks
+//          back, gap being the largest of the last 8 arrival gaps. A title a little under half the refresh rate
+//          (about 29 real frames a second on 60 ticks) arrives 2, 2, ... 2, 3 ticks apart: every 3 moves the shown time
+//          one tick back and, 8 frames later, one tick forward: two hitches per slow frame.
+//  smooth  a real frame's content time is where in the tick it arrived (a fraction), smoothed by the frames' own
+//          interval, and the vblank shows a time a fixed latency back: the largest (arrival tick - time of the frame
+//          before - 1) of the last 16 frames, raised at once and lowered by 0.02 tick per tick. Content then moves
+//          one tick per tick, and the generated frame's place between its two real frames is whatever that asks for.
+static bool DynSmooth() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_FRAMEGEN_DYNAMIC_CLOCK");
+		const bool  b = v == nullptr || std::strcmp(v, "tick") != 0;
+		if (!b) std::fprintf(stderr, "[frame generation] dynamic: the whole-tick content clock (KYTY_FRAMEGEN_DYNAMIC_CLOCK=tick; unset: smooth)\n");
+		return b;
+	}();
+	return on;
+}
+
+// MAKO FG's generator for this flip (2x or dynamic), made anew when the variant row changed what runs. Null: none
+// (the presenter cannot start frame generation yet).
+MakoFrameGen::Generator* Presenter::Impl::MakoGenerator() {
+	if (const uint32_t e = MakoVariant::Epoch().load(std::memory_order_relaxed); e != mako_epoch) {
+		if (mako != nullptr) {
+			std::fprintf(stderr, "[MAKO FG] variant changed to %s during play: a new generator\n", MakoVariant::Value(MakoVariant::Current()));
+			mako.reset();
+		}
+		if (mako_fail_told) ImagePipeline::ClearFallback("framegen"); // (the new one gets its own try)
+		mako_fail_told = false;
+		mako_epoch     = e;
+	}
+	if (mako == nullptr) {
+		if (!NativeUpscaler::FgPresenterCanStart()) return nullptr;
+		mako = std::make_unique<MakoFrameGen::Generator>(window.graphic_ctx, present_scheduler);
+	}
+	if (mako->Failed() && !mako_fail_told) {
+		// (MAKO off until the variant or the setting changes; its reason is in the log above)
+		mako_fail_told = true;
+		ImagePipeline::ReportFallback("framegen", "MAKO FG", "Off", "MAKO FG did not start (its program or model: see the log)");
+	}
+	return mako.get();
+}
+
+// A flip's real frame in dynamic mode (`real` owned: busy). False: not this mode or not such a frame.
 bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 	if (!FrameGen::Dynamic() || !FrameGen::Active()) {
 		if (fg_was_dynamic) {
 			FlushDynamic();
 			fg.reset(); // the 2x mode or none: its own generator, fresh
+			if (mako != nullptr) mako->Reset(); // (MAKO FG's 2x: a new history)
 			fg_was_dynamic = false;
 		}
 		return false;
@@ -2552,17 +2617,48 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 	if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
 		return false;
 	}
+	// KYTY_FRAMEGEN=mako_dynamic: MAKO FG generates (Kyty's runtime, at the phase's time t), else FSR 3.
+	const bool mk = FrameGen::Mako();
 	if (!fg_was_dynamic) {
 		fg.reset();
+		if (mako != nullptr) mako->Reset();
 		fg_was_dynamic = true;
 	}
-	if (fg == nullptr) {
-		fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
+	if (mk) {
+		fg.reset();
+		if (MakoGenerator() == nullptr) return false;
+		static bool told = false;
+		if (!mako->CanDynamic() && !told) {
+			told = true;
+			std::fprintf(stderr, "[MAKO FG] the dynamic cadence (KYTY_FRAMEGEN=mako_dynamic) needs Kyty's runtime "
+			                     "(MAKO FG variant flow or game): MAKO FG's program generates nothing at it\n");
+		}
+	} else {
+		mako.reset();
+		if (fg == nullptr) {
+			fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
+		}
 	}
 	FgReal r {&real, fg_tick + 1, false, {}};
+	{ // its content time: where in the running tick it arrived, smoothed by the frames' interval (DynSmooth)
+		const double raw  = dyn_period > 0 && dyn_tick_t > 0 ? static_cast<double>(fg_tick) + std::clamp((SteadySec() - dyn_tick_t) / dyn_period, 0.0, 1.0)
+		                                                     : static_cast<double>(fg_tick + 1);
+		const double step = raw - dyn_prev_raw;
+		if (fg_reals.empty() || step <= 0 || step > 6.0) { // the first one, or after a pause: no interval yet
+			r.time       = raw;
+			dyn_interval = 0;
+		} else {
+			dyn_interval      = dyn_interval <= 0 ? step : dyn_interval + 0.1 * (step - dyn_interval);
+			const double pred = fg_reals.back().time + dyn_interval;
+			r.time            = std::max(fg_reals.back().time + 0.25, pred + 0.25 * (raw - pred));
+			dyn_need.push_back(static_cast<double>(r.tick) - fg_reals.back().time - 1.0);
+			while (dyn_need.size() > 16) dyn_need.pop_front();
+		}
+		dyn_prev_raw = raw;
+	}
 	g_dyn.arrived++;
 	g_dyn.untagged += real.fg_boundary == 0 ? 1 : 0;
-	r.guides_ok = fg->TakeGuides(&r.guides, real.fg_boundary);
+	r.guides_ok = mk ? !mako->Failed() && mako->TakeGuides(&r.guides, real.fg_boundary) : fg->TakeGuides(&r.guides, real.fg_boundary);
 	if (!fg_reals.empty()) {
 		fg_gaps.push_back(std::max<uint64_t>(1, r.tick - fg_reals.back().tick));
 		while (fg_gaps.size() > 8) fg_gaps.pop_front();
@@ -2571,7 +2667,7 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 	while (fg_reals.size() > 4) { // (a stall: the oldest can no longer be shown)
 		FgReal old = fg_reals.front();
 		fg_reals.pop_front();
-		if (old.guides_ok) fg->DropGuides(old.guides);
+		if (old.guides_ok) NativeUpscaler::FgRelease(old.guides.set);
 		Unref(old.frame);
 	}
 	return true;
@@ -2581,16 +2677,30 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 bool Presenter::Impl::DynamicTick() {
 	fg_tick++;
 	g_dyn.ticks++;
+	const double tick_now = SteadySec();
+	if (dyn_tick_t > 0) {
+		if (const double dt = tick_now - dyn_tick_t; dt > 0.002 && dt < 0.1) dyn_period = dyn_period <= 0 ? dt : dyn_period + 0.05 * (dt - dyn_period);
+	}
+	dyn_tick_t = tick_now;
 	if (fg_reals.empty()) {
 		return false;
 	}
+	const bool mk = FrameGen::Mako(); // (KYTY_FRAMEGEN=mako_dynamic: EnqueueDynamic made `mako`, not `fg`)
 	if (fg != nullptr) {
 		fg->Retire(present_scheduler.GetMasterSemaphore());
 	}
 	uint64_t gap = 1;
 	for (const uint64_t g: fg_gaps) gap = std::max(gap, g);
 	gap                 = std::min<uint64_t>(gap, 4);
-	const uint64_t tau  = fg_tick - (gap - 1); // the content time this vblank shows, in ticks
+	double     tau    = static_cast<double>(fg_tick - (gap - 1)); // the content time this vblank shows, in ticks
+	const bool smooth = DynSmooth();
+	if (smooth) {
+		double want = 1.0;
+		for (const double d: dyn_need) want = std::max(want, d);
+		dyn_latency += std::clamp(std::min(want, 4.0) - dyn_latency, -0.02, 0.5);
+		tau = static_cast<double>(fg_tick) - dyn_latency;
+	}
+	const auto when = [smooth](const FgReal& r) { return smooth ? r.time : static_cast<double>(r.tick); };
 	if (auto* trace = Kyty::CriticalPath::Get()) {
 		trace->Put(Kyty::CriticalPath::Event::DynamicTick, Kyty::CriticalPath::Now(), fg_tick, gap - 1,
 		           fg_reals.size(), fg_reals.back().frame->fg_boundary);
@@ -2598,13 +2708,13 @@ bool Presenter::Impl::DynamicTick() {
 	// A: the newest real frame at or before tau; B: the one after it.
 	size_t a = 0;
 	for (size_t i = 0; i < fg_reals.size(); i++) {
-		if (fg_reals[i].tick <= tau) a = i;
+		if (when(fg_reals[i]) <= tau) a = i;
 	}
 	while (a > 0) { // older frames can no longer be shown
 		FgReal old = fg_reals.front();
 		fg_reals.pop_front();
 		a--;
-		if (old.guides_ok && fg != nullptr) fg->DropGuides(old.guides);
+		if (old.guides_ok) NativeUpscaler::FgRelease(old.guides.set);
 		if (old.frame == fg_pair_a || old.frame == fg_pair_b) {
 			// still the generator's pair: keep nothing (a later pair starts over if it does not follow)
 		}
@@ -2613,7 +2723,7 @@ bool Presenter::Impl::DynamicTick() {
 	FgReal&        A       = fg_reals[0];
 	FgReal*        B       = fg_reals.size() >= 2 ? &fg_reals[1] : nullptr;
 	CommandBuffer* command = nullptr;
-	const bool     usable  = fg != nullptr && FrameGen::Active() && B != nullptr && A.frame->image.extent == B->frame->image.extent &&
+	const bool     usable  = (mk ? mako != nullptr && !mako->Failed() && mako->CanDynamic() : fg != nullptr) && FrameGen::Active() && B != nullptr && A.frame->image.extent == B->frame->image.extent &&
 	                    A.frame->image.format == B->frame->image.format && A.frame->source_flags == B->frame->source_flags;
 	const vk::Extent2D extent = B != nullptr ? vk::Extent2D {B->frame->image.extent.width, B->frame->image.extent.height} : vk::Extent2D {};
 	FrameGen::Target   bt {}, at {};
@@ -2625,7 +2735,41 @@ bool Presenter::Impl::DynamicTick() {
 	// and FSR's history need each frame (a pair of back-to-back frames, which needs no generated frame, included).
 	bool ready = B != nullptr && fg_pair_a == A.frame && fg_pair_b == B->frame;
 	if (usable && !ready && !B->guides_ok) g_dyn.no_guides++;
-	if (usable && !ready && B->guides_ok) {
+	auto ensure_view = [&](Frame& f) {
+		if (f.view) return true;
+		vk::ImageViewCreateInfo v {};
+		v.image = f.image.image; v.viewType = vk::ImageViewType::e2D; v.format = f.image.format;
+		v.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		return window.graphic_ctx.device.createImageView(&v, nullptr, &f.view) == vk::Result::eSuccess;
+	};
+	if (usable && !ready && B->guides_ok && mk) {
+		// MAKO FG: each real frame into its history once, in order (A first when the pair does not follow the last one).
+		command            = &present_scheduler.BeginCommand();
+		const bool follows = fg_pair_b == A.frame;
+		bool       in      = ensure_view(*A.frame) && ensure_view(*B->frame);
+		if (in && !follows) {
+			mako->Reset();
+			A.frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+			in = mako->RecordInputDynamic(command->Handle(),
+			                              {A.frame->view, extent, A.frame->IsHdr(), A.frame->IsLinear(), A.frame->image.format, A.frame->fg_boundary, A.frame->image.image},
+			                              nullptr);
+		}
+		B->frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+		if (in) {
+			in = mako->RecordInputDynamic(command->Handle(),
+			                              {B->frame->view, extent, B->frame->IsHdr(), B->frame->IsLinear(), B->frame->image.format, B->frame->fg_boundary, B->frame->image.image},
+			                              &B->guides); // (consumes the guides)
+		} else {
+			NativeUpscaler::FgRelease(B->guides.set);
+		}
+		ready = in && mako->Schedule();
+		g_dyn.advances++;
+		g_dyn.resets += follows ? 0 : 1;
+		g_dyn.advance_failed += ready ? 0 : 1;
+		B->guides_ok = false;
+		fg_pair_a    = ready ? A.frame : nullptr;
+		fg_pair_b    = ready ? B->frame : nullptr;
+	} else if (usable && !ready && B->guides_ok) {
 		command            = &present_scheduler.BeginCommand();
 		const bool follows = fg_pair_b == A.frame;
 		B->frame->Transit(command->Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
@@ -2640,8 +2784,9 @@ bool Presenter::Impl::DynamicTick() {
 		fg_pair_b    = ready ? B->frame : nullptr;
 	}
 	// What this vblank shows: the real frame at tau, a generated one between A and B, or the nearer real one.
-	const bool  between = B != nullptr && tau > A.tick;
-	const float phase   = between ? static_cast<float>(tau - A.tick) / static_cast<float>(B->tick - A.tick) : 0.0f;
+	const double ta      = when(A), tb = B != nullptr ? when(*B) : ta;
+	const bool   between = B != nullptr && tau > ta && tb > ta;
+	const float  phase   = between ? static_cast<float>(std::min(1.0, (tau - ta) / (tb - ta))) : 0.0f;
 	const bool  wanted  = between && phase > 0.08f && phase < 0.92f; // (near a real frame: that frame)
 	if (between) {
 		g_dyn.between++;
@@ -2653,7 +2798,7 @@ bool Presenter::Impl::DynamicTick() {
 	bool   dumping   = false;
 	if (usable && ready && wanted) {
 		if (command == nullptr) command = &present_scheduler.BeginCommand();
-		const vk::Extent2D out_extent = fg->OutputExtent(extent);
+		const vk::Extent2D out_extent = mk ? extent : fg->OutputExtent(extent);
 		generated        = frames.Acquire(out_extent, B->frame->image.format);
 		generated->source_flags = B->frame->source_flags;
 		generated->blank        = false;
@@ -2663,14 +2808,27 @@ bool Presenter::Impl::DynamicTick() {
 		generated->Configure(window.graphic_ctx, out_extent, B->frame->image.format);
 		B->frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 		generated->Transit(command->Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
-		const FrameGen::Target ot {generated->image.image, generated->image.format, out_extent, generated->image.usage};
-		shown = (generated->image.usage & vk::ImageUsageFlagBits::eStorage) && fg->Generate(command->Handle(), bt, ot, phase);
-		dumping = shown && fg->DumpRecord(command->Handle(), bt, ot);
+		if (mk) { // (MAKO FG reads its own history copies of A and B)
+			shown = static_cast<bool>(generated->image.usage & vk::ImageUsageFlagBits::eStorage) && ensure_view(*generated);
+			if (shown) {
+				mako->RecordOutputAt(command->Handle(),
+				                     {generated->view, out_extent, B->frame->IsHdr(), B->frame->IsLinear(), generated->image.format, 0, generated->image.image},
+				                     phase);
+			}
+		} else {
+			const FrameGen::Target ot {generated->image.image, generated->image.format, out_extent, generated->image.usage};
+			shown = (generated->image.usage & vk::ImageUsageFlagBits::eStorage) && fg->Generate(command->Handle(), bt, ot, phase);
+			dumping = shown && fg->DumpRecord(command->Handle(), bt, ot);
+		}
 		generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
 	}
 	if (command != nullptr) {
 		const uint64_t tick = present_scheduler.Submit();
-		fg->Submitted(tick);
+		if (mk) {
+			mako->Submitted(tick);
+		} else {
+			fg->Submitted(tick);
+		}
 		if (dumping) { present_scheduler.Wait(tick); fg->DumpWrite(); }
 		A.frame->present_tick = std::max(A.frame->present_tick, tick); // read by this submission
 		B->frame->present_tick = std::max(B->frame->present_tick, tick);
@@ -2746,59 +2904,69 @@ bool Presenter::Impl::PresentPendingReal() {
 // Called with present_mutex held and `real` this flip's main-bus frame (owned: busy).
 
 bool Presenter::Impl::TryMakoFrameGen(Frame& real) {
-    if (!mako) {
-        if (!NativeUpscaler::FgPresenterCanStart()) return false;
-        mako = MakoFrameGen::MakeLocal(window.graphic_ctx, present_scheduler);
-    }
-    if (!mako || MakoFrameGen::LocalFailed(*mako)) return false;
-    if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
-        MakoFrameGen::LocalReset(*mako); return false;
-    }
-    const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
-    auto ensure_view = [&](Frame& f) {
-        if (f.view) return true;
-        vk::ImageViewCreateInfo v {};
-        v.image = f.image.image; v.viewType = vk::ImageViewType::e2D; v.format = f.image.format;
-        v.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-        return window.graphic_ctx.device.createImageView(&v, nullptr, &f.view) == vk::Result::eSuccess;
-    };
-    if (!ensure_view(real)) return false;
-    Frame* generated = frames.Acquire(extent, real.image.format);
-    if (!generated->Configure(window.graphic_ctx, extent, real.image.format, true) ||
-        !(generated->image.usage & vk::ImageUsageFlagBits::eStorage) || !ensure_view(*generated)) {
-        frames.Release(generated); MakoFrameGen::LocalReset(*mako); return false;
-    }
-    generated->source_flags = real.source_flags;
-    generated->blank = false; generated->fg_generated = true;
-    generated->fg_boundary = 0; generated->fg_parent = real.fg_boundary; generated->fg_detail = nullptr;
-    auto& input = present_scheduler.BeginCommand();
-    real.Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
-    const bool recorded = MakoFrameGen::LocalRecordInput(*mako, input.Handle(),
-        {real.view, extent, real.IsHdr(), real.IsLinear(), real.image.format, real.fg_boundary, real.image.image}, nullptr);
-    const auto in_tick = present_scheduler.Submit();
-    MakoFrameGen::LocalSubmitted(*mako, in_tick);
-    real.present_tick = std::max(real.present_tick, in_tick);
-    if (!recorded || !MakoFrameGen::LocalSchedule(*mako)) {
-        frames.Release(generated); return false;
-    }
-    auto& output = present_scheduler.BeginCommand();
-    generated->Transit(output.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
-    MakoFrameGen::LocalRecordOutput(*mako, output.Handle(),
-        {generated->view, extent, real.IsHdr(), real.IsLinear(), generated->image.format, 0, generated->image.image}, nullptr);
-    generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
-    const auto tick = present_scheduler.Submit();
-    MakoFrameGen::LocalSubmitted(*mako, tick);
-    generated->present_tick = tick;
-    auto& main = layers[0];
-    if (main.frame != nullptr) frames.Release(main.frame);
-    main = {generated, 0, false};
-    Present(); CountFgPresent(true); fg_real = &real;
-    return true;
+	if (MakoGenerator() == nullptr || mako->Failed()) return false;
+	if (real.blank || !(real.image.usage & vk::ImageUsageFlagBits::eSampled)) {
+		mako->Reset();
+		return false;
+	}
+	const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
+	auto ensure_view = [&](Frame& f) {
+		if (f.view) return true;
+		vk::ImageViewCreateInfo v {};
+		v.image = f.image.image; v.viewType = vk::ImageViewType::e2D; v.format = f.image.format;
+		v.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		return window.graphic_ctx.device.createImageView(&v, nullptr, &f.view) == vk::Result::eSuccess;
+	};
+	if (!ensure_view(real)) return false;
+	Frame* generated = frames.Acquire(extent, real.image.format);
+	if (!generated->Configure(window.graphic_ctx, extent, real.image.format, true) ||
+	    !(generated->image.usage & vk::ImageUsageFlagBits::eStorage) || !ensure_view(*generated)) {
+		frames.Release(generated);
+		mako->Reset();
+		return false;
+	}
+	generated->source_flags = real.source_flags;
+	generated->blank        = false;
+	generated->fg_generated = true;
+	generated->fg_boundary  = 0;
+	generated->fg_parent    = real.fg_boundary;
+	generated->fg_detail    = nullptr;
+	const MakoFrameGen::FrameRef source {real.view, extent, real.IsHdr(), real.IsLinear(), real.image.format, real.fg_boundary, real.image.image};
+	auto& input = present_scheduler.BeginCommand();
+	real.Transit(input.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	SubmitInfo     in_submit;
+	const bool     recorded = mako->RecordInput(input.Handle(), source, &in_submit);
+	const uint64_t in_tick  = present_scheduler.Submit(in_submit);
+	mako->Submitted(in_tick);
+	real.present_tick = std::max(real.present_tick, in_tick);
+	if (!recorded || !mako->Schedule()) {
+		frames.Release(generated);
+		// The first frame of a history only primes it: shown now and again at the next vblank, as a skipped FSR 3 one.
+		fg_repeat = recorded && !mako->Failed() && NativeUpscaler::FrameGenActive();
+		return false;
+	}
+	auto& output = present_scheduler.BeginCommand();
+	generated->Transit(output.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
+	SubmitInfo out_submit;
+	mako->RecordOutput(output.Handle(), {generated->view, extent, real.IsHdr(), real.IsLinear(), generated->image.format, 0, generated->image.image},
+	                   &out_submit);
+	generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral};
+	const uint64_t tick    = present_scheduler.Submit(out_submit);
+	mako->Submitted(tick);
+	generated->present_tick = tick;
+	auto& main              = layers[0];
+	if (main.frame != nullptr) frames.Release(main.frame);
+	main = {generated, 0, false};
+	Present();
+	CountFgPresent(true);
+	fg_real = &real;
+	return true;
 }
 
 bool Presenter::Impl::TryFrameGen(Frame& real) {
-    if (NativeUpscaler::FrameGen() == NativeUpscaler::FrameGenMode::Mako) {
-        if (!FrameGen::Active()) { mako.reset(); return false; }
+    if (FrameGen::Mako()) {
+        fg.reset(); // (FSR 3's FidelityFX contexts and images go: one generator at a time)
+        if (!FrameGen::Active()) { mako.reset(); return false; } // (its program ends and the shared images go)
         return TryMakoFrameGen(real);
     }
     mako.reset();

@@ -1728,6 +1728,12 @@ bool FgTrackerGoWanted() {
 	return on && PssrVerify();
 }
 PssrFgOffer MatchFgOfferLocked(const Snapshot& s);
+// Frame generation the PSSR route hands its guides to: FSR 3 (fixed 2x) or MAKO FG (2x or its dynamic cadence; Kyty's
+// runtime reads the same guides and HUD-less frame, MAKO FG's program only the real frames). g_pssr_fg_backend is the
+// last FG chosen (KYTY_FRAMEGEN at start, a later SetFrameGen): a live start on the route (PssrLive's StartFg) uses it.
+constexpr bool PssrRouteFg(FrameGenMode m) { return m == FrameGenMode::Fsr3 || IsMako(m); }
+std::atomic<int> g_pssr_fg_backend {static_cast<int>(FrameGenMode::Fsr3)};
+FrameGenMode PssrFgBackend() { return static_cast<FrameGenMode>(g_pssr_fg_backend.load(std::memory_order_relaxed)); }
 std::mutex              g_work_mutex;
 std::condition_variable g_work_cv;
 std::deque<Work>        g_work;
@@ -3893,12 +3899,14 @@ void LoadSettings() {
 			}
 		}
 	}
-	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto | fsr3_dynamic | mako (opt-in, not on the PSSR route)
+	if (const char* f = std::getenv("KYTY_FRAMEGEN")) { // per-game profile: off | fsr3 | auto | fsr3_dynamic | mako | mako_dynamic
 		g_framegen = std::strcmp(f, "fsr3") == 0 || std::strcmp(f, "auto") == 0 ? static_cast<int>(FrameGenMode::Fsr3)
 		             : std::strcmp(f, "mako") == 0 ? static_cast<int>(FrameGenMode::Mako)
+		             : std::strcmp(f, "mako_dynamic") == 0 ? static_cast<int>(FrameGenMode::MakoDynamic)
 		             : std::strcmp(f, "fsr3_dynamic") == 0                      ? static_cast<int>(FrameGenMode::Fsr3Dynamic)
 		                                                                        : 0;
 		g_fg_when_slow = std::strcmp(f, "auto") == 0;
+		if (PssrRouteFg(FrameGenMode(g_framegen.load()))) g_pssr_fg_backend.store(g_framegen.load(), std::memory_order_relaxed);
 	}
 	if (const char* v = std::getenv("KYTY_NATIVE_UPSCALER_DRS_INDEX")) {
 		const int l = std::atoi(v);
@@ -3942,7 +3950,7 @@ void LoadSettings() {
 		} else {
 			g_fg_lines = lines;
 			if (g_framegen.load() != int(FrameGenMode::Off)) {
-				if (g_framegen.load() != int(FrameGenMode::Mako)) g_framegen = int(FrameGenMode::Fsr3);
+				if (!IsMako(FrameGenMode(g_framegen.load()))) g_framegen = int(FrameGenMode::Fsr3);
 				// Launch also goes through the start guard, after the helper has acquired its memory.
 				g_fg_paused = true;
 			}
@@ -6693,7 +6701,7 @@ std::array<PssrProof, kSlots> g_proof {}; // g_mutex
 PssrFgOffer MatchFgOfferLocked(const Snapshot& s) {
 	const int k = s.fg_set;
 	if (k < 0 || k >= kFgSets || !s.live_camera || !PssrFrameGen() || !FgStrictHudless() ||
-	    StageCaptureDir() || Calibrating() || FrameGen() != FrameGenMode::Fsr3) return {};
+	    StageCaptureDir() || Calibrating() || !PssrRouteFg(FrameGen())) return {};
 	std::unique_lock lock(g_fg.mutex, std::try_to_lock);
 	if (!lock || g_fg.set[k].load() != 1 || g_fg.early_writer[k] ||
 	    (g_fg.hud_writer[k] && g_fg.hud_writer[k] != s.id)) return {};
@@ -6824,7 +6832,7 @@ bool NativeTick(uint32_t height, uint64_t id) {
 		             ms.gpu_limit, need);
 		int failed = -1;
 		g_fg.state.compare_exchange_strong(failed, 0);
-		SetFrameGen(FrameGenMode::Fsr3);
+		SetFrameGen(PssrFgBackend()); // (FSR 3 or MAKO FG: what was chosen last)
 		break;
 	}
 	case Action::Retire:
@@ -6936,7 +6944,7 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
                        const Libs::Graphics::Pssr::Extension& e, Boundary* out) {
 	// Frame generation only as the explicit PSSR FG opt-in, fixed 2x (dynamic FG was never validated on this route).
 	const int fg_mode = g_framegen.load();
-	const bool fg_ok  = fg_mode == static_cast<int>(FrameGenMode::Off) || (PssrFrameGen() && fg_mode == static_cast<int>(FrameGenMode::Fsr3));
+	const bool fg_ok  = fg_mode == static_cast<int>(FrameGenMode::Off) || (PssrFrameGen() && PssrRouteFg(FrameGenMode(fg_mode)));
 	if (GetMode() != Mode::Hlx || !fg_ok || g_output_h.load() != 0) return "settings";
 	if (!g_hlx_healthy.load() || g_hlx_retire.load() || g_dev.state.load() < 0) return "unavailable";
 	if (g_dev.state.load() == 0) {
@@ -7011,7 +7019,7 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	if (!TakeBoundaryLocked(s, false, out)) return "pack";
 	if (PssrVerify()) {
 		const bool sampled = PssrSamples() || PssrVerifying();
-		const bool fg_on = fg_mode == int(FrameGenMode::Fsr3);
+		const bool fg_on = PssrRouteFg(FrameGenMode(fg_mode));
 		g_proof[id % kSlots] = {id, {r.height, !PssrExposure(), fg_on, fg_on ? FgLiveLines() : 0u}, s->live_camera, false, s->fg_set, sampled};
 	}
 	g_pssr.history = next;
@@ -8792,8 +8800,9 @@ uint32_t FgDepthFlags() {
 static std::mutex g_fg_mode_mutex;
 void SetFrameGen(FrameGenMode m) {
 	if (!TitleSupported() || (m != FrameGenMode::Off && !FrameGenOutputSupported())) return;
-	if (GtaFgQuality() && m != FrameGenMode::Off && m != FrameGenMode::Mako) m = FrameGenMode::Fsr3;
+	if (GtaFgQuality() && m != FrameGenMode::Off && !IsMako(m)) m = FrameGenMode::Fsr3;
 	else if (Prof().taa_dynamic_framegen_only && m == FrameGenMode::Fsr3) m = FrameGenMode::Fsr3Dynamic;
+	if (PssrRouteFg(m)) g_pssr_fg_backend.store(static_cast<int>(m), std::memory_order_relaxed);
 	g_auto_framegen.store(0); // (the menu's choice replaces a pending automatic start)
 	const MemState ms = m == FrameGenMode::Off ? MemState {} : ReadMemState(true);
 	std::lock_guard lock(g_fg_mode_mutex);
@@ -9154,9 +9163,17 @@ const char* FrameGenName(FrameGenMode m) {
 		case FrameGenMode::Off: return "Off";
 		case FrameGenMode::Fsr3: return "FSR 3 (2x)";
 		case FrameGenMode::Fsr3Dynamic: return "FSR 3 (dynamic 60)";
-		case FrameGenMode::Mako: return "MAKO FG (experimental)";
+		case FrameGenMode::Mako: return "MAKO FG (2x)";
+		case FrameGenMode::MakoDynamic: return "MAKO FG (dynamic 60)";
 		default: return "?";
 	}
+}
+int FgBufferFd(uint64_t* size, uint64_t* generation) {
+	std::lock_guard lock(g_fg.mutex);
+	if (g_fg.state.load(std::memory_order_acquire) != 2 || g_fg.buf.fd < 0) return -1;
+	*size = g_fg.buf.size;
+	if (generation != nullptr) *generation = g_fg.generation;
+	return ::fcntl(g_fg.buf.fd, F_DUPFD_CLOEXEC, 0);
 }
 int FgBufferFd(const FgFrame& frame, uint64_t* size) {
 	std::lock_guard lock(g_fg.mutex);
@@ -9677,7 +9694,7 @@ void GpuComplete(uint64_t id, bool reached) {
 		if (TrackerGoWanted() || fg_go) {
 			const auto fg = g_pssr_go.Fg();
 			const bool route = fg.set < 0 ? TrackerGoWanted() && FrameGen() == FrameGenMode::Off :
-			    live_locked && FrameGen() == FrameGenMode::Fsr3 && g_fg.state.load() == 2 && !g_fg_paused.load() &&
+			    live_locked && PssrRouteFg(FrameGen()) && g_fg.state.load() == 2 && !g_fg_paused.load() &&
 			    !g_fg_presenter_failed.load() && !g_pssr_quarantined.load() && !g_hlx_reset.load() &&
 			    fg.Current(g_native_tx, g_fg.generation.load(), g_fg.set[fg.set].load(), g_fg.lines.load(), g_fg_live_lines.load());
 			// SOCK_SEQPACKET gives all-or-nothing delivery. The worker remains
@@ -9840,6 +9857,9 @@ const char* FrameGenName(FrameGenMode) {
 	return "Off";
 }
 int FgBufferFd(const FgFrame&, uint64_t*) {
+	return -1;
+}
+int FgBufferFd(uint64_t*, uint64_t*) {
 	return -1;
 }
 void FgNoteFlip(int) {}

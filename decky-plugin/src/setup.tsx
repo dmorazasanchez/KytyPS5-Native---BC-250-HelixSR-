@@ -1,7 +1,7 @@
 // KytyPS5-Native itself: where it comes from, its version, the release channel, install, updates,
 // the previous version and the kernel config. Shown on the plugin page's Setup tab; the side panel
 // only shows what needs doing (setupNeeds) and links here. Releases are looked for only when asked.
-import { ConfirmModal, DialogButton, DropdownItem, Field, Navigation, ProgressBarWithInfo, showModal } from "@decky/ui";
+import { ConfirmModal, DialogButton, DropdownItem, Field, Focusable, Navigation, ProgressBarWithInfo, showModal } from "@decky/ui";
 import { useEffect, useState } from "react";
 import {
   Channel,
@@ -16,6 +16,9 @@ import {
   State,
   installKyty,
   installMakoModel,
+  installMakoProgram,
+  makoProgramStatus,
+  removeMakoProgram,
   latestRelease,
   makoModelStatus,
   pretty,
@@ -215,7 +218,7 @@ export function SetupRows({ view, state }: { view: PluginView; state: State }) {
       )}
       {release?.error && <Field label="No connection to GitHub" description={release.error} focusable />}
       <HlxDlssRow />
-      <MakoModelRow view={view} />
+      <MakoFilesRow view={view} />
     </>
   );
 }
@@ -295,56 +298,101 @@ function HlxDlssRow() {
   );
 }
 
-// MAKO FG's model for Kyty's MAKO FG runtime: not part of KytyPS5-Native (CC BY-NC 4.0). Downloaded only when asked,
-// after its licence is shown and accepted; Remove deletes it.
-function MakoModelRow({ view }: { view: PluginView }) {
-  const { busy, run } = view;
-  const [m, setM] = useState<MakoModel | null>(null);
-  useEffect(() => {
-    makoModelStatus().then(setM, () => setM(null));
-  }, [busy]);
-  if (!m) return null;
-  const host = m.source.replace(/^https:\/\//, "");
-  const kb = Math.round(m.size / 1024);
-  const download = () =>
-    confirm(
-      "MAKO FG model",
-      `MAKO FG ${m.version} by Eugenio Segala: the two model files Kyty's MAKO frame generation reads, and their licence (${kb} KB), ` +
-        `from ${host} (commit ${m.commit.slice(0, 9)}), each checked before it is used. ` +
+// MAKO FG's files (MAKO FG by Eugenio Segala; not part of KytyPS5-Native): the model Kyty's own MAKO FG runtime reads
+// (CC BY-NC 4.0), and MAKO FG's own program (mako-fg-host: binary only; the release's terms allow using and passing it
+// on unmodified, free of charge, for non-commercial purposes, to run MAKO FG models). Each is downloaded only when
+// asked, after its terms are shown and accepted: here, or where MAKO FG is chosen for a game (imagepipeline.tsx; Kyty's
+// Home menu does the same). Remove deletes it.
+export type MakoWhat = "model" | "program";
+export const makoStatus = (what: MakoWhat) => (what === "model" ? makoModelStatus() : makoProgramStatus());
+const makoName = (what: MakoWhat) => (what === "model" ? "MAKO FG model" : "Original MAKO FG program");
+const makoSize = (m: MakoModel) => (m.size >= 1024 * 1024 ? `${Math.round(m.size / (1024 * 1024))} MB` : `${Math.round(m.size / 1024)} KB`);
+
+// The terms dialog of a download. `exec` runs the job (the Setup tab's busy state, or directly); `then` runs after a
+// download that ended well.
+export const askMakoDownload = (
+  what: MakoWhat,
+  m: MakoModel,
+  exec: (label: string, job: () => Promise<void>) => unknown,
+  then?: () => void,
+) => {
+  const from = `from ${m.source.replace(/^https:\/\//, "")} (commit ${m.commit.slice(0, 9)}), each checked before it is used`;
+  const text =
+    what === "model"
+      ? `MAKO FG ${m.version} by Eugenio Segala: the two model files Kyty's MAKO frame generation reads, and their licence (${makoSize(m)}), ${from}. ` +
         `They are not part of KytyPS5-Native and are licensed under Creative Commons Attribution-NonCommercial 4.0 ` +
         `(${m.license_url}): non-commercial use only, with credit to the author. ` +
-        `Saved in ${m.path}; Remove deletes them. Accept the licence and download?`,
-      "Accept and download",
+        `Saved in ${m.path}; the Setup tab's MAKO FG files can remove them. Accept the licence and download?`
+      : `MAKO FG ${m.version} by Eugenio Segala: its own program (mako-fg-host), the model files it reads, its licence and ` +
+        `third-party notices (${makoSize(m)}), ${from}. ` +
+        `It is not part of KytyPS5-Native. The program is published in binary form only; its terms allow using it ` +
+        `unmodified, free of charge and for non-commercial purposes only, to run MAKO FG models. The model is licensed ` +
+        `under Creative Commons Attribution-NonCommercial 4.0: non-commercial use only, with credit to the author. ` +
+        `Kyty starts it as a separate program when "MAKO FG variant" is Original MAKO FG program. ` +
+        `Saved in ${m.path}; the Setup tab's MAKO FG files can remove it. Accept these terms and download?`;
+  confirm(makoName(what), text, "Accept and download", () =>
+    exec(makoName(what), async () => {
+      const r = await (what === "model" ? installMakoModel() : installMakoProgram());
+      toast(r.ok ? `${makoName(what)} downloaded (MAKO FG ${m.version})` : r.log || "failed");
+      if (r.ok) then?.();
+    }),
+  );
+};
+
+// One entry for both downloads: what is on this PC, a button each, and the release's terms.
+function MakoFilesRow({ view }: { view: PluginView }) {
+  const { busy, run } = view;
+  const [model, setModel] = useState<MakoModel | null>(null);
+  const [program, setProgram] = useState<MakoModel | null>(null);
+  useEffect(() => {
+    makoModelStatus().then(setModel, () => setModel(null));
+    makoProgramStatus().then(setProgram, () => setProgram(null));
+  }, [busy]);
+  if (!model && !program) return null;
+  const state = (m: MakoModel) =>
+    !m.installed ? "not downloaded" : m.ok ? `downloaded (${m.version})` : "the files differ from the ones downloaded: download again";
+  const remove = (what: MakoWhat, m: MakoModel) =>
+    confirm(
+      makoName(what),
+      what === "model"
+        ? `Delete MAKO FG's model from ${m.path}? MAKO frame generation with the Kyty variants stops working until it is downloaded again.`
+        : `Delete MAKO FG's program from ${m.path}? "MAKO FG variant: Original MAKO FG program" stops working until it is downloaded again.`,
+      "Delete",
       () =>
-        run("MAKO FG model", async () => {
-          const r = await installMakoModel();
-          toast(r.ok ? `MAKO FG ${m.version} model downloaded` : r.log || "failed");
+        run(makoName(what), async () => {
+          const r = await (what === "model" ? removeMakoModel() : removeMakoProgram());
+          toast(r.ok ? `${makoName(what)} removed` : r.log || "failed");
         }),
     );
-  const remove = () =>
-    confirm("MAKO FG model", `Delete MAKO FG's model from ${m.path}? MAKO frame generation with Kyty's runtime stops working until it is downloaded again.`, "Delete", () =>
-      run("MAKO FG model", async () => {
-        const r = await removeMakoModel();
-        toast(r.ok ? "MAKO FG model removed" : r.log || "failed");
-      }),
+  const button = (what: MakoWhat, m: MakoModel | null) =>
+    m && (
+      <DialogButton
+        disabled={!!busy}
+        style={{ flex: 1, minWidth: 0 }}
+        onClick={() => (m.installed && m.ok ? remove(what, m) : askMakoDownload(what, m, run))}
+      >
+        {busy === makoName(what) ? "Working..." : `${what === "model" ? "Model" : "Program"}: ${m.installed && m.ok ? "remove" : "download..."}`}
+      </DialogButton>
     );
+  const terms = program?.license_url || model?.license_url || MAKO_LICENSE_URL;
   return (
-    <>
-    <Action
-      label="MAKO FG model"
+    <Field
+      label="MAKO FG files"
       description={
-        !m.installed
-          ? "For MAKO frame generation (Kyty's runtime). Not part of KytyPS5-Native: MAKO FG by Eugenio Segala, CC BY-NC 4.0, downloaded only if you accept its licence"
-          : m.ok
-            ? `MAKO FG ${m.version} by Eugenio Segala, CC BY-NC 4.0`
-            : "The files differ from the ones downloaded: download again"
+        (model ? `Model for the Kyty variants (${makoSize(model)}): ${state(model)}. ` : "") +
+        (program ? `Original MAKO FG program (${makoSize(program)}): ${state(program)}. ` : "") +
+        "MAKO FG by Eugenio Segala, not part of KytyPS5-Native, non-commercial use. Nothing is downloaded before you accept " +
+        "the terms; a game's page offers the same download where MAKO FG is chosen."
       }
-      button={busy === "MAKO FG model" ? "Working..." : m.installed && m.ok ? "Remove" : "Download..."}
-      disabled={!!busy}
-      onClick={m.installed && m.ok ? remove : download}
-    />
-    <Action label="MAKO FG licence" description="CC BY-NC 4.0: non-commercial use, with credit to the author" button="Open licence"
-      onClick={() => Navigation.NavigateToExternalWeb(m.license_url || MAKO_LICENSE_URL)} />
-    </>
+      childrenLayout="below"
+    >
+      <Focusable flow-children="horizontal" style={{ display: "flex", gap: "0.6em" }}>
+        {button("model", model)}
+        {button("program", program)}
+        <DialogButton style={{ flex: 1, minWidth: 0 }} onClick={() => Navigation.NavigateToExternalWeb(terms)}>
+          Terms
+        </DialogButton>
+      </Focusable>
+    </Field>
   );
 }

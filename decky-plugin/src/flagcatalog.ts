@@ -540,14 +540,21 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_RUNTIME", "MAKO FG runtime", "Kyty (the program when KYTY_MAKO_FG_HOST is set)", "Kyty: Kyty runs MAKO FG's frame blend itself, from MAKO FG's model files (KYTY_MAKO_FG_PACKAGE, else the model downloaded on the Setup tab), with the title's own motion vectors in place of MAKO's motion search. Only for titles with a frame generation profile. Fixed HUD text can look doubled unless MAKO FG HUD mask is on. 46.70 against 46.53 fps with the program, without its 327-356 MB (n=3+3). Without the model files MAKO FG stays off. Measured on one title only", [
-              ["kyty", "Kyty"],
-              ["host", "MAKO FG's program"],
+            ...f("KYTY_FRAMEGEN_DYNAMIC_CLOCK", "Dynamic cadence clock", "Smooth", "How the dynamic cadence of frame generation (FSR 3 and MAKO FG) decides what each refresh shows. Tick: a real frame counts from the whole refresh it arrived at; when the game runs a little under half the refresh rate, some frames arrive three refreshes apart and each of those repeats one refresh and later skips one. Smooth: a real frame counts from where inside the refresh it arrived, and each refresh shows the picture a fixed delay back, so motion advances evenly and the generated frame lands wherever between its two real frames that needs. Applies at the next start. Measured on one title, one run each: refreshes whose motion step was off by more than a quarter of a refresh went from 7.8% to 0.4%; Smooth generates about 41 frames a second instead of 28, the game's own frame rate was unchanged.", [
+              ["smooth", "Smooth"],
+              ["tick", "Tick"],
+            ]),
+          },
+          {
+            ...f("KYTY_MAKO_FG_VARIANT", "MAKO FG variant", "Kyty + FSR 3 optical flow", "Which MAKO FG runs (MAKO FG by Eugenio Segala). Kyty + FSR 3 optical flow (default): Kyty runs MAKO FG's frame blend itself from the model files, along motion measured between the two frames (AMD FidelityFX optical flow, the pass FSR 3 frame generation runs), which also follows what moves only in the picture, such as a vehicle's shadow. Kyty + game motion vectors: the same with the title's own motion vectors (shadows and dust ghost). Original MAKO FG program: MAKO FG's own program (mako-fg-host; the Setup tab's MAKO FG files, or KYTY_MAKO_FG_HOST), started as a separate program, 327-356 MB more memory. The Kyty variants need a title with a frame generation profile. Applies at the next start. Without this line the older KYTY_MAKO_FG_RUNTIME (kyty, host) and KYTY_MAKO_FG_MOTION (flow, game) still decide. One title, standing, 120 s, n=1 per arm: 32.40 real fps with optical flow against 32.33 with the game's motion vectors (31.62 with FSR 3 frame generation); a vehicle's shadow and rear wheel ghost far less (by eye, one drive).", [
+              ["flow", "Kyty + FSR 3 optical flow"],
+              ["game", "Kyty + game motion vectors"],
+              ["program", "Original MAKO FG program"],
             ]),
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_HUD_MASK", "MAKO FG HUD mask", "On", "With MAKO FG runtime Kyty: interpolates the title's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene (off: the HUD moves with the scene). Needs a title profile with a HUD-less frame. Not measured yet", [
+            ...f("KYTY_MAKO_FG_HUD_MASK", "MAKO FG HUD mask", "On", "With the Kyty variants of MAKO FG: interpolates the title's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene (off: the HUD moves with the scene). Needs a title profile with a HUD-less frame. Not measured yet", [
               ["0", "Off"],
             ]),
             needs: "mako_fg",

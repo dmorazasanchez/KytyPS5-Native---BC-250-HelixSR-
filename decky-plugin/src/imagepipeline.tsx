@@ -2,6 +2,7 @@ import { DialogButton, DialogControlsSection, DialogControlsSectionHeader, Dropd
 import { ReactNode, useEffect, useState } from "react";
 import catalog from "./imageOptions.json"; // (beta/image-options.json, copied by tools/image-options/gen_image_options.py)
 import { getImagePlan, ImagePlanInfo, MAKO_LICENSE_URL, PlanOption, PlanRow, Result, setImageOption } from "./api";
+import { askMakoDownload, MakoWhat, makoStatus } from "./setup";
 
 // The game page's image pipeline rows (image-pipeline-design.md section 7): the same rows, groups, labels and
 // descriptions as Kyty's Home menu (Graphics tab), from the one catalog (beta/image-options.json; its copy here is
@@ -25,6 +26,9 @@ const reasonText = (code: string): string => {
   }
   return text(code);
 };
+// An option greyed only because its MAKO FG files are not on this PC: choosing it offers the download (setup.tsx).
+const missingOf = (reason: string): MakoWhat | null =>
+  reason === "missing:mako_package" ? "model" : reason === "missing:mako_program" ? "program" : null;
 const whenText = (key: string) => catalog.when.find((w) => w.key === key)?.text || "";
 
 export function ImagePipelineSection(props: {
@@ -42,16 +46,50 @@ export function ImagePipelineSection(props: {
       live = false;
     };
   }, [titleId]);
+  // (the plan file is from the game's last start: files downloaded since then are asked for here)
+  const [have, setHave] = useState<{ model?: boolean; program?: boolean }>({});
+  useEffect(() => {
+    let live = true;
+    (["model", "program"] as MakoWhat[]).forEach((what) =>
+      makoStatus(what).then((m) => live && setHave((h) => ({ ...h, [what]: m.installed && m.ok })), () => undefined),
+    );
+    return () => {
+      live = false;
+    };
+  }, [titleId]);
   if (!info) return null;
+  const greyed = (po: PlanOption | undefined) => {
+    if (!po || po.ok) return false;
+    const what = missingOf(po.reason);
+    return !(what && have[what]);
+  };
   const plan = info.plan;
   const planRow = (key: string): PlanRow | undefined => plan?.rows.find((r) => r.key === key);
   const shown = (key: string) => !plan || !!planRow(key)?.visible;
   const change = async (row: CatRow, value: string) => {
     const opt: PlanOption | undefined = planRow(row.key)?.options.find((o) => o.value === value);
-    if (opt && !opt.ok) {
-      props.toast(`${row.label}: ${opt.hint || reasonText(opt.reason)}`, name);
+    const what = opt && !opt.ok ? missingOf(opt.reason) : null;
+    if (opt && what && !have[what]) {
+      const m = await makoStatus(what).catch(() => null);
+      if (!m) {
+        props.toast(`${row.label}: ${opt.hint || reasonText(opt.reason)}`, name);
+        return;
+      }
+      const got = () => {
+        setHave((h) => ({ ...h, [what]: true }));
+        write(row, value);
+      };
+      if (m.installed && m.ok) got();
+      else askMakoDownload(what, m, (_label, job) => job(), got);
       return;
     }
+    if (greyed(opt)) {
+      props.toast(`${row.label}: ${opt!.hint || reasonText(opt!.reason)}`, name);
+      return;
+    }
+    await write(row, value);
+  };
+  const write = async (row: CatRow, value: string) => {
     const before = info;
     setInfo({ ...info, values: { ...info.values, [row.menu_key]: value } });
     const r: Result = await setImageOption(titleId, row.menu_key, value);
@@ -73,7 +111,7 @@ export function ImagePipelineSection(props: {
     const mapped = row.options.map((o) => {
       const po = pr?.options.find((x) => x.value === o.value);
       // A usable option with a note (a profile not checked on this copy) keeps it in its label.
-      const label = po && !po.ok ? `${o.label} (${po.hint || reasonText(po.reason)})`
+      const label = po && greyed(po) ? `${o.label} (${po.hint || reasonText(po.reason)})`
         : po && po.note ? `${o.label} (${po.note_text || reasonText(po.note)})` : o.label;
       return { data: o.value === "" && !isOut ? "default" : o.value, label };
     });

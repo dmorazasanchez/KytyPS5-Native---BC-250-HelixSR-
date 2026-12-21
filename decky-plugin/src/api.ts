@@ -231,6 +231,10 @@ export interface MakoModel {
 export const makoModelStatus = callable<[], MakoModel>("mako_model_status");
 export const installMakoModel = callable<[], Result>("install_mako_model");
 export const removeMakoModel = callable<[], Result>("remove_mako_model");
+// MAKO FG's own program (mako-fg-host, binary only, non-commercial terms) with its model files: the same shape.
+export const makoProgramStatus = callable<[], MakoModel>("mako_program_status");
+export const installMakoProgram = callable<[], Result>("install_mako_program");
+export const removeMakoProgram = callable<[], Result>("remove_mako_program");
 // HLX DLSS's set-up (main.py _hlx_dlss_status): built on this PC by HelixSR's setup from NVIDIA's DLSS DLL.
 export interface HlxDlss {
   available: boolean;

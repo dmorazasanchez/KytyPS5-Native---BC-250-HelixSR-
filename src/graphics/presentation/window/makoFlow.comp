@@ -32,6 +32,10 @@
 //   5 weights: the 3x3 share of A-only and B-only pixels around each pixel (half2 in plane 8), so a lone classed pixel
 //     falls below one half and the boundary makoFill.comp draws from the bilinear weights is smooth, not 4-px blocks.
 // Planes 8..11 are scratch (EnsureFlow); the dump copies planes 0..7.
+// KYTY_MAKO_FG_MOTION=flow (of_on): the motion comes from optical flow measured between the two frames (makoRuntime.cpp
+// RecordOf: FidelityFX optical flow at half the frame size, one int16 vector per 8x8 block of that size, pointing from
+// this frame back to the previous one, copied behind plane 11 at of_offset) instead of the title's motion vectors: read
+// bilinearly between block centres and scaled to flow-tensor pixels. The title's depth still orders the surfaces.
 //
 // Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kMakoFlowSpv -o makoFlow.spv.h makoFlow.comp
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -54,12 +58,29 @@ layout(push_constant) uniform Pc {
 	uint  inverted;     // 1: larger depth is nearer
 	uint  zero_static;  // 1: planes 0..3 zero (the HUD's set)
 	uint  pass;         // 1..5 (above)
+	ivec2 of_size;      // optical-flow vector grid (of_on)
+	vec2  of_scale;     // grid / flow-tensor size
+	vec2  of_px;        // flow-tensor pixels per optical-flow input pixel
+	uint  of_offset;    // in 4-byte words
+	uint  of_on;        // 1: motion from the optical-flow vectors
 } pc;
 
 float Depth(ivec2 p) {
 	return uintBitsToFloat(g[pc.depth_offset + uint(p.y) * pc.depth_pitch + uint(p.x)]);
 }
+vec2 OfVector(ivec2 q) {
+	q             = clamp(q, ivec2(0), pc.of_size - 1);
+	const uint w  = f[pc.of_offset + uint(q.y) * uint(pc.of_size.x) + uint(q.x)];
+	return vec2(float(int(w << 16u) >> 16), float(int(w) >> 16)); // R16G16_SINT: x low, y high
+}
 vec2 Motion(ivec2 p) {
+	if (pc.of_on != 0u) {
+		const vec2  gp = (vec2(p) + 0.5) * pc.of_scale - 0.5; // in blocks, from block centres
+		const ivec2 b0 = ivec2(floor(gp));
+		const vec2  fr = gp - vec2(b0);
+		const vec2  v  = mix(mix(OfVector(b0), OfVector(b0 + ivec2(1, 0)), fr.x), mix(OfVector(b0 + ivec2(0, 1)), OfVector(b0 + ivec2(1, 1)), fr.x), fr.y);
+		return v * pc.of_px;
+	}
 	vec2 m = unpackHalf2x16(g[pc.mv_offset + uint(p.y) * pc.mv_pitch + uint(p.x)]) * pc.mv_scale;
 	return any(isnan(m)) || any(isinf(m)) ? vec2(0.0) : m;
 }

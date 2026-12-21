@@ -498,7 +498,7 @@ IMAGE_KEYS = {
     "KYTY_FLIP_RATE": ("title", "0", "1", "2"),
     "KYTY_HLX_BACKEND": ("d3d12", "vulkan"),
     "KYTY_UPSCALER_FIT": ("0", "1"),
-    "KYTY_MAKO_FG_RUNTIME": ("kyty", "host"),
+    "KYTY_MAKO_FG_VARIANT": ("flow", "game", "program"),
     "KYTY_MAKO_FG_DRAW_AHEAD": ("1", "0"),
     "KYTY_MAKO_FG_HUD_MASK": ("1", "0"),
     "KYTY_MAKO_FG_PACE_LEAD": ("1", "0"),
@@ -741,6 +741,10 @@ MAKO_COMMIT = _mako.COMMIT
 MAKO_VERSION = _mako.VERSION
 MAKO_LICENSE_URL = _mako.LICENSE_URL
 MAKO_FILES = dict(_mako.FILES)  # repository path: (file name, size, SHA-256)
+# MAKO FG's own program (mako-fg-host, binary only, non-commercial terms) with its model files: the same rules.
+MAKO_PROGRAM_COMMIT = _mako.PROGRAM_COMMIT
+MAKO_PROGRAM_VERSION = _mako.PROGRAM_VERSION
+MAKO_PROGRAM_FILES = dict(_mako.PROGRAM_FILES)
 
 
 # HLX DLSS's set-up (gaps.md G65): HelixSR's own setup (by Lonewolf) builds HLX DLSS's network on this PC from NVIDIA's
@@ -906,6 +910,33 @@ def _mako_install(get=None):
 def _mako_remove():
     _mako.remove(_mako_dir())
     return _mako_model()
+
+
+def _mako_program_dir():
+    return os.path.join(SHARE, "mako-fg", "program")
+
+
+def _mako_program():
+    """MAKO FG's downloaded program: installed (the folder is there), ok (every file matches its hash)."""
+    d = _mako_program_dir()
+    s = _mako.status(d, MAKO_PROGRAM_FILES)
+    return {"installed": s["installed"], "ok": s["ok"], "version": MAKO_PROGRAM_VERSION, "path": d, "source": MAKO_REPO,
+            "commit": MAKO_PROGRAM_COMMIT, "license_url": MAKO_REPO + "/blob/" + MAKO_PROGRAM_COMMIT + "/LICENSE",
+            "size": _mako.total_size(MAKO_PROGRAM_FILES)}
+
+
+def _mako_program_install(get=None):
+    """Downloads MAKO_PROGRAM_FILES into a new folder, checks each, then swaps it in for the old one."""
+    d = _mako_program_dir()
+    _mkdir_user(os.path.dirname(d))
+    _mako.install(d, MAKO_PROGRAM_FILES, get=get or _get, owner=_ids(), accepted_in="the KytyPS5-Native Decky plugin",
+                  repo=MAKO_REPO, commit=MAKO_PROGRAM_COMMIT, what="program", executable=_mako.PROGRAM_EXECUTABLE)
+    return _mako_program()
+
+
+def _mako_program_remove():
+    _mako.remove(_mako_program_dir())
+    return _mako_program()
 
 
 def _read(path):
@@ -3200,6 +3231,24 @@ class Plugin:
 
     async def cancel_hlx_dlss_setup(self):
         return await asyncio.to_thread(_hlx_dlss_cancel)
+
+    async def mako_program_status(self):
+        """MAKO FG's downloaded program (see MAKO_PROGRAM_FILES)."""
+        return await asyncio.to_thread(_mako_program)
+
+    async def install_mako_program(self):
+        """Downloads MAKO FG's own program. The Setup tab calls it only after the user accepted its terms."""
+        try:
+            m = await asyncio.to_thread(_mako_program_install)
+        except Exception as e:
+            decky.logger.exception("mako program")
+            return {"ok": False, "log": str(e)}
+        decky.logger.info("MAKO FG program %s from %s at %s (terms accepted by the user)", MAKO_PROGRAM_VERSION, MAKO_REPO, MAKO_PROGRAM_COMMIT)
+        return {"ok": m["ok"], "log": "" if m["ok"] else "the files do not match after the download"}
+
+    async def remove_mako_program(self):
+        m = await asyncio.to_thread(_mako_program_remove)
+        return {"ok": not m["installed"], "log": "" if not m["installed"] else "could not remove " + m["path"]}
 
     async def remove_mako_model(self):
         m = await asyncio.to_thread(_mako_remove)

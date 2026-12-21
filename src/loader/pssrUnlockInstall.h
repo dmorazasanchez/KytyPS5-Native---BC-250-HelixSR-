@@ -9,6 +9,7 @@
 #include "common/virtualMemory.h"
 #include "graphics/native_gpu/imagePipeline.h"
 #include "graphics/native_gpu/imageOptionsCatalog.h"
+#include "graphics/presentation/window/makoVariant.h"
 #include "kernel/memory.h"
 #include "loader/elf.h"
 #include "loader/pssrUnlock.h"
@@ -176,9 +177,7 @@ inline bool Install(Program* p) {
 	// Frame generation: off, FSR 3 (fsr3, fsr3_dynamic, auto), or MAKO FG with Kyty's runtime (KYTY_MAKO_FG_RUNTIME=kyty, or unset
 	// without KYTY_MAKO_FG_HOST: makoRuntime.cpp LocalSelected), whose guides and HUD-less frame this route provides
 	// (nativeUpscaler.cpp PssrFrameGen). MAKO's own program is not ported to it.
-	const char* mako_rt   = std::getenv("KYTY_MAKO_FG_RUNTIME");
-	const bool  mako_kyty = mako_rt == nullptr || *mako_rt == '\0' ? std::getenv("KYTY_MAKO_FG_HOST") == nullptr
-	                                                                : std::strcmp(mako_rt, "kyty") == 0;
+	const bool mako_kyty = Libs::Graphics::MakoVariant::FromEnv() != Libs::Graphics::MakoVariant::Kind::Program; // (makoVariant.h)
 	if (const char* fg = std::getenv("KYTY_FRAMEGEN"); fg != nullptr && *fg != '\0' && std::strcmp(fg, "off") != 0 &&
 	                                                   std::strcmp(fg, "fsr3") != 0 && std::strcmp(fg, "fsr3_dynamic") != 0 &&
 	                                                   std::strcmp(fg, "auto") != 0 && !((std::strcmp(fg, "mako") == 0 || std::strcmp(fg, "mako_dynamic") == 0) && mako_kyty)) {

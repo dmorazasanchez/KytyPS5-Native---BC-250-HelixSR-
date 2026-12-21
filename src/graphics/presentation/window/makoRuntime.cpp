@@ -1,4 +1,4 @@
-// Kyty's own MAKO FG runtime (KYTY_FRAMEGEN=mako, opt-in; Etisare dev, imported 2026-12-18). See makoRuntime.h for what comes from MAKO FG and what from
+// Kyty's own MAKO FG runtime (KYTY_MAKO_FG_VARIANT=flow or game: makoVariant.h). See makoRuntime.h for what comes from MAKO FG and what from
 // Kyty. Per real frame, in the presenter's submissions on Kyty's queue:
 //  RecordInput:  copy the real frame into history image B (A is the previous one); turn this frame's guides (motion
 //                vectors, depth) into the flow tensor (makoFlow.comp).
@@ -8,11 +8,11 @@
 // output size (1.25 bytes a pixel), all replaced on a size or format change and freed with the generator; at most
 // kRing descriptor sets and three guide sets held.
 //
-// KYTY_MAKO_FG_HUD_MASK (on by default within this opt-in backend, as upstream; 0 turns it off. Upstream reports no measurable
-// fps cost on GTA VI, n=3: not measured here. Needs a title profile with a HUD-less frame, e.g. GTA VI): the mask is made
+// KYTY_MAKO_FG_HUD_MASK (on by default since 2026-12-18, 0 turns it off; PPSA38500: no measurable fps cost, n=3; needs a title profile with a HUD-less frame, e.g. PPSA38500): the mask is made
 // from the difference between the real frame and the title's HUD-less frame (makoHud.comp), and the flow's planes 0..3
 // hold zero motion, so the compositor keeps the HUD in place and does not drag it into the moving scene. Thresholds on
-// the per-channel difference (encoded values): KYTY_MAKO_FG_HUD_DIFF=<lo>,<hi>,<bit> (default 0.02,0.10,0.03). Two
+// the per-channel difference (encoded values): KYTY_MAKO_FG_HUD_DIFF=<lo>,<hi>,<bit> (default 0.02,0.10,0.03; the paste of a
+// title with a HUD-less frame: 1.5 and 3 steps of the format unless this is given). Two
 // state buffers at the frame size (1.1 bytes a pixel each), with the other targets.
 //
 // KYTY_MAKO_FG_DUMP=<dir> (diagnostic, off by default): at the seconds in KYTY_MAKO_FG_DUMP_AT (default 90; comma list)
@@ -27,14 +27,30 @@
 // guides at twice their motion scale (the motion over N..N+2 taken as twice N+1..N+2's: constant motion assumed).
 // Written: a (N), b (N+2), gen (the estimate of N+1) and ref (the real N+1); no flow or mask. N+1 gets no generated
 // frame and the estimate is shown in its place: a visible step per sample, for measuring only.
+//
+// KYTY_MAKO_FG_MOTION (read once): where the flow tensor's motion comes from. game: the title's motion
+// vectors. flow (default since 2026-12-21, in a build with the FidelityFX SDK): optical flow measured between the previous and this frame (FidelityFX optical flow by AMD, MIT, the
+// pass FSR 3 frame generation runs; Kyty's own call of it, not MAKO FG code), on the frame MAKO FG interpolates (the
+// HUD-less frame where the title has one), at half the frame size: one vector per 8x8 block of that size. The title's
+// motion vectors miss what moves only on screen (a vehicle's shadow on the road moves with the vehicle, the road's
+// vectors say it stays; dust, reflections); optical flow follows the picture, as MAKO FG's own program does, and its
+// blend was trained on optical flow. The title's depth still orders the surfaces (makoFlow.comp). Not with
+// KYTY_MAKO_FG_HOLDOUT (that needs the title's motion over two frames). Bounded: one optical-flow context, a half-size
+// copy of the frame, the vector image (about 0.06 bytes per output pixel) and its copy behind the flow tensor; freed
+// with the targets. Cost and picture: see ISSUES.md (PPSA38500 first).
 #include "graphics/presentation/window/makoRuntime.h"
+#include "graphics/presentation/window/makoVariant.h"
 
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/window/makoCopy.spv.h"
+#include "graphics/presentation/window/makoFill.spv.h"
 #include "graphics/presentation/window/makoFlow.spv.h"
 #include "graphics/presentation/window/makoHud.spv.h"
+#include "graphics/presentation/window/makoHudPasteHdr.spv.h"
+#include "graphics/presentation/window/makoHudPasteSdr.spv.h"
+#include "graphics/presentation/window/makoHudless.spv.h"
 
 #include <algorithm>
 #include <array>
@@ -47,7 +63,17 @@
 #include <string>
 #include <vector>
 
+// Optical-flow motion (KYTY_MAKO_FG_MOTION=flow) needs the FidelityFX SDK, which only the BC-250 build links
+// (CMake KYTY_NATIVE_UPSCALER); without it the switch says so and the title's motion vectors run.
+#if defined(__linux__) && defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER)
+#define KYTY_MAKO_OF 1
+#include <FidelityFX/host/backends/vk/ffx_vk.h>
+#include <FidelityFX/host/ffx_opticalflow.h>
+#endif
+
 #if defined(__linux__)
+#include <memory>
+
 #include <unistd.h>
 #endif
 
@@ -89,6 +115,13 @@ uint32_t Fnv(const std::vector<uint8_t>& b) {
 struct HudCfg {
 	bool  on = false;
 	float lo = 0.02f, hi = 0.10f, bit = 0.03f;
+	bool  custom = false; // KYTY_MAKO_FG_HUD_DIFF given: its lo and hi also for the paste
+	// The paste (makoHudPaste.comp) of a title with a HUD-less frame: a pixel is HUD where the real frame differs from
+	// its HUD-less frame by more than 1.5 steps of the format (fully from 3). The HUD-less frame is that frame before
+	// the UI, so anything larger is UI: a faint or see-through element included. (0.02 to 0.10 before: an element
+	// under 2 % of the range was left out, one under 10 % mixed with the interpolated scene.)
+	float PasteLo(bool ten_bit) const { return custom ? lo : 1.5f / (ten_bit ? 1023.0f : 255.0f); }
+	float PasteHi(bool ten_bit) const { return custom ? hi : 3.0f / (ten_bit ? 1023.0f : 255.0f); }
 };
 const HudCfg& Hud() {
 	static const HudCfg c = [] {
@@ -101,6 +134,7 @@ const HudCfg& Hud() {
 				h.lo  = a;
 				h.hi  = b;
 				h.bit = c2;
+				h.custom = true;
 			}
 		}
 		return h;
@@ -194,7 +228,50 @@ struct History {
 
 } // namespace
 
+// makoFlow.comp's push constants.
+struct FlowPc {
+	uint32_t mv_offset, mv_pitch, depth_offset, depth_pitch;
+	int32_t  size[2];
+	float    mv_scale[2];
+	float    t;
+	uint32_t inverted;
+	uint32_t zero_static;
+	uint32_t pass; // 1..5 (RecordFlow sets it)
+	// KYTY_MAKO_FG_MOTION=flow: the optical-flow vectors behind the tensor's 12 planes (of_on 0: the title's motion).
+	int32_t  of_size[2];  // vector grid (blocks)
+	float    of_scale[2]; // grid / flow-tensor size
+	float    of_px[2];    // flow-tensor pixels per optical-flow input pixel
+	uint32_t of_offset;   // in 4-byte words
+	uint32_t of_on;
+};
+
+// The variant (makoVariant.h, read once): flow: optical flow; game: the title's motion vectors. A build without the
+// FidelityFX SDK runs the title's motion unless flow is asked for by name (then RecordOf says it cannot).
+bool OpticalFlowAsked() {
+	static const bool asked = MakoVariant::FlowNamed();
+	return asked || MakoVariant::Epoch().load(std::memory_order_relaxed) != 0; // (or chosen on the variant row during play)
+}
+// Read when a runtime is made (Local::m_of_on): a change of the variant makes a new one.
+bool OpticalFlowMotion() {
+#if defined(KYTY_MAKO_OF)
+	return MakoVariant::Current() == MakoVariant::Kind::Flow;
+#else
+	return MakoVariant::Current() == MakoVariant::Kind::Flow && OpticalFlowAsked();
+#endif
+}
+
+#if defined(KYTY_MAKO_OF)
+// A Kyty image as a FidelityFX resource in the state it is in (read: SHADER_READ_ONLY_OPTIMAL; written: GENERAL).
+FfxResource OfResource(vk::Image image, const VkImageCreateInfo& info, const wchar_t* name, bool written) {
+	const auto d = ffxGetImageResourceDescriptionVK(static_cast<VkImage>(image), info, written ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_READ_ONLY);
+	return ffxGetResourceVK(static_cast<VkImage>(image), d, name, written ? FFX_RESOURCE_STATE_UNORDERED_ACCESS : FFX_RESOURCE_STATE_COMPUTE_READ);
+}
+#endif
+
 class Local {
+	// The motion this runtime was made for (the variant then; a switch during play makes a new runtime).
+	const bool m_of_on = OpticalFlowMotion();
+
 public:
 	Local(GraphicContext& g, CommandScheduler& s): m_g(g), m_s(s) { Init(); }
 	~Local() { Destroy(); }
@@ -204,12 +281,24 @@ public:
 	void Reset() {
 		m_prev_valid  = false;
 		m_state_valid = false;
+		m_of.have_prev = false;
 	}
 
-	bool RecordInput(vk::CommandBuffer cmd, const FrameRef& real, SubmitInfo* /*submit*/) {
-		m_flow_ok = false;
-		if (failed) return false;
-		if (!EnsureTargets(real)) return false;
+	// `dyn` (the dynamic cadence): the guides come in `given` (consumed; null: none) instead of FgTake, and the pair's
+	// set is kept until the next input, since each RecordOutputAt with another t re-runs the flow pass from it.
+	bool RecordInput(vk::CommandBuffer cmd, const FrameRef& real, SubmitInfo* /*submit*/, const NativeUpscaler::FgFrame* given = nullptr,
+	                 bool dyn = false) {
+		m_flow_ok    = false;
+		m_flow_pc_ok = false;
+		m_dyn        = dyn;
+		if (m_pair_set >= 0) { // the last pair's guides: released once the last submission that read them is done
+			m_held.push_back({m_pair_set, m_last_tick});
+			m_pair_set = -1;
+		}
+		if (failed || !EnsureTargets(real)) {
+			if (given != nullptr) NativeUpscaler::FgRelease(given->set);
+			return false;
+		}
 		DumpWrite(false);
 		ReleaseGuides(false);
 		if (!m_layout_set) {
@@ -239,7 +328,7 @@ public:
 		// Held-out frame (KYTY_MAKO_FG_HOLDOUT): 1 = this frame is N+1 (to the dump, not into the history), 2 = N+2.
 		DumpInit();
 		int ho = 0;
-		if (m_dump.holdout && m_dump.on && !m_dump.pending) {
+		if (m_dump.holdout && m_dump.on && !m_dump.pending && !dyn) {
 			if (m_dump.ho_stage == 1) ho = 2;
 			else if (m_prev_valid && DumpDue()) ho = 1;
 		}
@@ -279,14 +368,24 @@ public:
 			}
 		}
 		// This frame's guides into the flow tensor.
+		const bool paste_was_own = m_final_ok && m_paste_hl == m_cur; // image 2 and its HUD-less frame: the frame before's
+		m_final_ok               = false;
 		NativeUpscaler::FgFrame f {};
-		if (NativeUpscaler::FgTake(m_last_seq, &f, real.guides)) {
-			m_last_seq = f.seq;
+		bool took = false;
+		if (dyn) {
+			if (given != nullptr) {
+				f    = *given;
+				took = true;
+			}
+		} else {
+			took = NativeUpscaler::FgTake(m_last_seq, &f, real.guides);
+		}
+		if (took) {
+			m_last_seq = std::max(m_last_seq, f.seq);
 			const bool usable = f.motion.width == f.depth.width && f.motion.height == f.depth.height && f.motion.width >= 8 &&
-			                    f.motion.height >= 8 && EnsureGuideBuffer(f) && EnsureFlow(f.motion.width, f.motion.height);
+			                    f.motion.height >= 8 && EnsureGuideBuffer() && EnsureFlow(f.motion.width, f.motion.height);
 			const bool hud_now = usable && Hud().on && m_state[0].buffer != nullptr && f.hudless_ok && f.hudless.width == m_extent.width &&
 			                     f.hudless.height == m_extent.height;
-			if (usable && Hud().on && !hud_now) m_hud_missed++;
 			if (usable) {
 				vk::BufferMemoryBarrier bb {};
 				bb.srcAccessMask       = vk::AccessFlagBits::eMemoryWrite;
@@ -309,29 +408,76 @@ public:
 				w[1].dstBinding      = 1;
 				w[1].pBufferInfo     = &fi;
 				m_g.device.updateDescriptorSets(w, {});
-				struct {
-					uint32_t mv_offset, mv_pitch, depth_offset, depth_pitch;
-					int32_t  size[2];
-					float    mv_scale[2];
-					float    t;
-					uint32_t inverted;
-					uint32_t zero_static;
-				} pc {static_cast<uint32_t>(f.motion.offset / 4), f.motion.pitch, static_cast<uint32_t>(f.depth.offset / 4), f.depth.pitch,
+				FlowPc pc {static_cast<uint32_t>(f.motion.offset / 4), f.motion.pitch, static_cast<uint32_t>(f.depth.offset / 4), f.depth.pitch,
 				      {static_cast<int32_t>(f.motion.width), static_cast<int32_t>(f.motion.height)},
 				      {f.mv_scale[0] * (ho == 2 ? 2.0f : 1.0f), f.mv_scale[1] * (ho == 2 ? 2.0f : 1.0f)}, 0.5f,
-				      (NativeUpscaler::FgDepthFlags() & 1u) != 0 ? 1u : 0u, hud_now ? 1u : 0u};
-				cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_flow_pipeline);
-				cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_flow_layout, 0, 1, &slot.flow, 0, nullptr);
-				cmd.pushConstants(m_flow_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
-				cmd.dispatch((f.motion.width + 7) / 8, (f.motion.height + 7) / 8, 1);
+				      (NativeUpscaler::FgDepthFlags() & 1u) != 0 ? 1u : 0u, hud_now ? 1u : 0u, 0u};
+				// KYTY_MAKO_FG_MOTION=flow: the flow pass runs after the frame MAKO FG interpolates is in image b (below).
+				const bool of_motion = m_of_on && !m_of.failed && ho == 0;
+				if (!of_motion) RecordFlow(cmd, slot.flow, pc);
 				m_flow_w  = f.motion.width;
 				m_flow_h  = f.motion.height;
 				m_flow_ok = true;
 				if (Hud().on) RecordHud(cmd, real, f, hud_now, slot);
+				if (m_hist[2].view) { // HudlessSource: the real frame to image 2, its HUD-less frame into history image b
+					if (f.hudless_ok && f.hudless.width == m_extent.width && f.hudless.height == m_extent.height) {
+						Barrier(cmd);
+						vk::ImageCopy ic {};
+						ic.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+						ic.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+						ic.extent         = vk::Extent3D {m_extent.width, m_extent.height, 1};
+						cmd.copyImage(m_hist[b].image.image, vk::ImageLayout::eGeneral, m_hist[2].image.image, vk::ImageLayout::eGeneral, ic);
+						Barrier(cmd);
+						vk::DescriptorBufferInfo              hg {m_guides, 0, VK_WHOLE_SIZE};
+						vk::DescriptorImageInfo               hd {nullptr, m_hist[b].view, vk::ImageLayout::eGeneral};
+						std::array<vk::WriteDescriptorSet, 2> hw {};
+						hw[0].dstSet          = slot.hl;
+						hw[0].dstBinding      = 0;
+						hw[0].descriptorCount = 1;
+						hw[0].descriptorType  = vk::DescriptorType::eStorageBuffer;
+						hw[0].pBufferInfo     = &hg;
+						hw[1].dstSet          = slot.hl;
+						hw[1].dstBinding      = 1;
+						hw[1].descriptorCount = 1;
+						hw[1].descriptorType  = vk::DescriptorType::eStorageImage;
+						hw[1].pImageInfo      = &hd;
+						m_g.device.updateDescriptorSets(hw, {});
+						struct {
+							int32_t  size[2];
+							uint32_t hl_offset, hl_pitch, packed10;
+						} hpc {{static_cast<int32_t>(m_extent.width), static_cast<int32_t>(m_extent.height)},
+						       static_cast<uint32_t>(f.hudless.offset / 4),
+						       f.hudless.pitch,
+						       m_format == vk::Format::eA2B10G10R10UnormPack32 ? 1u : 0u};
+						cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_hl_pipeline);
+						cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_hl_layout, 0, 1, &slot.hl, 0, nullptr);
+						cmd.pushConstants(m_hl_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(hpc), &hpc);
+						cmd.dispatch((m_extent.width + 7) / 8, (m_extent.height + 7) / 8, 1);
+						m_final_ok = true;
+						m_paste_hl = b;
+						m_hud_frames++;
+					} else {
+						m_hud_missed++;
+					}
+				}
+				if (of_motion) {
+					if (!RecordOf(cmd, b, &pc)) pc.of_on = 0; // the title's motion: the first frame, or RecordOf said why
+					RecordFlow(cmd, slot.flow, pc);
+				}
+				m_flow_pc    = pc;
+				m_flow_t     = pc.t;
+				m_flow_pc_ok = dyn;
 			}
 			m_pending_set = f.set; // released once this submission is done
 		} else {
 			m_missed++;
+		}
+		if (!m_final_ok && paste_was_own && m_hist[2].view && ho == 0) {
+			// This frame came without its HUD-less frame (or without guides): image b holds it with its HUD, and image 2
+			// and image a still hold the frame before and its HUD-less frame. The paste uses that pair once, so the
+			// generated frame gets the frame before's HUD in place of a half-blended one. (Never a pair of two frames.)
+			m_final_ok = true; // (m_paste_hl stays the frame before's image: not this frame's, so only once)
+			m_hud_stale++;
 		}
 		if (ho == 2 && !m_flow_ok) m_dump.ho_stage = 0; // no guides for N+2: this sample is dropped (the buffer is reused)
 		m_schedule   = m_prev_valid && m_flow_ok && ho != 1;
@@ -345,19 +491,46 @@ public:
 		m_generated++;
 		if (m_generated == 1 || m_generated % 3600 == 0) {
 			std::fprintf(stderr,
-			             "[MAKO FG] Kyty's runtime: %llu frames generated (flow %ux%u from the title's motion vectors; %llu real frames "
-			             "without guides; HUD mask on %llu frames, %llu without the HUD-less frame)\n",
-			             static_cast<unsigned long long>(m_generated), m_flow_w, m_flow_h, static_cast<unsigned long long>(m_missed),
-			             static_cast<unsigned long long>(m_hud_frames), static_cast<unsigned long long>(m_hud_missed));
+			             "[MAKO FG] Kyty's runtime: %llu frames generated (flow %ux%u, motion: %s; %llu real frames "
+			             "without guides; HUD-less frames interpolated on %llu frames, %llu without one (%llu of those with the frame before's "
+			             "HUD); %llu flows re-timed for the dynamic cadence)\n",
+			             static_cast<unsigned long long>(m_generated), m_flow_w, m_flow_h,
+			             !m_of_on ? "the title's motion vectors"
+			             : m_of.failed        ? "the title's motion vectors (FSR 3 optical flow failed, see above)"
+			                                  : "FSR 3 optical flow",
+			             static_cast<unsigned long long>(m_missed),
+			             static_cast<unsigned long long>(m_hud_frames), static_cast<unsigned long long>(m_hud_missed),
+			             static_cast<unsigned long long>(m_hud_stale), static_cast<unsigned long long>(m_retimed));
 		}
 		return true;
 	}
 
-	void RecordOutput(vk::CommandBuffer cmd, const FrameRef& output, SubmitInfo* /*submit*/) {
+	// t: the generated frame's time between the pair (0.5 at 2x; the dynamic cadence's phase otherwise).
+	void RecordOutput(vk::CommandBuffer cmd, const FrameRef& output, SubmitInfo* /*submit*/, float t = 0.5f) {
 		if (failed) return;
 		const vk::Pipeline pipeline = output.format == vk::Format::eA2B10G10R10UnormPack32 ? m_transport_hdr : m_transport_sdr;
 		Barrier(cmd);
 		auto&                    slot = Slot();
+		if (m_flow_pc_ok && t != m_flow_t) { // (dynamic cadence) the flow tensor for this t: F0 = t m, F1 = -(1 - t) m
+			vk::DescriptorBufferInfo              gi {m_guides, 0, VK_WHOLE_SIZE};
+			vk::DescriptorBufferInfo              fi {m_flow.buffer, 0, VK_WHOLE_SIZE};
+			std::array<vk::WriteDescriptorSet, 2> fw {};
+			fw[0].dstSet          = slot.flow;
+			fw[0].dstBinding      = 0;
+			fw[0].descriptorCount = 1;
+			fw[0].descriptorType  = vk::DescriptorType::eStorageBuffer;
+			fw[0].pBufferInfo     = &gi;
+			fw[1]                 = fw[0];
+			fw[1].dstBinding      = 1;
+			fw[1].pBufferInfo     = &fi;
+			m_g.device.updateDescriptorSets(fw, {});
+			FlowPc pc = m_flow_pc;
+			pc.t      = t;
+			RecordFlow(cmd, slot.flow, pc);
+			Barrier(cmd);
+			m_flow_t = t;
+			m_retimed++;
+		}
 		vk::DescriptorImageInfo  out {nullptr, output.view, vk::ImageLayout::eGeneral};
 		vk::DescriptorImageInfo  a {m_sampler, m_hist[m_cur ^ 1u].view, vk::ImageLayout::eGeneral};
 		vk::DescriptorImageInfo  b {m_sampler, m_hist[m_cur].view, vk::ImageLayout::eGeneral};
@@ -390,11 +563,69 @@ public:
 		} pc {{static_cast<int32_t>(m_extent.width), static_cast<int32_t>(m_extent.height), static_cast<int32_t>(m_flow_w * m_flow_h), 2,
 		       static_cast<int32_t>(m_flow_w), static_cast<int32_t>(m_flow_h), static_cast<int32_t>(m_extent.width),
 		       static_cast<int32_t>(m_extent.height)},
-		      0.5f};
+		      t};
 		cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 		cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_transport_layout, 0, 1, &slot.transport, 0, nullptr);
 		cmd.pushConstants(m_transport_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
 		cmd.dispatch((m_extent.width + 7) / 8, (m_extent.height + 7) / 8, 1);
+		{ // occlusion: the pixels only one real frame shows, from that frame alone (makoFill.comp)
+			Barrier(cmd);
+			std::array<vk::WriteDescriptorSet, 5> fw {};
+			for (uint32_t i = 0; i < 5; i++) {
+				fw[i].dstSet          = slot.fill;
+				fw[i].dstBinding      = i;
+				fw[i].descriptorCount = 1;
+			}
+			fw[0].descriptorType = vk::DescriptorType::eStorageImage;
+			fw[0].pImageInfo     = &out;
+			fw[1].descriptorType = vk::DescriptorType::eCombinedImageSampler;
+			fw[1].pImageInfo     = &a;
+			fw[2].descriptorType = vk::DescriptorType::eCombinedImageSampler;
+			fw[2].pImageInfo     = &b;
+			fw[3].descriptorType = vk::DescriptorType::eStorageBuffer;
+			fw[3].pBufferInfo    = &flow;
+			fw[4].descriptorType = vk::DescriptorType::eStorageBuffer;
+			fw[4].pBufferInfo    = &mask;
+			m_g.device.updateDescriptorSets(fw, {});
+			struct {
+				int32_t  frame[2], fsize[2];
+				uint32_t cstep, mask_w4, use_mask;
+			} fpc {{static_cast<int32_t>(m_extent.width), static_cast<int32_t>(m_extent.height)},
+			       {static_cast<int32_t>(m_flow_w), static_cast<int32_t>(m_flow_h)},
+			       m_flow_w * m_flow_h,
+			       (m_extent.width + 3) / 4,
+			       Hud().on ? 1u : 0u};
+			cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_fill_pipeline);
+			cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_fill_layout, 0, 1, &slot.fill, 0, nullptr);
+			cmd.pushConstants(m_fill_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(fpc), &fpc);
+			cmd.dispatch((m_extent.width + 7) / 8, (m_extent.height + 7) / 8, 1);
+		}
+		if (m_final_ok) { // the newest real frame's HUD back on the frame interpolated from HUD-less frames (makoHudPaste.comp)
+			Barrier(cmd);
+			vk::DescriptorImageInfo               real {m_sampler, m_hist[2].view, vk::ImageLayout::eGeneral};
+			std::array<vk::WriteDescriptorSet, 3> pw {};
+			for (uint32_t i = 0; i < 3; i++) {
+				pw[i].dstSet          = slot.paste;
+				pw[i].dstBinding      = i;
+				pw[i].descriptorCount = 1;
+				pw[i].descriptorType  = i == 0 ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eCombinedImageSampler;
+			}
+			vk::DescriptorImageInfo hl {m_sampler, m_hist[m_paste_hl].view, vk::ImageLayout::eGeneral}; // (image 2's own HUD-less frame)
+			pw[0].pImageInfo = &out;
+			pw[1].pImageInfo = &real;
+			pw[2].pImageInfo = &hl;
+			m_g.device.updateDescriptorSets(pw, {});
+			struct {
+				int32_t size[2];
+				float   lo, hi;
+			} ppc {{static_cast<int32_t>(m_extent.width), static_cast<int32_t>(m_extent.height)},
+			       Hud().PasteLo(m_format == vk::Format::eA2B10G10R10UnormPack32),
+			       Hud().PasteHi(m_format == vk::Format::eA2B10G10R10UnormPack32)};
+			cmd.bindPipeline(vk::PipelineBindPoint::eCompute, output.format == vk::Format::eA2B10G10R10UnormPack32 ? m_paste_hdr : m_paste_sdr);
+			cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_paste_layout, 0, 1, &slot.paste, 0, nullptr);
+			cmd.pushConstants(m_paste_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(ppc), &ppc);
+			cmd.dispatch((m_extent.width + 7) / 8, (m_extent.height + 7) / 8, 1);
+		}
 		DumpRecord(cmd, output);
 	}
 
@@ -404,14 +635,27 @@ public:
 		for (uint32_t i: m_used) m_slots[i].tick = tick;
 		m_used.clear();
 		if (m_pending_set >= 0) {
-			m_held.push_back({m_pending_set, tick});
+			if (m_dyn) {
+				m_pair_set = m_pending_set; // (kept for re-timed flows until the next input: RecordInput)
+			} else {
+				m_held.push_back({m_pending_set, tick});
+			}
 			m_pending_set = -1;
 		}
 	}
 
+	bool TakeGuides(NativeUpscaler::FgFrame* out, uint64_t boundary) {
+		if (failed) return false;
+		NativeUpscaler::FgFrame f {};
+		if (!NativeUpscaler::FgTake(m_last_seq, &f, boundary)) return false;
+		m_last_seq = f.seq;
+		*out       = f;
+		return true;
+	}
+
 private:
 	struct Slot_ {
-		vk::DescriptorSet copy = nullptr, flow = nullptr, transport = nullptr, hud = nullptr;
+		vk::DescriptorSet copy = nullptr, flow = nullptr, transport = nullptr, hud = nullptr, fill = nullptr, hl = nullptr, paste = nullptr;
 		uint64_t          tick = 0;
 	};
 
@@ -646,6 +890,187 @@ private:
 		                    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, mb, {}, {});
 	}
 
+	// The flow (makoFlow.comp): its five passes, with a barrier between.
+	void RecordFlow(vk::CommandBuffer cmd, vk::DescriptorSet set, FlowPc pc) {
+		cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_flow_pipeline);
+		cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, m_flow_layout, 0, 1, &set, 0, nullptr);
+		const uint32_t gx = (static_cast<uint32_t>(pc.size[0]) + 7) / 8, gy = (static_cast<uint32_t>(pc.size[1]) + 7) / 8;
+		for (uint32_t pass = 1; pass <= 5; pass++) {
+			if (pass > 1) Barrier(cmd);
+			pc.pass = pass;
+			cmd.pushConstants(m_flow_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+			cmd.dispatch(gx, gy, 1);
+		}
+	}
+
+	// KYTY_MAKO_FG_MOTION=flow ------------------------------------------------------------------------------------
+	// Optical flow runs at half the frame size; one vector per 8x8 block of that size.
+	vk::Extent2D OfExtent() const { return {std::max(m_extent.width / 2, 1u), std::max(m_extent.height / 2, 1u)}; }
+	vk::Extent2D OfGrid() const {
+		const vk::Extent2D e = OfExtent();
+		return {(e.width + 7) / 8, (e.height + 7) / 8};
+	}
+
+	bool OfFail(const char* why) {
+		std::fprintf(stderr, "[MAKO FG] motion: FSR 3 optical flow %s, running the title's motion vectors: %s\n",
+		             OpticalFlowAsked() ? "asked for (KYTY_MAKO_FG_VARIANT=flow)" : "is the default (KYTY_MAKO_FG_VARIANT=game turns it off)", why);
+		m_of.failed = true;
+		return false;
+	}
+
+#if defined(KYTY_MAKO_OF)
+	bool OfImage(VulkanImage& img, VkImageCreateInfo* info, vk::Format format, vk::Extent2D e, vk::ImageUsageFlags usage) {
+		vk::ImageCreateInfo ci {};
+		ci.imageType     = vk::ImageType::e2D;
+		ci.extent        = vk::Extent3D {e.width, e.height, 1};
+		ci.mipLevels     = 1;
+		ci.arrayLayers   = 1;
+		ci.format        = format;
+		ci.tiling        = vk::ImageTiling::eOptimal;
+		ci.initialLayout = vk::ImageLayout::eUndefined;
+		ci.usage         = usage;
+		ci.sharingMode   = vk::SharingMode::eExclusive;
+		ci.samples       = vk::SampleCountFlagBits::e1;
+		*info            = static_cast<const VkImageCreateInfo&>(ci);
+		return m_g.CreateImage(ci, img);
+	}
+
+	// The optical-flow context and its images for this frame size and format (needs m_extent; the GPU idle on them).
+	bool EnsureOf() {
+		auto& o = m_of;
+		if (o.failed) return false;
+		const vk::Extent2D e = OfExtent();
+		if (o.created && o.extent == e && o.format == m_format) return true;
+		if (m_last_tick != 0) m_s.Wait(m_last_tick);
+		DestroyOf();
+		if (!o.scratch) {
+			o.dc.vkDevice         = static_cast<VkDevice>(m_g.device);
+			o.dc.vkPhysicalDevice = static_cast<VkPhysicalDevice>(m_g.physical_device);
+			o.dc.vkDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+			const size_t size     = (ffxGetScratchMemorySizeVK(o.dc.vkPhysicalDevice, 1) + 63u) & ~size_t {63};
+			o.scratch.reset(static_cast<uint8_t*>(std::aligned_alloc(64, size)));
+			if (!o.scratch) return OfFail("no memory for the FidelityFX backend");
+			std::memset(o.scratch.get(), 0, size);
+			if (ffxGetInterfaceVK(&o.backend, ffxGetDeviceVK(&o.dc), o.scratch.get(), size, 1) != FFX_OK) {
+				o.scratch.reset();
+				return OfFail("the FidelityFX Vulkan backend did not start");
+			}
+		}
+		FfxOpticalflowContextDescription cd {};
+		cd.backendInterface = o.backend;
+		cd.resolution       = {e.width, e.height};
+		if (ffxOpticalflowContextCreate(&o.ctx, &cd) != FFX_OK) return OfFail("the optical-flow context could not be created");
+		o.created            = true;
+		o.grid               = OfGrid();
+		const auto rw        = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc |
+		                       vk::ImageUsageFlagBits::eTransferDst;
+		if (!OfImage(o.color, &o.color_info, m_format, e, vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst) ||
+		    !OfImage(o.vec, &o.vec_info, vk::Format::eR16G16Sint, o.grid, rw) || !OfImage(o.scd, &o.scd_info, vk::Format::eR32Uint, {3, 1}, rw)) {
+			DestroyOf();
+			return OfFail("its images could not be created");
+		}
+		o.extent    = e;
+		o.format    = m_format;
+		o.have_prev = false;
+		o.layout_ok = false;
+		std::fprintf(stderr,
+		             "[MAKO FG] motion: FSR 3 optical flow (KYTY_MAKO_FG_VARIANT=flow, the default; FidelityFX optical flow, AMD, MIT) at %ux%u, %ux%u vectors, "
+		             "on the frame MAKO FG interpolates; the title's depth orders surfaces\n",
+		             e.width, e.height, o.grid.width, o.grid.height);
+		return true;
+	}
+
+	void DestroyOf() {
+		auto& o = m_of;
+		if (o.created) ffxOpticalflowContextDestroy(&o.ctx);
+		o.created = false;
+		for (auto* i: {&o.color, &o.vec, &o.scd}) {
+			if (i->image) m_g.DeleteImage(*i);
+		}
+		o.extent = {};
+	}
+
+	static void FullBarrier(vk::CommandBuffer cmd) {
+		vk::MemoryBarrier mb {};
+		mb.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+		mb.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands, {}, mb, {}, {});
+	}
+
+	// Optical flow from the previous frame to history image b (the frame MAKO FG interpolates), its vectors copied
+	// behind the flow tensor's planes, and the flow pass's constants pointed at them. False: the title's motion.
+	bool RecordOf(vk::CommandBuffer cmd, uint32_t b, FlowPc* pc) {
+		if (!EnsureOf()) return false;
+		auto& o = m_of;
+		FullBarrier(cmd); // image b: written by the copy or the HUD-less pass
+		std::array<vk::ImageMemoryBarrier, 3> ib {};
+		uint32_t                              n = 0;
+		auto layout = [&](vk::Image image, vk::ImageLayout from, vk::ImageLayout to) {
+			ib[n].srcAccessMask       = vk::AccessFlagBits::eMemoryWrite;
+			ib[n].dstAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+			ib[n].oldLayout           = from;
+			ib[n].newLayout           = to;
+			ib[n].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			ib[n].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			ib[n].image               = image;
+			ib[n].subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+			n++;
+		};
+		layout(o.color.image, o.layout_ok ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal);
+		if (!o.layout_ok) {
+			layout(o.vec.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral);
+			layout(o.scd.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral);
+		}
+		cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands, {}, {}, {},
+		                    vk::ArrayProxy<const vk::ImageMemoryBarrier>(n, ib.data()));
+		vk::ImageBlit r {};
+		r.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		r.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(m_extent.width), static_cast<int32_t>(m_extent.height), 1};
+		r.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		r.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(o.extent.width), static_cast<int32_t>(o.extent.height), 1};
+		cmd.blitImage(m_hist[b].image.image, vk::ImageLayout::eGeneral, o.color.image, vk::ImageLayout::eTransferDstOptimal, r, vk::Filter::eLinear);
+		n = 0;
+		layout(o.color.image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal);
+		cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands, {}, {}, {},
+		                    vk::ArrayProxy<const vk::ImageMemoryBarrier>(n, ib.data()));
+		o.layout_ok = true;
+		const bool                        hdr = m_format == vk::Format::eA2B10G10R10UnormPack32;
+		FfxOpticalflowDispatchDescription d {};
+		d.commandList                = ffxGetCommandListVK(static_cast<VkCommandBuffer>(cmd));
+		d.color                      = OfResource(o.color.image, o.color_info, L"KytyMakoOfColor", false);
+		d.opticalFlowVector          = OfResource(o.vec.image, o.vec_info, L"KytyMakoOfVectors", true);
+		d.opticalFlowSCD             = OfResource(o.scd.image, o.scd_info, L"KytyMakoOfScd", true);
+		d.reset                      = !o.have_prev;
+		d.backbufferTransferFunction = hdr ? FFX_BACKBUFFER_TRANSFER_FUNCTION_PQ : FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+		d.minMaxLuminance            = {0.0f, hdr ? 1000.0f : 1.0f}; // (as FSR 3 frame generation: HDR10 peak 1000 nits)
+		if (ffxOpticalflowContextDispatch(&o.ctx, &d) != FFX_OK) return OfFail("the optical-flow dispatch failed");
+		const bool first = !o.have_prev;
+		o.have_prev      = true;
+		o.frames++;
+		if (first) return false; // no previous frame yet: this pair keeps the title's motion
+		FullBarrier(cmd);
+		const uint32_t      words = static_cast<uint32_t>(pc->size[0]) * static_cast<uint32_t>(pc->size[1]) * 12u;
+		vk::BufferImageCopy c {};
+		c.bufferOffset     = vk::DeviceSize(words) * 4;
+		c.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		c.imageExtent      = vk::Extent3D {o.grid.width, o.grid.height, 1};
+		cmd.copyImageToBuffer(o.vec.image, vk::ImageLayout::eGeneral, m_flow.buffer, c);
+		FullBarrier(cmd);
+		pc->of_size[0]  = static_cast<int32_t>(o.grid.width);
+		pc->of_size[1]  = static_cast<int32_t>(o.grid.height);
+		pc->of_scale[0] = static_cast<float>(o.grid.width) / static_cast<float>(pc->size[0]);
+		pc->of_scale[1] = static_cast<float>(o.grid.height) / static_cast<float>(pc->size[1]);
+		pc->of_px[0]    = static_cast<float>(pc->size[0]) / static_cast<float>(o.extent.width);
+		pc->of_px[1]    = static_cast<float>(pc->size[1]) / static_cast<float>(o.extent.height);
+		pc->of_offset   = words;
+		pc->of_on       = 1;
+		return true;
+	}
+#else
+	void DestroyOf() {}
+	bool RecordOf(vk::CommandBuffer /*cmd*/, uint32_t /*b*/, FlowPc* /*pc*/) { return OfFail("this build has no FidelityFX SDK (KYTY_NATIVE_UPSCALER off)"); }
+#endif
+
 	Slot_& Slot() {
 		const uint32_t i = m_next++ % kRing;
 		auto&          s = m_slots[i];
@@ -741,6 +1166,13 @@ private:
 		}
 		std::vector<uint8_t> spv, wb;
 		std::string          why;
+		// No downloaded model, but MAKO FG's downloaded program (the Decky plugin's Setup tab): its model folder holds the
+		// same two files.
+		if (const std::string m = "/mako-fg/model"; EnvL("KYTY_MAKO_FG_PACKAGE") == nullptr && EnvL("KYTY_MAKO_FG_HOST") == nullptr &&
+		    dir.size() > m.size() && dir.compare(dir.size() - m.size(), m.size(), m) == 0 && ::access((dir + "/weights.bin").c_str(), R_OK) != 0) {
+			const std::string alt = dir.substr(0, dir.size() - m.size()) + "/mako-fg/program/model";
+			if (::access((alt + "/weights.bin").c_str(), R_OK) == 0) dir = alt;
+		}
 		if (!ReadFile(dir + "/transport.spv", &spv) || spv.size() % 4 != 0 || !ReadFile(dir + "/weights.bin", &wb)) {
 			Fail(("cannot read transport.spv and weights.bin in " + dir + " (set KYTY_MAKO_FG_PACKAGE, or download MAKO FG's model on the Decky plugin's Setup tab)").c_str());
 			return;
@@ -763,11 +1195,15 @@ private:
 			return;
 		}
 		std::fprintf(stderr,
-		             "[MAKO FG] Kyty's runtime (KYTY_MAKO_FG_RUNTIME=kyty): MAKO FG by Eugenio Segala, CC BY-NC 4.0 "
+		             "[MAKO FG] Kyty's runtime (MAKO FG variant: Kyty): MAKO FG by Eugenio Segala, CC BY-NC 4.0 "
 		             "(https://creativecommons.org/licenses/by-nc/4.0/); transport.spv (%zu bytes, fnv %08x) and weights.bin (211 "
-		             "weights, fnv %08x) from %s. Changed: transport.spv's output image format for HDR10. Motion: the title's "
-		             "motion vectors (Kyty); no HUD mask, no camera-motion model\n",
-		             spv.size(), Fnv(spv), Fnv(wb), dir.c_str());
+		             "weights, fnv %08x) from %s. Changed: transport.spv's output image format for HDR10. Motion: %s; HUD: %s; "
+		             "no camera-motion model\n",
+		             spv.size(), Fnv(spv), Fnv(wb), dir.c_str(),
+		             m_of_on ? "FSR 3 optical flow between the frames (KYTY_MAKO_FG_VARIANT=flow, the default)" : "the title's motion vectors (KYTY_MAKO_FG_VARIANT=game, or no optical flow in this build)",
+		             HudlessSource() ? "the title's HUD-less frames are interpolated and the newest real frame's HUD is put back"
+		             : Hud().on      ? "none (the title's profile names no HUD-less frame)"
+		                             : "off (KYTY_MAKO_FG_HUD_MASK=0)");
 
 		// Objects that do not depend on the frame size.
 		vk::SamplerCreateInfo si {};
@@ -781,35 +1217,50 @@ private:
 		m_sampler = smp.value;
 		using T   = vk::DescriptorType;
 		m_copy_layout      = MakeLayout({T::eCombinedImageSampler, T::eStorageImage}, 12, &m_copy_set_layout);
-		m_flow_layout      = MakeLayout({T::eStorageBuffer, T::eStorageBuffer}, 44, &m_flow_set_layout);
+		m_flow_layout      = MakeLayout({T::eStorageBuffer, T::eStorageBuffer}, sizeof(FlowPc), &m_flow_set_layout);
+		m_fill_layout = MakeLayout({T::eStorageImage, T::eCombinedImageSampler, T::eCombinedImageSampler, T::eStorageBuffer, T::eStorageBuffer}, 28,
+		                           &m_fill_set_layout);
 		m_transport_layout = MakeLayout({T::eStorageImage, T::eStorageBuffer, T::eCombinedImageSampler, T::eCombinedImageSampler,
 		                                 T::eStorageBuffer, T::eStorageBuffer, T::eStorageBuffer},
 		                                36, &m_transport_set_layout);
 		m_hud_layout = MakeLayout({T::eCombinedImageSampler, T::eStorageBuffer, T::eStorageBuffer, T::eStorageBuffer, T::eStorageBuffer}, 48,
 		                          &m_hud_set_layout);
-		if (!m_copy_layout || !m_flow_layout || !m_transport_layout || !m_hud_layout) return Fail("pipeline layouts");
+		m_hl_layout    = MakeLayout({T::eStorageBuffer, T::eStorageImage}, 20, &m_hl_set_layout);
+		m_paste_layout = MakeLayout({T::eStorageImage, T::eCombinedImageSampler, T::eCombinedImageSampler}, 16, &m_paste_set_layout);
+		if (!m_copy_layout || !m_flow_layout || !m_transport_layout || !m_hud_layout || !m_fill_layout || !m_hl_layout || !m_paste_layout) {
+			return Fail("pipeline layouts");
+		}
 		m_copy_pipeline = MakePipeline(kMakoCopySpv, sizeof(kMakoCopySpv), m_copy_layout);
 		m_flow_pipeline = MakePipeline(kMakoFlowSpv, sizeof(kMakoFlowSpv), m_flow_layout);
 		m_hud_pipeline  = MakePipeline(kMakoHudSpv, sizeof(kMakoHudSpv), m_hud_layout);
+		m_fill_pipeline = MakePipeline(kMakoFillSpv, sizeof(kMakoFillSpv), m_fill_layout);
 		m_transport_sdr = MakePipeline(sdr.data(), sdr.size() * 4, m_transport_layout);
 		m_transport_hdr = MakePipeline(hdr.data(), hdr.size() * 4, m_transport_layout);
-		if (!m_copy_pipeline || !m_flow_pipeline || !m_transport_sdr || !m_transport_hdr || !m_hud_pipeline) return Fail("pipelines");
+		m_hl_pipeline   = MakePipeline(kMakoHudlessSpv, sizeof(kMakoHudlessSpv), m_hl_layout);
+		m_paste_sdr     = MakePipeline(kMakoHudPasteSdrSpv, sizeof(kMakoHudPasteSdrSpv), m_paste_layout);
+		m_paste_hdr     = MakePipeline(kMakoHudPasteHdrSpv, sizeof(kMakoHudPasteHdrSpv), m_paste_layout);
+		if (!m_copy_pipeline || !m_flow_pipeline || !m_transport_sdr || !m_transport_hdr || !m_hud_pipeline || !m_fill_pipeline || !m_hl_pipeline ||
+		    !m_paste_sdr || !m_paste_hdr) {
+			return Fail("pipelines");
+		}
 
-		std::array<vk::DescriptorPoolSize, 3> sizes {{{T::eCombinedImageSampler, kRing * 4},
-		                                              {T::eStorageImage, kRing * 2},
-		                                              {T::eStorageBuffer, kRing * 10}}};
+
+		std::array<vk::DescriptorPoolSize, 3> sizes {{{T::eCombinedImageSampler, kRing * 8},
+		                                              {T::eStorageImage, kRing * 5},
+		                                              {T::eStorageBuffer, kRing * 13}}};
 		vk::DescriptorPoolCreateInfo pi {};
-		pi.maxSets       = kRing * 4;
+		pi.maxSets       = kRing * 7;
 		pi.poolSizeCount = static_cast<uint32_t>(sizes.size());
 		pi.pPoolSizes    = sizes.data();
 		const auto pool  = m_g.device.createDescriptorPool(pi);
 		if (pool.result != vk::Result::eSuccess) return Fail("descriptor pool");
 		m_pool = pool.value;
 		for (auto& s: m_slots) {
-			std::array<vk::DescriptorSetLayout, 4> l {m_copy_set_layout, m_flow_set_layout, m_transport_set_layout, m_hud_set_layout};
+			std::array<vk::DescriptorSetLayout, 7> l {m_copy_set_layout, m_flow_set_layout, m_transport_set_layout, m_hud_set_layout,
+			                                          m_fill_set_layout,  m_hl_set_layout,   m_paste_set_layout};
 			vk::DescriptorSetAllocateInfo          ai {};
 			ai.descriptorPool     = m_pool;
-			ai.descriptorSetCount = 4;
+			ai.descriptorSetCount = 7;
 			ai.pSetLayouts        = l.data();
 			auto sets             = m_g.device.allocateDescriptorSets(ai);
 			if (sets.result != vk::Result::eSuccess) return Fail("descriptor sets");
@@ -817,6 +1268,9 @@ private:
 			s.flow      = sets.value[1];
 			s.transport = sets.value[2];
 			s.hud       = sets.value[3];
+			s.fill      = sets.value[4];
+			s.hl        = sets.value[5];
+			s.paste     = sets.value[6];
 		}
 		if (!MakeBuffer(m_weights, 212 * 4, vk::BufferUsageFlagBits::eStorageBuffer, true) || m_weights.mapped == nullptr) {
 			return Fail("weights buffer");
@@ -828,6 +1282,10 @@ private:
 			return Fail("parameter buffer");
 		}
 	}
+
+	// The title's profile names a HUD-less frame (and HUD handling is on): MAKO FG interpolates the HUD-less frames and
+	// the newest real frame's HUD is put back on the generated frame.
+	static bool HudlessSource() { return Hud().on && NativeUpscaler::FgHasHudless(); }
 
 	bool EnsureTargets(const FrameRef& real) {
 		if (real.format != vk::Format::eR8G8B8A8Unorm && real.format != vk::Format::eA2B10G10R10UnormPack32) {
@@ -841,7 +1299,9 @@ private:
 		FreeTargets();
 		m_extent = real.extent;
 		m_format = real.format;
-		for (auto& h: m_hist) {
+		for (size_t hi = 0; hi < m_hist.size(); hi++) {
+			auto& h = m_hist[hi];
+			if (hi == 2 && !HudlessSource()) continue;
 			vk::ImageCreateInfo ci {};
 			ci.imageType     = vk::ImageType::e2D;
 			ci.extent        = vk::Extent3D {m_extent.width, m_extent.height, 1};
@@ -850,7 +1310,8 @@ private:
 			ci.format        = m_format;
 			ci.tiling        = vk::ImageTiling::eOptimal;
 			ci.initialLayout = vk::ImageLayout::eUndefined;
-			ci.usage         = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc;
+			ci.usage         = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc |
+			                   vk::ImageUsageFlagBits::eTransferDst; // (dst: the real frame into image 2)
 			ci.sharingMode   = vk::SharingMode::eExclusive;
 			ci.samples       = vk::SampleCountFlagBits::e1;
 			if (!m_g.CreateImage(ci, h.image)) {
@@ -876,44 +1337,38 @@ private:
 			Fail("mask buffer");
 			return false;
 		}
-		// The HUD mask's state (two planes of the frame size, about 9 MiB each at 4K): only for a title whose profile names a
-		// HUD-less frame (NativeUpscaler::FgHasHudless); without one the mask could never be made (RecordHud keeps it
-		// empty with hud_now false, and hud_now needs m_state[0]).
-		if (Hud().on && NativeUpscaler::FgHasHudless()) {
-			const vk::DeviceSize state_words = w4 * m_extent.height + m_extent.height * w32;
-			for (auto& b: m_state) {
-				if (!MakeBuffer(b, state_words * 4, vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst, false)) {
-					Fail("HUD mask state buffers");
-					return false;
-				}
-			}
-		}
+		// No HUD mask state buffers: with the title's HUD-less frame MAKO FG interpolates that frame and the HUD is put
+		// back afterwards (makoHudPaste.comp), so the mask stays empty (RecordHud with hud_now false; hud_now needs
+		// m_state[0]).
 		m_state_valid = false;
+		m_final_ok    = false;
 		m_need_clear = true;
 		m_prev_valid = false;
 		m_layout_set = false;
-		std::fprintf(stderr, "[MAKO FG] Kyty's runtime: frames %ux%u (%s), history and mask %.1f MiB\n", m_extent.width, m_extent.height,
-		             m_format == vk::Format::eA2B10G10R10UnormPack32 ? "HDR10" : "SDR",
-		             static_cast<double>(2 * m_extent.width * m_extent.height * 4 + words * 4) / 1048576.0);
+		const int nhist = m_hist[2].view ? 3 : 2;
+		std::fprintf(stderr, "[MAKO FG] Kyty's runtime: frames %ux%u (%s), history (%d images) and mask %.1f MiB\n", m_extent.width, m_extent.height,
+		             m_format == vk::Format::eA2B10G10R10UnormPack32 ? "HDR10" : "SDR", nhist,
+		             static_cast<double>(vk::DeviceSize(nhist) * m_extent.width * m_extent.height * 4 + words * 4) / 1048576.0);
 		return true;
 	}
 
 	bool EnsureFlow(uint32_t w, uint32_t h) {
-		const vk::DeviceSize need = vk::DeviceSize(w) * h * 8 * 4;
+		// the 8 planes MAKO FG reads and makoFlow.comp's scratch planes 8..11, then (KYTY_MAKO_FG_MOTION=flow) the optical-flow vectors
+		const vk::Extent2D   og   = OfGrid();
+		const vk::DeviceSize need = (vk::DeviceSize(w) * h * 12 + (m_of_on ? vk::DeviceSize(og.width) * og.height : 0)) * 4;
 		if (m_flow.buffer && m_flow.size >= need) return true;
 		if (m_last_tick != 0) m_s.Wait(m_last_tick);
 		FreeBuffer(m_flow);
-		if (!MakeBuffer(m_flow, need, vk::BufferUsageFlagBits::eStorageBuffer, false)) {
+		if (!MakeBuffer(m_flow, need, vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst, false)) {
 			Fail("flow buffer");
 			return false;
 		}
 		return true;
 	}
 
-	bool EnsureGuideBuffer(const NativeUpscaler::FgFrame& frame) {
-		uint64_t size = 0;
-		const uint64_t gen = frame.buffer_generation;
-		const int fd = NativeUpscaler::FgBufferFd(frame, &size);
+	bool EnsureGuideBuffer() {
+		uint64_t  size = 0, gen = 0;
+		const int fd = NativeUpscaler::FgBufferFd(&size, &gen);
 		if (fd < 0) return false;
 		if (m_guides && gen == m_guides_gen) {
 #if defined(__linux__)
@@ -1007,18 +1462,22 @@ private:
 		FreeBuffer(m_dump.buf);
 		ReleaseGuides(true);
 		if (m_pending_set >= 0) NativeUpscaler::FgRelease(m_pending_set);
+		if (m_pair_set >= 0) NativeUpscaler::FgRelease(m_pair_set);
 		FreeTargets();
+		DestroyOf();
 		FreeBuffer(m_flow);
 		FreeBuffer(m_weights);
 		FreeBuffer(m_params);
 		FreeGuides();
-		for (auto p: {m_copy_pipeline, m_flow_pipeline, m_transport_sdr, m_transport_hdr, m_hud_pipeline}) {
+		for (auto p: {m_copy_pipeline, m_flow_pipeline, m_transport_sdr, m_transport_hdr, m_hud_pipeline, m_fill_pipeline, m_hl_pipeline, m_paste_sdr,
+		              m_paste_hdr}) {
 			if (p) m_g.device.destroyPipeline(p);
 		}
-		for (auto l: {m_copy_layout, m_flow_layout, m_transport_layout, m_hud_layout}) {
+		for (auto l: {m_copy_layout, m_flow_layout, m_transport_layout, m_hud_layout, m_fill_layout, m_hl_layout, m_paste_layout}) {
 			if (l) m_g.device.destroyPipelineLayout(l);
 		}
-		for (auto l: {m_copy_set_layout, m_flow_set_layout, m_transport_set_layout, m_hud_set_layout}) {
+		for (auto l: {m_copy_set_layout, m_flow_set_layout, m_transport_set_layout, m_hud_set_layout, m_fill_set_layout, m_hl_set_layout,
+		              m_paste_set_layout}) {
 			if (l) m_g.device.destroyDescriptorSetLayout(l);
 		}
 		if (m_pool) m_g.device.destroyDescriptorPool(m_pool);
@@ -1032,19 +1491,27 @@ private:
 	vk::DescriptorSetLayout m_copy_set_layout = nullptr, m_flow_set_layout = nullptr, m_transport_set_layout = nullptr;
 	vk::PipelineLayout      m_copy_layout = nullptr, m_flow_layout = nullptr, m_transport_layout = nullptr;
 	vk::Pipeline            m_copy_pipeline = nullptr, m_flow_pipeline = nullptr, m_transport_sdr = nullptr, m_transport_hdr = nullptr;
+	vk::DescriptorSetLayout m_fill_set_layout = nullptr;
+	vk::PipelineLayout      m_fill_layout     = nullptr;
+	vk::Pipeline            m_fill_pipeline   = nullptr;
+	vk::DescriptorSetLayout m_hl_set_layout = nullptr, m_paste_set_layout = nullptr;
+	vk::PipelineLayout      m_hl_layout = nullptr, m_paste_layout = nullptr;
+	vk::Pipeline            m_hl_pipeline = nullptr, m_paste_sdr = nullptr, m_paste_hdr = nullptr;
 	vk::DescriptorSetLayout m_hud_set_layout = nullptr;
 	vk::PipelineLayout      m_hud_layout     = nullptr;
 	vk::Pipeline            m_hud_pipeline   = nullptr;
 	std::array<Buffer, 2>   m_state {};
 	uint32_t                m_state_cur   = 0;
 	bool                    m_state_valid = false;
-	uint64_t                m_hud_frames = 0, m_hud_missed = 0;
+	uint64_t                m_hud_frames = 0, m_hud_missed = 0, m_hud_stale = 0;
+	uint32_t                m_paste_hl = 0; // the history image holding image 2's HUD-less frame (m_final_ok)
 	vk::DescriptorPool      m_pool = nullptr;
 	std::array<Slot_, kRing> m_slots {};
 	uint32_t                m_next = 0;
 	std::vector<uint32_t>   m_used;
 
-	std::array<History, 2> m_hist {};
+	std::array<History, 3> m_hist {}; // 0, 1: the two real frames MAKO FG interpolates (HUD-less where the title has one); 2: the newest real frame with its HUD (HudlessSource only)
+	bool                   m_final_ok = false; // m_hist[2] holds the newest real frame and m_hist[m_cur] its HUD-less frame
 	vk::Extent2D           m_extent {};
 	vk::Format             m_format = vk::Format::eUndefined;
 	uint32_t               m_cur    = 0;
@@ -1059,9 +1526,47 @@ private:
 	uint64_t         m_last_seq   = 0;
 	int              m_pending_set = -1;
 	std::deque<std::pair<int, uint64_t>> m_held;
+	// The dynamic cadence: the pair's guide set (kept until the next input) and its flow pass's constants, re-run for
+	// another t (m_retimed counts those).
+	bool     m_dyn = false, m_flow_pc_ok = false;
+	int      m_pair_set = -1;
+	FlowPc   m_flow_pc {};
+	float    m_flow_t   = 0.5f;
+	uint64_t m_retimed  = 0;
 
 	uint64_t m_last_tick = 0, m_generated = 0, m_missed = 0;
+
+	// KYTY_MAKO_FG_MOTION=flow: a FidelityFX backend with one optical-flow context, the half-size copy of the frame it
+	// reads, its vector image and its scene-change image (EnsureOf, DestroyOf).
+#if defined(KYTY_MAKO_OF)
+	struct Of {
+		VkDeviceContext                                dc {};
+		std::unique_ptr<uint8_t, decltype(&std::free)> scratch {nullptr, &std::free};
+		FfxInterface                                   backend {};
+		alignas(64) FfxOpticalflowContext              ctx {};
+		bool                                           created = false, failed = false, have_prev = false, layout_ok = false;
+		vk::Extent2D                                   extent {}, grid {};
+		vk::Format                                     format = vk::Format::eUndefined;
+		VulkanImage                                    color, vec, scd;
+		VkImageCreateInfo                              color_info {}, vec_info {}, scd_info {};
+		uint64_t                                       frames = 0;
+	} m_of;
+#else
+	struct Of {
+		bool failed = false, have_prev = false;
+	} m_of;
+#endif
 };
+
+// Kyty's runtime is MAKO FG's default since 2026-12-18 (PPSA38500: 46.70 against 46.53 fps with the program, whose 327-356 MB
+// RSS it saves; n=3+3): KYTY_MAKO_FG_RUNTIME=kyty, or the variable unset and no KYTY_MAKO_FG_HOST. KYTY_MAKO_FG_RUNTIME=host
+// (any other value) or a KYTY_MAKO_FG_HOST without the variable: the program. Without the model files Kyty's runtime fails
+// at its start with the line naming both ways (KYTY_MAKO_FG_PACKAGE, the Decky Setup tab) and MAKO FG stays off: no
+// fallback to the program.
+bool LocalSelected() {
+	const bool on = MakoVariant::Current() != MakoVariant::Kind::Program; // (makoVariant.h; the variant row changes it during play)
+	return on;
+}
 
 void LocalDeleter::operator()(Local* p) const {
 	delete p;
@@ -1087,9 +1592,21 @@ void LocalRecordOutput(Local& l, vk::CommandBuffer command, const FrameRef& outp
 void LocalSubmitted(Local& l, uint64_t tick) {
 	l.Submitted(tick);
 }
+bool LocalTakeGuides(Local& l, NativeUpscaler::FgFrame* out, uint64_t boundary) {
+	return l.TakeGuides(out, boundary);
+}
+bool LocalRecordInputDynamic(Local& l, vk::CommandBuffer command, const FrameRef& real, const NativeUpscaler::FgFrame* guides) {
+	return l.RecordInput(command, real, nullptr, guides, true);
+}
+void LocalRecordOutputAt(Local& l, vk::CommandBuffer command, const FrameRef& output, float t) {
+	l.RecordOutput(command, output, nullptr, t);
+}
 
 #else // the guide buffer is a DMA-BUF: Linux only
 
+bool LocalSelected() {
+	return false;
+}
 LocalPtr MakeLocal(GraphicContext& /*graphics*/, CommandScheduler& /*scheduler*/) {
 	return nullptr;
 }
@@ -1105,6 +1622,13 @@ bool LocalSchedule(Local& /*l*/) {
 }
 void LocalRecordOutput(Local& /*l*/, vk::CommandBuffer /*command*/, const FrameRef& /*output*/, SubmitInfo* /*submit*/) {}
 void LocalSubmitted(Local& /*l*/, uint64_t /*tick*/) {}
+bool LocalTakeGuides(Local& /*l*/, NativeUpscaler::FgFrame* /*out*/, uint64_t /*boundary*/) {
+	return false;
+}
+bool LocalRecordInputDynamic(Local& /*l*/, vk::CommandBuffer /*command*/, const FrameRef& /*real*/, const NativeUpscaler::FgFrame* /*guides*/) {
+	return false;
+}
+void LocalRecordOutputAt(Local& /*l*/, vk::CommandBuffer /*command*/, const FrameRef& /*output*/, float /*t*/) {}
 
 #endif
 

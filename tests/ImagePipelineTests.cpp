@@ -7,6 +7,7 @@
 #include "loader/pssrUnlock.h"
 #include "loader/renderResolution.h"
 #include "graphics/presentation/makoModel.h"
+#include "graphics/presentation/window/makoVariant.h"
 
 #include <nlohmann/json.hpp>
 
@@ -178,8 +179,8 @@ void CatalogMatchesJson() {
 	CHECK(j["preset_heights"].size() == std::size(C::kPresetHeights));
 	// The resolver's rows are the catalog's, in its order; every option value of the upscaler row is one the engine reads.
 	const char* names[] = {"render", "render_value", "lowest", "upscaler", "source", "sharpen", "despeckle", "framegen",
-	                       "output", "fps_cap", "hlx_backend", "fit", "mako_runtime", "mako_draw_ahead", "mako_hud_mask", "mako_pace_lead",
-	                       "pro_mode"};
+	                       "output", "fps_cap", "hlx_backend", "fit", "mako_variant", "mako_draw_ahead", "mako_hud_mask",
+	                       "mako_pace_lead", "pro_mode"};
 	CHECK(std::size(names) == static_cast<size_t>(kRowCount));
 	for (int k = 0; k < kRowCount; k++) CHECK(std::strcmp(RowName(static_cast<RowKey>(k)), names[k]) == 0);
 	for (int u = 0; u < static_cast<int>(Upscaler::Count); u++) {
@@ -214,7 +215,7 @@ void Ppsa38500Block() {
 		CHECK(Shown(p, k));
 	}
 	CHECK(!Shown(p, RowKey::Lowest));     // no DRS bounds
-	CHECK(!Shown(p, RowKey::MakoRuntime)); // MAKO FG not chosen
+	CHECK(!Shown(p, RowKey::MakoVariant)); // MAKO FG not chosen
 	CHECK(p.Row(RowKey::Render).when == When::Apply);
 	CHECK(p.Row(RowKey::Source).when == When::NextStart);
 	CHECK(Ok(p, RowKey::Source, "pssr"));
@@ -244,14 +245,35 @@ void Ppsa38500Block() {
 	cm.mako_package = true;
 	p               = R(cm, s);
 	CHECK(Ok(p, RowKey::FrameGen, "mako"));
-	CHECK(Shown(p, RowKey::MakoRuntime) && Shown(p, RowKey::MakoHudMask) && Shown(p, RowKey::MakoDrawAhead) && Shown(p, RowKey::MakoPaceLead));
-	CHECK(p.Row(RowKey::MakoRuntime).selected == 0); // Kyty by default
-	CHECK(Why(p, RowKey::MakoRuntime, "host") == "not_with:source=pssr");
+	CHECK(Shown(p, RowKey::MakoVariant) && Shown(p, RowKey::MakoHudMask) && Shown(p, RowKey::MakoDrawAhead) && Shown(p, RowKey::MakoPaceLead));
+	CHECK(p.Row(RowKey::MakoVariant).selected == 0); // Kyty on FSR 3 optical flow by default
+	CHECK(OptionCount(RowKey::MakoVariant) == 3 && std::strcmp(OptionValue(RowKey::MakoVariant, 0), "flow") == 0 &&
+	      std::strcmp(OptionValue(RowKey::MakoVariant, 1), "game") == 0 && std::strcmp(OptionValue(RowKey::MakoVariant, 2), "program") == 0);
+	CHECK(Ok(p, RowKey::MakoVariant, "flow") && Ok(p, RowKey::MakoVariant, "game"));
+	s.mako_flow = false;
+	CHECK(R(cm, s).Row(RowKey::MakoVariant).selected == 1);
+	s.mako_flow = true;
+	CHECK(Why(p, RowKey::MakoVariant, "program") == "not_with:source=pssr");
+	{ // MAKO FG's own program is offered only when it is on this PC (KYTY_MAKO_FG_HOST, or the Decky download)
+		ImageSettings t = s;
+		t.source        = Source::Standard;
+		CHECK(Why(R(cm, t), RowKey::MakoVariant, "program") == "missing:mako_program");
+		TitleCaps ch   = cm;
+		ch.mako_program = true;
+		CHECK(Ok(R(ch, t), RowKey::MakoVariant, "program"));
+		// The Kyty variants change during play; the program where MAKO FG was chosen at start (its device semaphore)
+		CHECK(R(ch, t).Row(RowKey::MakoVariant).options[0].when == When::Apply && R(ch, t).Row(RowKey::MakoVariant).options[1].when == When::Apply);
+		CHECK(R(ch, t).Row(RowKey::MakoVariant).options[2].when == When::NextStart);
+		ch.mako_at_start = true;
+		CHECK(R(ch, t).Row(RowKey::MakoVariant).options[2].when == When::Apply);
+		CHECK(ReasonText("missing:mako_program").find("choose it to see the terms and download") != std::string::npos);
+	}
 	CHECK(Ok(p, RowKey::Source, "pssr"));
 	s.mako_kyty = false;
 	p           = R(cm, s);
 	CHECK(Why(p, RowKey::Source, "pssr") == "needs:framegen=off");
-	CHECK(Why(p, RowKey::MakoHudMask, "1") == "needs:mako_runtime=kyty");
+	CHECK(Why(p, RowKey::MakoHudMask, "1") == "not_with_mako_program");
+	CHECK(p.Row(RowKey::MakoVariant).selected == 2 && ReasonText("not_with_mako_program") == "Not with the Original MAKO FG program");
 	// FSR 3 FG goes with PSSR (HLX FSR 4 and FSR 3.1), at any cadence (fixed, dynamic, automatic); an output size
 	// blocks PSSR.
 	s           = ImageSettings {};
@@ -285,7 +307,7 @@ void Ppsa38500Block() {
 	// FSR 3 needs no package; MAKO FG without the package is greyed with its own reason.
 	CHECK(Ok(p, RowKey::FrameGen, "fsr3"));
 	CHECK(Why(p, RowKey::FrameGen, "mako") == "missing:mako_package");
-	CHECK(ReasonText("missing:mako_package") == "Needs MAKO FG's model: the MAKO FG model row gets it (in-game Graphics tab, or the Decky plugin's Setup tab)");
+	CHECK(ReasonText("missing:mako_package") == "Not downloaded yet (MAKO FG's model, 75 KB): choose it to see the licence and download");
 	// G67: FSR 3 always switches during play; MAKO FG when chosen at start or with Kyty's MAKO runtime and a profile,
 	// else from the next start (its own program needs a device semaphore asked for at start).
 	TitleCaps cs     = c;
@@ -341,7 +363,7 @@ void DesBlock() {
 	CHECK(Shown(p, RowKey::FrameGen) && Why(p, RowKey::FrameGen, "fsr3") == "no_hook" && Ok(p, RowKey::FrameGen, "mako"));
 	s.framegen = FrameGen::Mako;
 	p          = R(cm, s);
-	CHECK(Why(p, RowKey::MakoRuntime, "kyty") == "no_hook"); // Kyty's runtime needs the profile's motion vectors
+	CHECK(Why(p, RowKey::MakoVariant, "flow") == "no_hook" && Why(p, RowKey::MakoVariant, "game") == "no_hook"); // Kyty's runtime needs the profile's guides
 	CHECK(Why(p, RowKey::MakoHudMask, "1") == "no_hook");
 }
 
@@ -876,12 +898,12 @@ void MakoDynamicBlock() {
 	s.framegen      = FrameGen::MakoDynamic;
 	p               = Resolve(c, s, DisplayState {}, MemBudget {});
 	CHECK(p.Row(RowKey::FrameGen).selected == 4 && p.Row(RowKey::FrameGen).options[4].when == When::Apply);
-	CHECK(p.Row(RowKey::MakoRuntime).visible && p.Row(RowKey::MakoHudMask).visible);
+	CHECK(p.Row(RowKey::MakoVariant).visible && p.Row(RowKey::MakoHudMask).visible);
 	CHECK(!p.Row(RowKey::MakoDrawAhead).visible && !p.Row(RowKey::MakoPaceLead).visible);
-	CHECK(!p.Row(RowKey::MakoRuntime).options[1].ok);
+	CHECK(!p.Row(RowKey::MakoVariant).options[2].ok);
 	s.mako_kyty = false;
 	p           = Resolve(c, s, DisplayState {}, MemBudget {});
-	CHECK(!p.Row(RowKey::FrameGen).options[4].ok && p.Row(RowKey::FrameGen).options[4].reason.rfind("needs:", 0) == 0);
+	CHECK(!p.Row(RowKey::FrameGen).options[4].ok && p.Row(RowKey::FrameGen).options[4].reason == "not_with_mako_program");
 	c.fg_guides = false;
 	s.mako_kyty = true;
 	p           = Resolve(c, s, DisplayState {}, MemBudget {});
@@ -908,6 +930,28 @@ void UntestedBlock() {
 	CHECK(O(p, RowKey::Upscaler, "hlx_fsr4").note.empty());
 }
 
+// KYTY_MAKO_FG_VARIANT, and the two older switches without it (graphics/presentation/window/makoVariant.h).
+static void test_mako_variant() {
+	namespace MV = Libs::Graphics::MakoVariant;
+	using K      = MV::Kind;
+	CHECK(MV::From(nullptr, nullptr, nullptr, false) == K::Flow); // nothing set: Kyty on FSR 3 optical flow
+	CHECK(MV::From("game", nullptr, nullptr, false) == K::Game && MV::From("program", nullptr, nullptr, false) == K::Program);
+	CHECK(MV::From("flow", "host", "game", true) == K::Flow); // the variant wins over the older switches
+	CHECK(MV::From(nullptr, "host", nullptr, false) == K::Program && MV::From("", "kyty", "game", true) == K::Game);
+	CHECK(MV::From(nullptr, nullptr, nullptr, true) == K::Program); // KYTY_MAKO_FG_HOST alone: the program, as before
+	CHECK(MV::From(nullptr, "kyty", nullptr, true) == K::Flow && MV::From(nullptr, nullptr, "flow", false) == K::Flow);
+	CHECK(std::strcmp(MV::Value(K::Program), "program") == 0 && std::strcmp(MV::Value(K::Flow), "flow") == 0);
+	// What runs now: a change counts the epoch up once (the presenter then makes a new generator), no change does not
+	const K        now = MV::Current();
+	const uint32_t e0  = MV::Epoch().load();
+	MV::SetCurrent(now);
+	CHECK(MV::Epoch().load() == e0);
+	MV::SetCurrent(now == K::Game ? K::Flow : K::Game);
+	CHECK(MV::Epoch().load() == e0 + 1 && MV::Current() != now);
+	MV::SetCurrent(now);
+	CHECK(MV::Epoch().load() == e0 + 2 && MV::Current() == now);
+}
+
 // The Graphics tab's MAKO FG model row reads kytyps5_mako.py's status file (graphics/presentation/makoModel.h).
 void MakoStatusLines() {
 	namespace MM = Libs::Graphics::MakoModel;
@@ -924,6 +968,9 @@ void MakoStatusLines() {
 	CHECK(s.job == MM::Job::Failed && s.text == "cancelled: nothing changed");
 	CHECK(MM::ParseLine("").job == MM::Job::None && MM::ParseLine("what 1 2").job == MM::Job::None);
 	CHECK(MM::kBytes == 74224 + 914 + 1918);
+	CHECK(MM::kProgramBytes == 23808648 + 61528 + 1348 + 1918 + 914 + 74224 + 53432 + 59752);
+	s = MM::ParseLine("running 12000000 24061764 mako-fg-host");
+	CHECK(s.job == MM::Job::Running && s.file == "mako-fg-host" && MM::Fraction(s) > 0.49f && MM::Fraction(s) < 0.51f);
 }
 
 // G66: which fallbacks get the dialog, and the value their row is set back to.
@@ -973,6 +1020,7 @@ int main() {
 	DisplayHdrBlock();
 	SharpenTargetBlock();
 	SharpenTargetAndHdrBlock();
+	test_mako_variant();
 	if (g_failed != 0) {
 		std::fprintf(stderr, "ImagePipelineTests: %d failed\n", g_failed);
 		return 1;

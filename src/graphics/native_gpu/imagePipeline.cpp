@@ -454,7 +454,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		if (!caps.mako_dynamic) Off(md, "missing:mako_dynamic");
 		if (!caps.mako_package) Off(md, "missing:mako_package");
 		if (!fsr3) Off(md, "no_hook");
-		if (!s.mako_kyty) Off(md, Code("needs", RowKey::MakoRuntime, "kyty"));
+		if (!s.mako_kyty) Off(md, "not_with_mako_program");
 		memory(f3, adds(s.upscaler, s.output, FrameGen::Fsr3, s.source));
 		memory(dyn, adds(s.upscaler, s.output, FrameGen::Fsr3Dynamic, s.source));
 		if (fsr3 && caps.profile_untested && f3.ok) f3.note = "untested"; // (the profile's guides, as the upscalers)
@@ -521,13 +521,27 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
             for (auto& o: r.options) o.when = When::NextStart;
             return r;
 		};
-		auto& rt = row(RowKey::MakoRuntime, s.mako_kyty);
-		if (!(caps.profile && caps.fg_guides)) Off(Opt(rt, RowKey::MakoRuntime, "kyty"), "no_hook");
-		if (pssr && caps.pssr_path && kyty) Off(Opt(rt, RowKey::MakoRuntime, "host"), Code("not_with", RowKey::Source, "pssr"));
-		if (dyn) Off(Opt(rt, RowKey::MakoRuntime, "host"), Code("not_with", RowKey::FrameGen, "mako_dynamic"));
+		// The variant row (makoVariant.h): Kyty's runtime on FSR 3 optical flow or on the title's motion vectors (both need
+		// the profile's guides: depth orders surfaces with either), or MAKO FG's own program where it is on this PC.
+		auto& va    = row(RowKey::MakoVariant, true);
+		va.selected = !s.mako_kyty ? 2 : s.mako_flow ? 0 : 1;
+		if (!(caps.profile && caps.fg_guides)) {
+			Off(Opt(va, RowKey::MakoVariant, "flow"), "no_hook");
+			Off(Opt(va, RowKey::MakoVariant, "game"), "no_hook");
+		}
+		auto& prog = Opt(va, RowKey::MakoVariant, "program");
+		if (pssr && caps.pssr_path && kyty) Off(prog, Code("not_with", RowKey::Source, "pssr"));
+		if (dyn) Off(prog, Code("not_with", RowKey::FrameGen, "mako_dynamic"));
+		if (!caps.mako_program) Off(prog, "missing:mako_program");
+		// During play (the presenter makes a new generator: makoVariant.h). The program shares a semaphore the device asks
+		// for at start only (vulkanWindow.cpp): during play where MAKO FG was chosen at start, else from the next start.
+		va.when                                  = When::Apply;
+		Opt(va, RowKey::MakoVariant, "flow").when = When::Apply;
+		Opt(va, RowKey::MakoVariant, "game").when = When::Apply;
+		prog.when                                = caps.mako_at_start ? When::Apply : When::NextStart;
 		row(RowKey::MakoDrawAhead, s.mako_draw_ahead).visible = mako && !dyn;
 		auto& hud = row(RowKey::MakoHudMask, s.mako_hud_mask);
-		if (!s.mako_kyty) Off(Opt(hud, RowKey::MakoHudMask, "1"), Code("needs", RowKey::MakoRuntime, "kyty"));
+		if (!s.mako_kyty) Off(Opt(hud, RowKey::MakoHudMask, "1"), "not_with_mako_program");
 		if (!caps.hudless) Off(Opt(hud, RowKey::MakoHudMask, "1"), "no_hook");
 		row(RowKey::MakoPaceLead, s.mako_pace_lead).visible = mako && !dyn;
 	}

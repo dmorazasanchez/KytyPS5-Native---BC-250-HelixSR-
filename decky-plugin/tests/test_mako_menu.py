@@ -97,6 +97,8 @@ class KytyRepeatsTheConstants(unittest.TestCase):
         self.assertIn('kVersion = "%s"' % mako.VERSION, h)
         self.assertIn('kSource  = "%s"' % mako.REPO.replace("https://", ""), h)
         self.assertEqual(int(re.search(r"kBytes\s*=\s*(\d+)", h).group(1)), mako.total_size())
+        self.assertIn('kProgramVersion = "%s"' % mako.PROGRAM_VERSION, h)
+        self.assertEqual(int(re.search(r"kProgramBytes\s*=\s*(\d+)", h).group(1)), mako.total_size(mako.PROGRAM_FILES))
 
 
 if __name__ == "__main__":

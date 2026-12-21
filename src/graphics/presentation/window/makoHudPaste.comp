@@ -16,7 +16,7 @@ layout(binding = 0, rgb10_a2) uniform image2D u_out;
 layout(binding = 0, rgba8) uniform image2D u_out;
 #endif
 layout(binding = 1) uniform sampler2D u_real;     // the newest real frame (with its HUD)
-layout(binding = 2) uniform sampler2D u_hudless;  // its HUD-less frame (history image B)
+layout(binding = 2) uniform sampler2D u_hudless;  // that frame's own HUD-less frame (a history image)
 
 layout(push_constant) uniform Pc {
 	ivec2 size;

@@ -180,7 +180,9 @@ uint64_t StallStampAddr(uint64_t id, unsigned which);
 // the flip that shows that frame.
 // Fsr3: one generated frame per real one, the title at half the refresh rate. Fsr3Dynamic: frames generated only for
 // the vblanks the title misses (60 real frames: none; 45: 15; 30: one per real frame; 20: two).
-enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, Count };
+enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Mako = 3, MakoDynamic = 4, Count };
+// MAKO FG, 2x or at the dynamic cadence (KYTY_FRAMEGEN=mako | mako_dynamic; which MAKO runs: makoVariant.h).
+constexpr bool IsMako(FrameGenMode m) { return m == FrameGenMode::Mako || m == FrameGenMode::MakoDynamic; }
 // The title may run two frames ahead of the flip that shows one (with HLX's gate, further), and dynamic mode holds a
 // set from its flip until the generator has read it: 4 recycled a set still waiting for its flip every other frame.
 constexpr int kFgSets = 6;
@@ -271,6 +273,9 @@ bool FgPssrHudlessCopy(uint64_t display, uint32_t w, uint32_t h, std::vector<uin
 void PssrHudlessComplete(uint64_t id, bool reached);
 // Duplicate the DMA-BUF for a set held by FgTake. The caller owns the returned fd.
 int FgBufferFd(const FgFrame& frame, uint64_t* size);
+// The current guide buffer whatever set is held (MAKO FG's runtime imports it once per buffer): a dup'd DMA-BUF fd and
+// its size and generation (a new buffer after a re-init or a quality change), -1 while frame generation has none.
+int FgBufferFd(uint64_t* size, uint64_t* generation);
 // Presenter, at a flip: the set of boundary `want` (the boundary that flip follows, FgFlipBoundary), held until
 // FgRelease; older ones are dropped. `want` 0 (unknown): the newest complete set newer than `after`.
 bool FgTake(uint64_t after, FgFrame* out, uint64_t want = 0);
