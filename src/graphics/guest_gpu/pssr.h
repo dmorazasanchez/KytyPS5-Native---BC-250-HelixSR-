@@ -47,7 +47,7 @@ static_assert(sizeof(Request) == 208);
 // body is long enough and its magic and size match (ParsePacket), so a version 1 packet stays valid everywhere.
 //
 // The names follow libPsml.cpp's parameter structs. The offsets are what both of this tree's sources agree on (those
-// structs' static asserts and tools/upscaler-scan's PSML_ABIS catalogue, checked against the stores in GTA VI's and
+// structs' static asserts and tools/upscaler-scan's PSML_ABIS catalogue, checked against the stores in PPSA38500's and
 // other titles' executables); what previous_depth, particle_mask/particle_bits, encoding, depth_range, motion_gamma,
 // sharpness and color_space MEAN is not established by any vendor source available here. They are carried for
 // diagnostics and for a later backend that can prove them; nothing forwards them to an upscaler today.

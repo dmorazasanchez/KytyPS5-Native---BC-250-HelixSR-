@@ -1,6 +1,6 @@
 // Post-processing on a game's Graphics tab: Kyty's post-processing for that game (the in-game Home menu's Graphics
 // page, Post-processing), kept as
-// KYTY_POSTFX_* lines in the game's menu file. The wrapper passes them at the start; the game's env file wins. A
+// KYTY_POSTFX_* lines in the game's menu file. The wrapper passes them at the start; a value the game's env file pins (KYTYPS5_PIN) wins. A
 // neutral value is the stage off and leaves no line. Changed live only in the Home menu; from here at the next start.
 import { DialogButton, DialogControlsSection, DialogControlsSectionHeader, DropdownItem, Field } from "@decky/ui";
 import { Dispatch, SetStateAction } from "react";

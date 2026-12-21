@@ -605,7 +605,17 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 			return KERNEL_ERROR_ENOTDIR;
 		}
 
-		EXIT_NOT_IMPLEMENTED(rw_mode != Common::File::Mode::Read);
+		// A directory opened for writing is EISDIR on the PS5 (FreeBSD open(2)), not a reason to stop. GT7
+		// saving a livery creates /download0/APP_DATA/style/<id>, opens that path O_WRONLY|O_CREAT|O_TRUNC,
+		// takes the error and writes the livery files into the folder.
+		if (rw_mode != Common::File::Mode::Read) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				std::fprintf(stderr, "kernel: open of directory %s for writing (flags 0x%x): EISDIR\n", path, flags);
+			}
+			g_files->DeleteDescriptor(descriptor);
+			return KERNEL_ERROR_EISDIR;
+		}
 
 		const auto entries = Common::File::GetDirEntries(file->real_name);
 		file->dirents      = PackDirents(entries);

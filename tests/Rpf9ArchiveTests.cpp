@@ -1,4 +1,4 @@
-// Tests for loader/rpf9Archive (GTA VI RPF9 table decryption and plain rebuild). No game data: the white-box tables
+// Tests for loader/rpf9Archive (PPSA38500 RPF9 table decryption and plain rebuild). No game data: the white-box tables
 // are built here from a standard AES-256 key (the equivalent inverse cipher in table form, the shape the game's
 // tables have), checked against the FIPS-197 and SP 800-38A known answers, then used on a synthetic archive.
 #include "loader/rpf9Archive.h"

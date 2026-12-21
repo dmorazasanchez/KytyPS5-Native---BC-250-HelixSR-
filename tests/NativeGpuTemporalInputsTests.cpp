@@ -1,4 +1,4 @@
-// GTA VI's TAA-route inputs under KYTY_GTA_TEMPORAL (upscaler/temporalInputs.h): creation flags for the display-referred
+// PPSA38500's TAA-route inputs under KYTY_PPSA38500_TEMPORAL (upscaler/temporalInputs.h): creation flags for the display-referred
 // scene, the image checks, the R8 reactive mask, the live camera planes from the projection matrix, and history restarts.
 // Pure, so it runs everywhere. Cases and the captured projection values follow dmorazasanchez's tests for the same
 // checks (68c0ce0f5, a195117ee, tests/NativeGpuPssrBridgeTests.cpp in his fork).
@@ -35,7 +35,7 @@ Texture Tex(uint32_t w, uint32_t h, uint32_t format, uint64_t address, uint32_t 
 }
 
 void TestFlags() {
-	Check(T::DisplayFlags(0x79, true) == 0x158, "GTA VI calibrated flags, FSR 4: 0x158");
+	Check(T::DisplayFlags(0x79, true) == 0x158, "PPSA38500 calibrated flags, FSR 4: 0x158");
 	Check(T::DisplayFlags(0x79, false) == 0x58, "other backends: 0x58, as without the switch");
 	Check(T::DisplayFlags(0x179, false) == 0x58, "no perceptual flag for other backends");
 }
@@ -50,49 +50,49 @@ void TestOffsets() {
 void TestViews() {
 	const Texture c = Tex(2560, 1440, kRgba16f, 0x200000000ull), d = Tex(2560, 1440, kR32f, 0x300000000ull),
 	              m = Tex(2560, 1440, kRg16f, 0x400000000ull), o = Tex(2560, 1440, kRgba16f, 0x100000000ull);
-	Check(T::GtaViews(c, d, m, o, 2560, 1440), "native TAA views");
-	Check(!T::GtaViews(c, d, m, o, 1920, 1080), "render size is the images' size");
-	Check(!T::GtaViews(c, d, m, Tex(3840, 2160, kRgba16f, 0x100000000ull), 2560, 1440), "output at the render size");
-	Check(!T::GtaViews(c, d, m, Tex(2560, 1440, kRgba8, 0x100000000ull), 2560, 1440), "output format");
-	Check(!T::GtaViews(c, d, Tex(2560, 1440, kRg16f, 0x100000000ull), o, 2560, 1440), "motion aliases output");
+	Check(T::Ppsa38500Views(c, d, m, o, 2560, 1440), "native TAA views");
+	Check(!T::Ppsa38500Views(c, d, m, o, 1920, 1080), "render size is the images' size");
+	Check(!T::Ppsa38500Views(c, d, m, Tex(3840, 2160, kRgba16f, 0x100000000ull), 2560, 1440), "output at the render size");
+	Check(!T::Ppsa38500Views(c, d, m, Tex(2560, 1440, kRgba8, 0x100000000ull), 2560, 1440), "output format");
+	Check(!T::Ppsa38500Views(c, d, Tex(2560, 1440, kRg16f, 0x100000000ull), o, 2560, 1440), "motion aliases output");
 	Texture m2 = m;
 	m2.fields[3] ^= 8u;
-	Check(!T::GtaViews(c, d, m2, o, 2560, 1440), "motion swizzle");
-	Check(T::GtaViews(Tex(2944, 1656, kRgba16f, 0x200000000ull), Tex(2944, 1656, kR32f, 0x300000000ull),
+	Check(!T::Ppsa38500Views(c, d, m2, o, 2560, 1440), "motion swizzle");
+	Check(T::Ppsa38500Views(Tex(2944, 1656, kRgba16f, 0x200000000ull), Tex(2944, 1656, kR32f, 0x300000000ull),
 	                  Tex(2944, 1656, kRg16f, 0x400000000ull), Tex(2944, 1656, kRgba16f, 0x100000000ull), 2944, 1656),
 	      "ultra_quality's 2944x1656");
-	Check(!T::GtaViews(Tex(4096, 2304, kRgba16f, 0x200000000ull), Tex(4096, 2304, kR32f, 0x300000000ull),
+	Check(!T::Ppsa38500Views(Tex(4096, 2304, kRgba16f, 0x200000000ull), Tex(4096, 2304, kR32f, 0x300000000ull),
 	                   Tex(4096, 2304, kRg16f, 0x400000000ull), Tex(4096, 2304, kRgba16f, 0x100000000ull), 4096, 2304),
 	      "above the 4K output");
 
 	const Texture mask = Tex(2560, 1440, kR8, 0x500000000ull);
-	Check(T::GtaMaskView(mask, c, d, m, o, 2560, 1440), "R8 reactive mask");
-	Check(!T::GtaMaskView(Tex(2560, 1440, kRgba8, 0x500000000ull), c, d, m, o, 2560, 1440), "mask must be R8");
-	Check(!T::GtaMaskView(Tex(1920, 1080, kR8, 0x500000000ull), c, d, m, o, 2560, 1440), "mask at the render size");
-	Check(!T::GtaMaskView(Tex(2560, 1440, kR8, 0x200000000ull), c, d, m, o, 2560, 1440), "mask must not alias colour");
-	Check(!T::GtaMaskView(Tex(2560, 1440, kR8, 0x100000000ull), c, d, m, o, 2560, 1440), "mask must not alias output");
+	Check(T::Ppsa38500MaskView(mask, c, d, m, o, 2560, 1440), "R8 reactive mask");
+	Check(!T::Ppsa38500MaskView(Tex(2560, 1440, kRgba8, 0x500000000ull), c, d, m, o, 2560, 1440), "mask must be R8");
+	Check(!T::Ppsa38500MaskView(Tex(1920, 1080, kR8, 0x500000000ull), c, d, m, o, 2560, 1440), "mask at the render size");
+	Check(!T::Ppsa38500MaskView(Tex(2560, 1440, kR8, 0x200000000ull), c, d, m, o, 2560, 1440), "mask must not alias colour");
+	Check(!T::Ppsa38500MaskView(Tex(2560, 1440, kR8, 0x100000000ull), c, d, m, o, 2560, 1440), "mask must not alias output");
 	Texture bad = mask;
 	bad.fields[3] ^= 1u;
-	Check(!T::GtaMaskView(bad, c, d, m, o, 2560, 1440), "mask read from R");
-	Check(!T::GtaMaskView(Texture {}, c, d, m, o, 2560, 1440), "no mask");
+	Check(!T::Ppsa38500MaskView(bad, c, d, m, o, 2560, 1440), "mask read from R");
+	Check(!T::Ppsa38500MaskView(Texture {}, c, d, m, o, 2560, 1440), "no mask");
 }
 
 void TestCamera() {
-	// Captured from GTA VI's TAA block [2, 656, 0] dwords 16..31 (David, a195117ee).
-	float gta[16] {};
-	gta[0]  = 3.515013f;     // cot(fovY/2) / (16/9)
-	gta[5]  = 6.248912f;     // cot(fovY/2)
-	gta[8]  = 0.0001953125f; // jitter X
-	gta[9]  = 0.0002400548f; // jitter Y
-	gta[10] = 1.500023e-05f; // near / (far - near)
-	gta[11] = -1.0f;
-	gta[14] = 0.1500023f;    // near * far / (far - near)
+	// Captured from PPSA38500's TAA block [2, 656, 0] dwords 16..31 (David, a195117ee).
+	float proj[16] {};
+	proj[0]  = 3.515013f;     // cot(fovY/2) / (16/9)
+	proj[5]  = 6.248912f;     // cot(fovY/2)
+	proj[8]  = 0.0001953125f; // jitter X
+	proj[9]  = 0.0002400548f; // jitter Y
+	proj[10] = 1.500023e-05f; // near / (far - near)
+	proj[11] = -1.0f;
+	proj[14] = 0.1500023f;    // near * far / (far - near)
 	T::CameraPlanes cam {};
-	Check(T::ExtractReversedZCamera(gta, 1920, 1080, &cam), "live GTA VI projection");
+	Check(T::ExtractReversedZCamera(proj, 1920, 1080, &cam), "live PPSA38500 projection");
 	Check(!cam.infinite && std::fabs(cam.near_plane - 0.15f) < 1e-4f, "0.15 m near plane");
 	Check(std::fabs(cam.far_plane - 10000.0f) < 1.0f, "10000 m far plane");
 	Check(std::fabs(cam.fov_y - 2.0f * std::atan(1.0f / 6.248912f)) < 1e-5f, "vertical FOV");
-	Check(T::ExtractReversedZCamera(gta, 2560, 1440, &cam), "same aspect at 1440p");
+	Check(T::ExtractReversedZCamera(proj, 2560, 1440, &cam), "same aspect at 1440p");
 
 	float n = 0, f = 0, v = 0;
 	T::ApplyCameraPlanes(cam, T::kInverted | T::kInfinite | T::kDynamic | T::kPerceptual, &n, &f, &v);
@@ -112,7 +112,7 @@ void TestCamera() {
 
 	auto bad = [&](unsigned i, float value) {
 		float p[16];
-		std::memcpy(p, gta, sizeof(p));
+		std::memcpy(p, proj, sizeof(p));
 		p[i] = value;
 		T::CameraPlanes out {};
 		return !T::ExtractReversedZCamera(p, 1920, 1080, &out);

@@ -52,7 +52,7 @@ bool Shown(const Plan& p, RowKey k) {
 }
 
 // ---- the titles of the design's capability matrix, as Kyty finds them at start ----
-TitleCaps Gta() {
+TitleCaps Ppsa38500() {
 	TitleCaps c;
 	c.title_id        = "PPSA38500";
 	c.backend         = Backend::Live;
@@ -200,8 +200,8 @@ void CatalogMatchesJson() {
 	CHECK(Eq(OptionLabel(RowKey::Despeckle, 2), "Specks and glints"));
 }
 
-void GtaBlock() {
-	const TitleCaps c = Gta();
+void Ppsa38500Block() {
+	const TitleCaps c = Ppsa38500();
 	CHECK(c.pssr_path); // pssrUnlock.h knows this executable
 	ImageSettings s;
 	s.render   = {RR::Kind::Scale, 75};
@@ -221,13 +221,14 @@ void GtaBlock() {
 	CHECK(Ok(p, RowKey::Output, "1800") && Ok(p, RowKey::Output, "1440"));
 	CHECK(Why(p, RowKey::Output, "1080") == "needs:upscaler=game");
 	CHECK(ReasonText(Why(p, RowKey::Output, "1080")) == "Needs Upscaler Game's own");
-	// PSSR chosen: the output sizes greyed naming the source row; the game's upscaler too; render next start. FSR 3 FG
+	// PSSR chosen: the game's upscaler greyed naming the source row; render next start; the route takes 1800 / 1440
+	// (2026-12-20: HLX's output at that size, stretched into the title's output). FSR 3 FG
 	// (fixed 2x) goes with it since 574b4c013 (pssr-fsr3fg).
 	s.source = Source::Pssr;
 	p        = R(c, s);
 	CHECK(Ok(p, RowKey::FrameGen, "fsr3"));
 	CHECK(ReasonText("not_with:source=pssr") == "Not with Image source PSSR (as on PS5 Pro)");
-	CHECK(Why(p, RowKey::Output, "1440") == "not_with:source=pssr");
+	CHECK(Ok(p, RowKey::Output, "1440") && Ok(p, RowKey::Output, "1800"));
 	CHECK(Why(p, RowKey::Upscaler, "game") == "not_with:source=pssr");
 	CHECK(Ok(p, RowKey::FrameGen, "off"));
 	CHECK(p.Row(RowKey::Render).when == When::NextStart); // pssrUnlockInstall.h: the scale is written before guest entry
@@ -267,7 +268,11 @@ void GtaBlock() {
 	s.framegen = FrameGen::Off;
 	s.output   = 1440;
 	p          = R(c, s);
-	CHECK(Why(p, RowKey::Source, "pssr") == "needs:output=game");
+	CHECK(Ok(p, RowKey::Source, "pssr")); // (Upscale to 1440p: the route's HLX output)
+	s.output = 1080;
+	CHECK(Why(R(c, s), RowKey::Source, "pssr") == "needs:output=game"); // (the game's own upscaler at 1080p)
+	s.output = 1440;
+	p        = R(c, s);
 	CHECK(p.output_h == 1440);
 	// The game's upscaler: no Image source (makes no sense), no despeckle; 1080 output ok; 1800/1440 greyed.
 	s        = ImageSettings {};
@@ -429,7 +434,7 @@ void MemoryBlock() {
 	CHECK(UpscalerMiB(Upscaler::Dlss, 2160, 1440, true) == 545);     // render above the output: the output's row
 	CHECK(UpscalerMiB(Upscaler::Game, 1080, 2160, true) == -1);
 	// A known budget greys what does not fit, with the MiB over it; unknown budgets never do.
-	const TitleCaps c = Gta();
+	const TitleCaps c = Ppsa38500();
 	ImageSettings   s;
 	s.render_h = 1080;
 	s.fit      = true;
@@ -490,18 +495,18 @@ std::string Get(const MenuLines& l, const char* key) {
 }
 
 void MigrationBlock() {
-	// The GTA VI menu file of 2026-12-18: the render size is set, so the preset only goes; CAS 50 with the game's
+	// The PPSA38500 menu file of 2026-12-18: the render size is set, so the preset only goes; CAS 50 with the game's
 	// upscaler becomes Sharpening 5.
-	MenuLines gta = {{"KYTY_UPSCALER", "game"},          {"KYTY_FRAMEGEN", "off"},        {"KYTY_FLIP_RATE", "0"},
+	MenuLines menu = {{"KYTY_UPSCALER", "game"},          {"KYTY_FRAMEGEN", "off"},        {"KYTY_FLIP_RATE", "0"},
 	                 {"KYTY_UPSCALE_PRESET", "quality"}, {"KYTY_HLX_BACKEND", "d3d12"},   {"KYTY_RENDER_RESOLUTION", "scale:50"},
 	                 {"KYTY_POSTFX_SHARPEN", "50"}};
-	CHECK(MigrateMenu(&gta, 1440));
-	CHECK(Get(gta, "KYTY_RENDER_RESOLUTION") == "scale:50");
-	CHECK(Get(gta, "KYTY_SHARPEN") == "5");
-	CHECK(Get(gta, "KYTY_UPSCALE_PRESET") == "<none>" && Get(gta, "KYTY_POSTFX_SHARPEN") == "<none>");
-	CHECK(Get(gta, "KYTY_UPSCALER") == "game" && Get(gta, "KYTY_FLIP_RATE") == "0" && Get(gta, "KYTY_HLX_BACKEND") == "d3d12");
-	CHECK(gta.size() == 6);
-	CHECK(!MigrateMenu(&gta, 1440)); // once
+	CHECK(MigrateMenu(&menu, 1440));
+	CHECK(Get(menu, "KYTY_RENDER_RESOLUTION") == "scale:50");
+	CHECK(Get(menu, "KYTY_SHARPEN") == "5");
+	CHECK(Get(menu, "KYTY_UPSCALE_PRESET") == "<none>" && Get(menu, "KYTY_POSTFX_SHARPEN") == "<none>");
+	CHECK(Get(menu, "KYTY_UPSCALER") == "game" && Get(menu, "KYTY_FLIP_RATE") == "0" && Get(menu, "KYTY_HLX_BACKEND") == "d3d12");
+	CHECK(menu.size() == 6);
+	CHECK(!MigrateMenu(&menu, 1440)); // once
 	// Both sharpenings with a Kyty upscaler: the upscaler's.
 	MenuLines both = {{"KYTY_UPSCALER", "fsr3"}, {"KYTY_UPSCALER_SHARPNESS", "0.3"}, {"KYTY_POSTFX_SHARPEN", "80"}};
 	CHECK(MigrateMenu(&both, 1440) && Get(both, "KYTY_SHARPEN") == "3" && Get(both, "KYTY_UPSCALER_SHARPNESS") == "<none>");
@@ -577,7 +582,7 @@ void SharpenTargetAndHdrBlock() {
 	CHECK(std::string(SharpenTarget(0, false)) == "off");
 	CHECK(std::string(SharpenTarget(5, true)) == "upscaler");
 	CHECK(std::string(SharpenTarget(5, false)) == "cas");
-	// The user's GTA VI file after migration: KYTY_SHARPEN=5 with the game's own upscaler goes to CAS 50.
+	// The user's PPSA38500 file after migration: KYTY_SHARPEN=5 with the game's own upscaler goes to CAS 50.
 	CHECK(StartSharpen("5", "game", nullptr, nullptr) == 5 && std::string(SharpenTarget(5, false)) == "cas");
 	TitleCaps c;
 	c.title_id = "PPSA38500";
@@ -741,6 +746,30 @@ void FallbackBlock() {
 	CHECK(pl.find("\xc2\xb7 PSSR") == std::string::npos && pl.find("asked PSSR (as on PS5 Pro), running Standard: an output size is set") != std::string::npos);
 }
 
+// A title with a PSSR route and no upscaler profile (PPSA07631 01.005.002, 2026-12-20): Kyty's upscalers run only on the
+// route, so the Upscaler row shows, a Kyty upscaler means Image source PSSR (Standard greyed), the sizes of Upscale to
+// run on the route, all from the next start.
+void PssrOnlyTitle() {
+	using namespace ImagePipeline;
+	TitleCaps c;
+	c.title_id     = "PPSA07631";
+	c.profile      = false;
+	c.pssr_path    = Loader::PssrUnlock::Find("PPSA07631", "01.005.002") != nullptr;
+	c.outputs_kyty = {1800, 1440}; // (the run script's KYTY_MENU_OUTPUT_HLX for a title with a route)
+	CHECK(c.pssr_path);
+	ImageSettings s;
+	Plan p = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::Upscaler).visible && p.Row(RowKey::Upscaler).when == When::NextStart);
+	CHECK(!p.Row(RowKey::Source).visible); // (the game's own upscaler: no source to choose)
+	s.upscaler = Upscaler::Fsr4Lite;
+	p          = Resolve(c, s, DisplayState {}, MemBudget {});
+	CHECK(p.Row(RowKey::Source).visible && p.Row(RowKey::Source).selected == 1);
+	CHECK(Why(p, RowKey::Source, "standard") == "no_hook" && Ok(p, RowKey::Source, "pssr"));
+	CHECK(Why(p, RowKey::Upscaler, "game") == "not_with:source=pssr");
+	CHECK(Ok(p, RowKey::Output, "1440") && p.source_mib == Catalog::kPssrMiB);
+	CHECK(StatusLine(p, c, s, DisplayState {}).find("\xc2\xb7 PSSR") != std::string::npos);
+}
+
 // G47 commit 3: what the start cannot run is greyed beforehand with its reason (A1, A2, B8, B9).
 void GreyBeforehandBlock() {
 	using namespace ImagePipeline;
@@ -785,7 +814,7 @@ void GreyBeforehandBlock() {
 	t.backend  = Backend::Table;
 	t.output_h = 1080;
 	p          = Resolve(t, ImageSettings {}, DisplayState {}, MemBudget {});
-	CHECK(!p.Row(RowKey::Render).options[1].ok && ReasonText(p.Row(RowKey::Render).options[1].reason) == "Needs Output 4K (PS5)");
+	CHECK(!p.Row(RowKey::Render).options[1].ok && ReasonText(p.Row(RowKey::Render).options[1].reason) == "Needs Upscale to 4K (as on PS5)");
 	CHECK(!p.Row(RowKey::Render).options[2].ok && p.Row(RowKey::Render).options[0].ok);
 	t.output_h = 2160;
 	p          = Resolve(t, ImageSettings {}, DisplayState {}, MemBudget {});
@@ -905,7 +934,7 @@ void FallbackRevert() {
 	      FallbackRow("present_mode") == RowKey::Count && FallbackRow("hlx_backend") == RowKey::HlxBackend);
 	using V = std::pair<bool, std::string>;
 	CHECK(FallbackRunningValue(fb("source", "Standard")) == V(true, "standard"));
-	CHECK(FallbackRunningValue(fb("output", "4K (PS5)")) == V(true, ""));
+	CHECK(FallbackRunningValue(fb("output", "4K (as on PS5)")) == V(true, ""));
 	CHECK(FallbackRunningValue(fb("hlx_backend", "D3D12")) == V(true, "d3d12"));
 	CHECK(FallbackRunningValue(fb("framegen", "Off")) == V(true, "off"));
 	CHECK(FallbackRunningValue(fb("framegen_cadence", "FSR 3.1.4 FG (dynamic)")) == V(true, "fsr3_dynamic"));
@@ -919,8 +948,9 @@ int main() {
 	CatalogMatchesJson();
 	DynamicFgBlock();
 	MakoDynamicBlock();
+	PssrOnlyTitle();
 	GreyBeforehandBlock();
-	GtaBlock();
+	Ppsa38500Block();
 	DesBlock();
 	YoteiBlock();
 	WolverineBlock();

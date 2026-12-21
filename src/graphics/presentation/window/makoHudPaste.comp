@@ -1,0 +1,50 @@
+#version 450
+// Kyty's own MAKO FG runtime (makoRuntime.cpp): the HUD back on the generated frame. MAKO FG interpolated the title's
+// HUD-less frames (makoHudless.comp); the HUD is where the newest real frame differs from its HUD-less frame. Per
+// pixel, d = the largest per-channel difference in the 3x3 neighbourhood (anti-aliased edges included), w =
+// smoothstep(lo, hi, d), and the pixel becomes mix(generated, real, w): the HUD of the newest real frame, unmoved
+// (a see-through HUD panel shows that frame's scene through it). Kyty's code, GPL-2.
+//
+// Two variants of the output's storage format (it is read and written):
+//   glslangValidator -V --target-env vulkan1.2 --vn kMakoHudPasteSdrSpv -o makoHudPasteSdr.spv.h makoHudPaste.comp
+//   glslangValidator -V --target-env vulkan1.2 -DHDR10 --vn kMakoHudPasteHdrSpv -o makoHudPasteHdr.spv.h makoHudPaste.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef HDR10
+layout(binding = 0, rgb10_a2) uniform image2D u_out;
+#else
+layout(binding = 0, rgba8) uniform image2D u_out;
+#endif
+layout(binding = 1) uniform sampler2D u_real;     // the newest real frame (with its HUD)
+layout(binding = 2) uniform sampler2D u_hudless;  // its HUD-less frame (history image B)
+
+layout(push_constant) uniform Pc {
+	ivec2 size;
+	float lo;
+	float hi;
+} pc;
+
+float Diff(ivec2 q) {
+	q = clamp(q, ivec2(0), pc.size - 1);
+	const vec3 d = abs(texelFetch(u_real, q, 0).rgb - texelFetch(u_hudless, q, 0).rgb);
+	return max(d.r, max(d.g, d.b));
+}
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= pc.size.x || p.y >= pc.size.y) {
+		return;
+	}
+	float d = 0.0;
+	for (int dy = -1; dy <= 1; dy++) {
+		for (int dx = -1; dx <= 1; dx++) {
+			d = max(d, Diff(p + ivec2(dx, dy)));
+		}
+	}
+	const float w = smoothstep(pc.lo, pc.hi, d);
+	if (w <= 0.0) {
+		return;
+	}
+	const vec4 g = imageLoad(u_out, p);
+	imageStore(u_out, p, mix(g, texelFetch(u_real, p, 0), w));
+}

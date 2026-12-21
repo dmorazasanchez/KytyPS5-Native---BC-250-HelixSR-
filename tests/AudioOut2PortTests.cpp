@@ -38,6 +38,8 @@ bool                              g_block_outputs = false;
 std::vector<int>                  g_blocked_output;
 std::atomic_uint64_t              g_process_time {0};
 std::atomic_bool                  g_process_time_frozen {false};
+int                                             g_host_channels = 2; // DetectedOutputChannels
+std::vector<Libs::Audio::AudioInternal::Format> g_open_formats;
 // Run the binary once without and once with KYTY_AUDIO2_PUSH_WAIT_SLOT=1.
 const bool g_push_wait_slot = [] {
 	const char* v = std::getenv("KYTY_AUDIO2_PUSH_WAIT_SLOT");
@@ -999,13 +1001,123 @@ void TestBlockedPushOnlyHoldsItsContext() {
 	AudioOut2::AudioOut2ContextDestroy(other);
 }
 
+// On a 5.1/7.1 host the object mix has 8 channels (FL FR C LFE BL BR SL SR) and a first-order
+// ambisonics field is decoded to the speakers (in-phase, k = 1 / sqrt(10.5)); before, W and Y were
+// folded to front left/right and everything else was dropped.
+void TestObjectAmbisonicsOnSurroundHost() {
+	using Libs::Audio::AudioInternal::Format;
+	g_host_channels = 8;
+	{
+		std::lock_guard lock(g_device_mutex);
+		g_open_formats.clear();
+	}
+	const auto context = CreateContext(1, 2);
+	{
+		std::lock_guard lock(g_device_mutex);
+		Check(g_open_formats.size() == 1 && g_open_formats[0] == Format::Float8ChStd,
+		      "surround host did not get an 8-channel object mix");
+	}
+	auto param        = MakeParam(0x100);
+	param.port_type   = 0x100;
+	const auto object = CreatePort(context, param);
+	const auto other  = CreatePort(context, param);
+
+	const float        k   = static_cast<float>(1.0 / std::sqrt(10.5));
+	const float        c30 = std::cos(30.0f * 3.14159265f / 180.0f), s30 = 0.5f;
+	const float        c135 = -0.70710678f, s135 = 0.70710678f;
+	const float        gain = 0.5f;
+	std::vector<float> pcm(512, 0.5f);
+	constexpr auto     output_bytes = 512 * 8 * sizeof(float);
+	auto               play         = [&](AudioOut2::AudioOut2PortHandle port, uint32_t channel) {
+		const Pcm       input {pcm.data()};
+		const Attribute attributes[] {{0, 0, &input, sizeof(input)},
+		                              {1, 0, &gain, sizeof(gain)},
+		                              {8, 0, &channel, sizeof(channel)}};
+		Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(attributes), 3) == OK,
+		      "object attributes could not be set");
+	};
+	struct Case {
+		uint32_t channel;
+		float    speakers[8];
+	};
+	const float w = 0.25f * k;
+	const Case  cases[] {
+	    {64, {w, w, w, 0, w, w, w, w}}, // W
+	    {0,
+		 {w * 1.41421356f, w * 1.41421356f, w * 1.41421356f, 0, w * 1.41421356f, w * 1.41421356f,
+		  w * 1.41421356f, w * 1.41421356f}},                        // FuMa W
+	    {65, {w * s30, -w * s30, 0, 0, w * s135, -w * s135, w, -w}}, // Y (left)
+	    {2, {w * s30, -w * s30, 0, 0, w * s135, -w * s135, w, -w}},  // FuMa Y
+	    {67, {w * c30, w * c30, w, 0, w * c135, w * c135, 0, 0}},    // X (front)
+	    {1, {w * c30, w * c30, w, 0, w * c135, w * c135, 0, 0}},     // FuMa X
+	    {66, {0, 0, 0, 0, 0, 0, 0, 0}},                              // Z: height
+	    {3, {0, 0, 0, 0, 0, 0, 0, 0}},                               // FuMa Z
+	    {68, {0, 0, 0, 0, 0, 0, 0, 0}},                              // second order
+	    {UINT32_MAX,
+		 {0.25f * 0.70710678f, 0.25f * 0.70710678f, 0, 0, 0, 0, 0, 0}}, // ordinary object
+	};
+	// Each speaker's gain for W, Y and X as the mixer produced them (input 0.5, port gain 0.5).
+	float measured_w[8] {}, measured_y[8] {}, measured_x[8] {};
+	for (const auto& test: cases) {
+		play(object, test.channel);
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+		const auto output = PushPcm(context, output_bytes);
+		Check(output.size() == 1, "object push did not output exactly once");
+		const auto& out = output[0];
+		Check(out.size() == output_bytes, "incorrect PCM size");
+		for (size_t i = 0; i < out.size() / sizeof(float); i++) {
+			float sample;
+			std::memcpy(&sample, out.data() + i * sizeof(float), sizeof(float));
+			Check(std::abs(sample - test.speakers[i % 8]) < 0.00001f,
+			      "ambisonics decoded to the wrong speakers");
+		}
+		float* measured = test.channel == 64   ? measured_w
+		                  : test.channel == 65 ? measured_y
+		                  : test.channel == 67 ? measured_x
+		                                       : nullptr;
+		if (measured != nullptr) {
+			std::memcpy(measured, out.data(), 8 * sizeof(float));
+		}
+	}
+
+	// A source straight ahead (W + X): loudest in the centre, quietest behind, nothing in anti-
+	// phase, and the power of a W-only source on the stereo fold-down averaged over the horizon.
+	play(object, 64);
+	play(other, 67);
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	const auto front = PushPcm(context, output_bytes).at(0);
+	float      g[8];
+	std::memcpy(g, front.data(), sizeof(g));
+	Check(g[2] > g[0] && g[0] == g[1] && g[0] > g[6] && g[6] > g[4] && g[3] == 0.0f,
+	      "a frontal source is not centred on the front speakers");
+	for (const float v: g) {
+		Check(v >= 0.0f, "a frontal source plays in anti-phase on a speaker");
+	}
+	// A source on the horizon at azimuth a is W = 1, X = cos a, Y = sin a.
+	double power = 0;
+	for (int deg = 0; deg < 360; deg++) {
+		const double a = deg * 3.14159265358979 / 180.0;
+		for (int s = 0; s < 8; s++) {
+			const double v =
+			    (measured_w[s] + measured_x[s] * std::cos(a) + measured_y[s] * std::sin(a)) / 0.25;
+			power += v * v / 360.0;
+		}
+	}
+	Check(std::abs(power - 1.0) < 0.001, "decoder power differs from the stereo fold-down's");
+
+	AudioOut2::AudioOut2ContextDestroy(context);
+	Check(LiveDeviceCount() == 0, "object context leaked its output device");
+	g_host_channels = 2;
+}
+
 } // namespace
 
 namespace Libs::Audio::AudioInternal {
 
-int AudioOutOpen(int type, uint32_t /*samples_num*/, uint32_t /*freq*/, Format /*format*/) {
+int AudioOutOpen(int type, uint32_t /*samples_num*/, uint32_t /*freq*/, Format format) {
 	std::unique_lock lock(g_device_mutex);
-	const int        handle = g_next_device++;
+	g_open_formats.push_back(format);
+	const int handle = g_next_device++;
 	g_live_devices.push_back(handle);
 	if (type != 10) {
 		g_device_backed_handles.push_back(handle);
@@ -1066,7 +1178,7 @@ uint32_t AudioOutOutputs(const OutputParam* params, uint32_t num, bool blocking)
 namespace Libs::Audio {
 
 int DetectedOutputChannels(bool) {
-	return 2;
+	return g_host_channels;
 }
 
 } // namespace Libs::Audio
@@ -1104,6 +1216,7 @@ int main() {
 	TestPortGainAndValidation();
 	TestPadPortsFollowTheActivePad();
 	TestObjectGainAndAmbisonics();
+	TestObjectAmbisonicsOnSurroundHost();
 	TestObjectBusRouting();
 	TestBlockedPushOnlyHoldsItsContext();
 	Check(AudioOut2::AudioOut2UserDestroy(g_user_handle) == OK, "test user destroy failed");

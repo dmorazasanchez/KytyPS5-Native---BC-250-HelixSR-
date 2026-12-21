@@ -144,6 +144,7 @@ export const FLAG_TABS: FlagTab[] = [
       {
         title: "Command stream",
         flags: [
+          f("KYTY_NATIVE_PATH", "Run command buffers as written", "On", "The game's command buffers run on the GPU from the game's own memory; only the packets Kyty must change go through the translator (superkeka's native path). Turns on all of its parts. Tried on nine games; a game that hangs or stalls with it on runs with it off"),
           f("KYTY_NATIVE_GPU_TYPED_BASES", "Keep indirect draw bases", "On", "Indirect draws keep the game's bases; off gives superkeka's form"),
           f("KYTY_NATIVE_GPU_TYPED_BASE_ELISION", "Leave out repeated draw bases", "Off", "A base the GPU provably holds already is not set again. Acts only with \"Keep indirect draw bases\" on. Not measured"),
           f("KYTY_NATIVE_GPU_PACK_RESTORE", "Pack restored registers", "Off", "Adjacent restored registers go out in one packet: same values, fewer dwords. Not measured"),
@@ -207,7 +208,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "present_tiled_import",
           },
           {
-            ...f("KYTY_PRESENT_DCC_IMPORT", "DCC import of display buffers", "On, plain copies freed", "Native mode (on by default since 2026-12-17): a compressed (DCC) display buffer is shown straight from the game's buffer and its metadata, and the translator leaves out its copy into a plain buffer. Needs the BC-250 test RADV with the DCC import patch (VK_DRIVER_FILES and RADV_BC250_KYTY_DCC_IMPORT=1 in the env file); with another driver it does nothing and carves nothing. Buffers with 64-byte DCC blocks are read directly; other layouts are decompressed by the driver first (patch 0009). In the title measured: presenter 0.8 -> 0.15 ms a flip, picture identical to the copy, ~80 MiB given back by freeing the plain copies", [
+            ...f("KYTY_PRESENT_DCC_IMPORT", "DCC import of display buffers", "On, plain copies freed", "Native mode (on by default since 2026-12-17): a compressed (DCC) display buffer is shown straight from the game's buffer and its metadata, and the translator leaves out its copy into a plain buffer. Needs the BC-250 repository's Mesa (patches 0008/0009) with RADV_BC250_KYTY_DCC_IMPORT=1, which the launcher sets by default (=0 in the env file turns the driver side off); with another driver it does nothing and carves nothing. Buffers with 64-byte DCC blocks are read directly; other layouts are decompressed by the driver first (patch 0009). In the title measured: presenter 0.8 -> 0.15 ms a flip, picture identical to the copy, ~80 MiB given back by freeing the plain copies", [
               ["0", "Off"],
               ["1", "On, plain copies kept"],
               ["2", "Control: import, copy kept"],
@@ -414,15 +415,15 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "live_render_scale",
           },
           {
-            ...f("KYTY_LIVE_RENDER_SCALE_SYNC", "Live render scale at the frame check", "On", "With the live render scale on: the game's render loop takes a change right before it decides whether to start its next frame, so the game resets with that frame held back, as for its own settings. Off: Kyty sets the game's reset flag from its own thread, as before (the game crashed about one switch in two)"),
+            ...f("KYTY_LIVE_RENDER_SCALE_SYNC", "Live render scale at the frame check", "On", "With the live render scale on: the game's render loop takes a change right before it decides whether to start its next frame, so the game resets with that frame held back, as for its own settings. Off: Kyty sets the game's reset flag from its own thread, as before (PPSA38500 crashed about one switch in two)"),
             needs: "live_render_scale_sync",
           },
           {
-            ...f("KYTY_GTA_TEMPORAL", "TAA-route inputs", "On", "With HLX FSR 4, HLX DLSS or FSR 3.1.4 (Kyty) and a render preset: the upscaler gets the game's own reactive mask (moving leaves and particles without motion vectors), the camera's near/far planes and field of view from the game instead of fixed values, and on the SDR picture FSR 4 is told it is gamma-encoded (0x158). Frames whose inputs fail stricter checks keep the game's TAA. From David's fork. Off: the cleared mask and fixed camera values used before. Version 01.002.001 only; other versions: no effect", [
+            ...f("KYTY_PPSA38500_TEMPORAL", "TAA-route inputs", "On", "With HLX FSR 4, HLX DLSS or FSR 3.1.4 (Kyty) and a render preset: the upscaler gets the game's own reactive mask (moving leaves and particles without motion vectors), the camera's near/far planes and field of view from the game instead of fixed values, and on the SDR picture FSR 4 is told it is gamma-encoded (0x158). Frames whose inputs fail stricter checks keep the game's TAA. From David's fork. Off: the cleared mask and fixed camera values used before. Version 01.002.001 only; other versions: no effect", [
               ["1", "On"],
               ["0", "Off"],
             ]),
-            needs: "gta_temporal",
+            needs: "ppsa38500_temporal",
           },
         ],
       },
@@ -430,7 +431,7 @@ export const FLAG_TABS: FlagTab[] = [
         title: "PSSR (the PS5 Pro upscaler)",
         flags: [
           {
-            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, version 01.002.001 only: the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty)). No Pro mode and no extra memory. The render size comes from the preset (Performance 1080p, Quality 1440p, ...) or the Render resolution row, 720p to 1440p. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). Render resolution changes apply during play while \"PSSR: live render size\" is on (the default). From David's fork", [
+            ...f("KYTY_PSSR_BASE", "PSSR inputs without Pro mode", "Off", "Experimental, on the game versions Kyty knows this path for (another version: the log says so and the game runs as without this row): the game takes its PS5 Pro PSSR path while keeping its PS5 graphics settings, and its own PSSR inputs (colour, depth, motion vectors, jitter) go to the upscaler chosen in the Upscaler row (HLX FSR 4, HLX DLSS, FSR 3.1.4 (Kyty)). No Pro mode and no extra memory. The render size: where the game has its own dynamic resolution, that, within the bounds the Render resolution rows set; otherwise the preset or the Render resolution row. Needs that upscaler at start, frame generation off, FSR 3 (fixed, not dynamic) or MAKO FG with its Kyty runtime and no output size; otherwise the game runs as without this row (the log says why). From David's fork", [
               ["1", "On"],
               ["0", "Off"],
             ]),
@@ -449,7 +450,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "pssr_live",
           },
           {
-            ...f("KYTY_PSSR_BASE_FREE", "PSSR: give back its unused memory", "On", "On by default since 2026-12-18, acts only with \"PSSR inputs without Pro mode\" (version 01.002.001): the game reserves about 310 MiB for the PS5 Pro's PSSR library; Kyty's PSSR does not use it, so that memory goes back to the system (the log's [pssr-base] lines say how much: 272 MiB on a 1080p run). Off: the memory stays taken", [
+            ...f("KYTY_PSSR_BASE_FREE", "PSSR: give back its unused memory", "On", "On by default since 2026-12-18, acts only with \"PSSR inputs without Pro mode\": the game reserves about 310 MiB for the PS5 Pro's PSSR library; Kyty's PSSR does not use it, so that memory goes back to the system (the log's [pssr-base] lines say how much). Off: the memory stays taken", [
               ["0", "Off"],
             ]),
             needs: "pssr_base_free",
@@ -516,7 +517,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_GUIDE_LINES", "MAKO FG motion detail", "720 lines", "MAKO FG builds its motion field from the game's depth and motion vectors, reduced by a whole number to at most this many lines (default 720: a 1080p render gives 960x540). More lines: finer motion edges, more memory and GPU time (1080p render at 1080 lines: about 160 MB more for the guides and the motion field, about 105 MB with the calibration planes trimmed). Not measured yet", [
+            ...f("KYTY_MAKO_FG_GUIDE_LINES", "MAKO FG motion detail", "720 lines", "MAKO FG builds its motion field from the game's depth and motion vectors, reduced by a whole number to at most this many lines (default 720: a 1080p render gives 960x540). More lines: finer motion edges, more memory and GPU time. Measured at 1080 against 720 lines (1080p render, held-out frames during camera pans, n=3 each, one title): generated frames 0.1-0.3 dB closer to the real ones, about 0.3 fps slower, about 100 MiB more for the guides and 74 MB more for the motion field", [
               ["1080", "1080 lines"],
               ["1440", "1440 lines"],
             ]),
@@ -546,7 +547,7 @@ export const FLAG_TABS: FlagTab[] = [
             needs: "mako_fg",
           },
           {
-            ...f("KYTY_MAKO_FG_HUD_MASK", "MAKO FG HUD mask", "On", "With MAKO FG runtime Kyty: finds the HUD by comparing each frame with the title's HUD-less frame, and keeps it in place in the generated frames instead of moving it with the scene (fixed HUD text no longer looks doubled). Needs a title profile with a HUD-less frame. No measurable fps cost, about 0.4 ms GPU per frame (n=3, one title)", [
+            ...f("KYTY_MAKO_FG_HUD_MASK", "MAKO FG HUD mask", "On", "With MAKO FG runtime Kyty: interpolates the title's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene (off: the HUD moves with the scene). Needs a title profile with a HUD-less frame. Not measured yet", [
               ["0", "Off"],
             ]),
             needs: "mako_fg",

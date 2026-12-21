@@ -6,6 +6,7 @@
 
 #include <ctime>
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstring>
 #include <atomic>
@@ -3151,8 +3152,14 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
 
 	std::vector<uint64_t> shaders;
 
-	// Called after each SH write. The base VA needs both the PGM_LO and PGM_HI dwords; they are set
-	// one after another, so resolve the shader whether this write was the LO or the following HI.
+	// Called after each SH write to a PGM_LO or PGM_HI. The base VA needs both dwords, and a title may
+	// set them in separate packets (GT7 entering GT Auto sets a new LO, then a new HI): resolving at the
+	// LO write paired the new LO with the previous shader's HI, a VA nothing is mapped at, and the
+	// shader sweep crashed on it. So a write only marks the stage; the VA is taken at the next draw or
+	// dispatch (resolve_shaders, from collect_refs) and at the end, when the pair is what the GPU uses.
+	// (huntyh, MastaG #67, b81bab908, on the translator; the same pattern in the forwarder.)
+	std::array<uint32_t, 8> pending_pgm {};
+	uint32_t                pending_pgm_count = 0;
 	auto note_shader = [&](uint32_t off) {
 		uint32_t lo_off;
 		if (IsShaderPgmLo(off)) {
@@ -3162,15 +3169,28 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
 		} else {
 			return;
 		}
-		const uint32_t* lo = sh.Find(lo_off);
-		const uint32_t* hi = sh.Find(lo_off + 1);
-		if (lo == nullptr || hi == nullptr) {
-			return;
+		for (uint32_t i = 0; i < pending_pgm_count; i++) {
+			if (pending_pgm[i] == lo_off) {
+				return;
+			}
 		}
-		uint64_t va = (static_cast<uint64_t>(*lo) << 8u) | (static_cast<uint64_t>(*hi) << 40u);
-		if (va != 0 && (shaders.empty() || shaders.back() != va)) {
-			shaders.push_back(va);
+		if (pending_pgm_count < pending_pgm.size()) {
+			pending_pgm[pending_pgm_count++] = lo_off;
 		}
+	};
+	auto resolve_shaders = [&]() {
+		for (uint32_t i = 0; i < pending_pgm_count; i++) {
+			const uint32_t* lo = sh.Find(pending_pgm[i]);
+			const uint32_t* hi = sh.Find(pending_pgm[i] + 1);
+			if (lo == nullptr || hi == nullptr) {
+				continue;
+			}
+			const uint64_t va = (static_cast<uint64_t>(*lo) << 8u) | (static_cast<uint64_t>(*hi) << 40u);
+			if (va != 0 && (shaders.empty() || shaders.back() != va)) {
+				shaders.push_back(va);
+			}
+		}
+		pending_pgm_count = 0;
 	};
 
 	// Guest memory the GPU may touch (Pm4ForwardResult::refs). Collected at every draw and
@@ -3538,6 +3558,7 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
 		}
 	};
 	auto collect_refs = [&]() {
+		resolve_shaders();
 		// VGT_SHADER_STAGES_EN.HS_EN: the title tessellates. The preamble programs its tess factor ring
 		// (SetTessellationRings), which the GE writes, so it must be resident.
 		if (static std::atomic<bool> tess_logged {false};
@@ -7624,6 +7645,7 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
 	}
 
 	r.stats        = stats;
+	resolve_shaders();
 	std::sort(shaders.begin(), shaders.end());
 	shaders.erase(std::unique(shaders.begin(), shaders.end()), shaders.end());
 	r.shader_addrs = std::move(shaders);

@@ -215,6 +215,7 @@ struct AudioOut2ContextState {
 	uint32_t               num_grains          = 512;
 	uint64_t               last_update         = 0;
 	int                    object_audio_handle = 0;
+	uint32_t               object_channels     = 2; // object mix: 2, or 8 (FL FR C LFE BL BR SL SR)
 	uint32_t               max_ports           = 0;
 	// Channel slots precede object slots; each partition has its own creation limit.
 	std::vector<AudioOut2PortStateEntry> ports;
@@ -438,34 +439,101 @@ static bool audioout2_context_has_queueable_device(const AudioOut2ContextState& 
 	return false;
 }
 
-static void audioout2_mix_object(std::vector<float>& mix, uint32_t num_grains,
+// The ACN channel and the factor to SN3D of an object port's ambisonics channel: 64 + n is ACN
+// channel n (SN3D), 0..3 are FuMa W X Y Z (FuMa W is SN3D W / sqrt(2)). False for anything else.
+static bool audioout2_ambisonics_acn(uint32_t ambisonics, int* acn, float* scale) {
+	if (ambisonics >= 64 && ambisonics < 64 + 64) {
+		*acn   = static_cast<int>(ambisonics - 64);
+		*scale = 1.0f;
+		return true;
+	}
+	if (ambisonics < 4) {
+		static constexpr int FUMA_TO_ACN[4] = {0, 3, 1, 2};
+		*acn                                = FUMA_TO_ACN[ambisonics];
+		*scale                              = ambisonics == 0 ? 1.41421356f : 1.0f;
+		return true;
+	}
+	return false;
+}
+
+// Gains of the first-order horizontal channels (W, Y, X) on the 8-channel object mix (FL FR C LFE
+// BL BR SL SR): an in-phase decoder, g = k (W + X cos a + Y sin a) for a speaker at azimuth a
+// (counter-clockwise from the front, as ambisonics measures it), so no speaker plays a sound in
+// anti-phase. A source on the horizon gets 1.5 k^2 of power per speaker on average; k = 1 /
+// sqrt(1.5 * 7) gives it the power the stereo fold-down gave it. The LFE gets nothing; height (Z)
+// and the higher orders are not decoded.
+static const std::array<float, 8>* audioout2_ambisonics_decoder(int acn) {
+	static const std::array<std::array<float, 8>, 3> table = [] {
+		static constexpr double             AZIMUTH[8] = {30, -30, 0, 0, 135, -135, 90, -90};
+		const double                        k          = 1.0 / std::sqrt(1.5 * 7.0);
+		std::array<std::array<float, 8>, 3> t {};
+		for (int speaker = 0; speaker < 8; speaker++) {
+			if (speaker == 3) {
+				continue;
+			}
+			const double a = AZIMUTH[speaker] * M_PI / 180.0;
+			t[0][speaker]  = static_cast<float>(k);
+			t[1][speaker]  = static_cast<float>(k * std::sin(a));
+			t[2][speaker]  = static_cast<float>(k * std::cos(a));
+		}
+		return t;
+	}();
+	switch (acn) {
+		case 0: return &table[0];
+		case 1: return &table[1];
+		case 3: return &table[2];
+		default: return nullptr;
+	}
+}
+
+// Mixes an object port into the context's object mix. Ordinary objects are centred. A title can
+// render its scene as an ambisonics sound field, one object port per channel: on a stereo mix W and
+// Y become left/right-facing cardioids (as before); on an 8-channel mix the first-order field is
+// decoded to the speakers. That used to be W and Y only, folded to front left/right, so the scene
+// played on the front pair alone on a surround host.
+static void audioout2_mix_object(std::vector<float>& mix, uint32_t num_grains, uint32_t channels,
                                  const AudioOut2PortStateEntry& object,
                                  const AudioOut2GrainPort&      grain) {
 	if (mix.empty()) {
-		mix.resize(static_cast<size_t>(num_grains) * 2, 0.0f);
+		mix.resize(static_cast<size_t>(num_grains) * channels, 0.0f);
 	}
 
-	// Center ordinary objects. First-order stereo ambisonics uses left/right-facing
-	// cardioids; FuMa W has a different normalization from ACN/SN3D W.
-	constexpr float half_power = 0.70710678f;
-	float           left = half_power, right = half_power;
-	switch (grain.ambisonics) {
-		case UINT32_MAX:
-		case 64: break;
-		case 0: left = right = 1.0f; break;
-		case 2:
-		case 65: right = -half_power; break;
-		default: return;
+	constexpr float      half_power = 0.70710678f;
+	std::array<float, 8> gain {};
+	int                  acn   = -1;
+	float                scale = 1.0f;
+	if (grain.ambisonics == UINT32_MAX) {
+		gain[0] = gain[1] = half_power;
+	} else if (!audioout2_ambisonics_acn(grain.ambisonics, &acn, &scale)) {
+		return;
+	} else if (channels == 8) {
+		const auto* row = audioout2_ambisonics_decoder(acn);
+		if (row == nullptr) {
+			return;
+		}
+		for (uint32_t c = 0; c < 8; c++) {
+			gain[c] = (*row)[c] * scale;
+		}
+	} else if (acn == 0) {
+		gain[0] = gain[1] = half_power * scale;
+	} else if (acn == 1) {
+		gain[0] = half_power * scale;
+		gain[1] = -half_power * scale;
+	} else {
+		return;
 	}
-	left *= grain.gains[0];
-	right *= grain.gains[0];
+	for (auto& g: gain) {
+		g *= grain.gains[0];
+	}
+
 	for (uint32_t frame = 0; frame < num_grains; frame++) {
 		const float sample =
 		    object.audio_format == AudioInternal::Format::FloatMono
 		        ? reinterpret_cast<const float*>(grain.pcm.data())[frame]
 		        : reinterpret_cast<const int16_t*>(grain.pcm.data())[frame] / 32768.0f;
-		mix[frame * 2] += sample * left;
-		mix[frame * 2 + 1] += sample * right;
+		for (uint32_t c = 0; c < channels; c++) {
+			mix[static_cast<size_t>(frame) * channels + c] += sample * gain[c];
+		}
 	}
 }
 
@@ -518,7 +586,8 @@ static void audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2S
 			continue;
 		}
 		if (audioout2_port_type_is_object(state.port_type)) {
-			audioout2_mix_object(out.object_mix, context->num_grains, state, port);
+			audioout2_mix_object(out.object_mix, context->num_grains, context->object_channels,
+			                     state, port);
 		} else if (state.audio_handle > 0 && params.size() < AudioInternal::OUT_PORTS_MAX) {
 			const auto i = params.size();
 			out.pcm[i].swap(port.pcm);
@@ -595,11 +664,16 @@ int KYTY_SYSV_ABI AudioOut2ContextCreate(const AudioOut2ContextParam* params, vo
 	}
 
 	const auto num_grains = params->num_grains == 0 ? 512u : params->num_grains;
-	const int  object_audio_handle =
+	// A surround host gets an 8-channel object mix, so an ambisonics scene can be decoded to its
+	// speakers.
+	const uint32_t object_channels = Libs::Audio::DetectedOutputChannels() > 2 ? 8u : 2u;
+	const int      object_audio_handle =
 	    params->max_object_ports == 0
 	        ? 0
 	        : AudioInternal::AudioOutOpen(AUDIO_OUT_PORT_TYPE_MAIN, num_grains, 48000,
-	                                      AudioInternal::Format::FloatStereo);
+	                                      object_channels == 8
+	                                          ? AudioInternal::Format::Float8ChStd
+	                                          : AudioInternal::Format::FloatStereo);
 	if (params->max_object_ports != 0 && object_audio_handle == 0) {
 		return AUDIO_OUT2_ERROR_OUT_OF_RESOURCE;
 	}
@@ -621,6 +695,7 @@ int KYTY_SYSV_ABI AudioOut2ContextCreate(const AudioOut2ContextParam* params, vo
 	state->num_grains          = num_grains;
 	state->last_update         = audioout2_clock();
 	state->object_audio_handle = object_audio_handle;
+	state->object_channels     = object_channels;
 	state->max_ports           = params->max_ports;
 	state->ports.resize(params->max_ports + params->max_object_ports);
 	g_audioout2_state_mutex.Unlock();

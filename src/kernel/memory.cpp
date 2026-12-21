@@ -3626,6 +3626,12 @@ void TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(uint
 	g_test_automatic_block_resident = is_resident;
 }
 
+void TestSetAutomaticFastReserve(int mode) {
+	std::lock_guard lock(g_memory_operation_mutex);
+	std::lock_guard state(g_memory_state_mutex);
+	g_physical_memory->m_test_fast_reserve = mode;
+}
+
 void TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms, size_t keep_spare,
                                          size_t max_demote, std::vector<uint64_t>* out_blocks) {
 	std::lock_guard lock(g_memory_operation_mutex);
@@ -3927,6 +3933,18 @@ void SetProgramMemoryProtection(uint64_t vaddr, uint64_t size, VirtualMemory::Mo
 #if KYTY_GEM_BACKING_SUPPORTED
 	NativeGpuRebindGpuRange(vaddr, size);
 #endif
+}
+
+uint32_t MakeRuntimeMemoryGpuResident(uint64_t vaddr, uint64_t size) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (auto* gem = GetGemBacking(); gem != nullptr && vaddr != 0 && size != 0) {
+		return gem->PromoteGuestRange(vaddr, size);
+	}
+#else
+	(void)vaddr;
+	(void)size;
+#endif
+	return 0;
 }
 
 uint64_t AllocateRuntimeMemory(uint64_t search_addr, uint64_t size, VirtualMemory::Mode mode,

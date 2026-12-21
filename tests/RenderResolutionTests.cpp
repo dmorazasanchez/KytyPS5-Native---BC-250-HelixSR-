@@ -47,8 +47,8 @@ int main() {
 	CHECK(StepKind(Kind::Default, 1) == Kind::Scale);
 
 	// Limits and steps (largest first, no wrap).
-	const auto gta_fixed = FixedHeights(1440);
-	CHECK(gta_fixed.size() == 4 && gta_fixed.front() == 1440 && gta_fixed.back() == 720);
+	const auto fixed_1440 = FixedHeights(1440);
+	CHECK(fixed_1440.size() == 4 && fixed_1440.front() == 1440 && fixed_1440.back() == 720);
 	const auto steps = ScaleSteps(100);
 	CHECK(steps.front() == 100 && steps.back() == 50);
 	CHECK(StepValue(steps, 75, 1) == 80);
@@ -56,9 +56,9 @@ int main() {
 	CHECK(StepValue(steps, 100, 1) == 100);
 	CHECK(StepValue(steps, 50, -1) == 50);
 	CHECK(StepValue(steps, 70, 1) == 75); // a value between steps
-	CHECK(StepValue(gta_fixed, 2160, -1) == 1440);
-	CHECK(Snap(gta_fixed, 1500) == 1440);
-	CHECK(Snap(gta_fixed, 500) == 720);
+	CHECK(StepValue(fixed_1440, 2160, -1) == 1440);
+	CHECK(Snap(fixed_1440, 1500) == 1440);
+	CHECK(Snap(fixed_1440, 500) == 720);
 	CHECK(Snap(steps, 100) == 100);
 
 	// Ghost of Yotei's grid: nearest level not above the asked height.

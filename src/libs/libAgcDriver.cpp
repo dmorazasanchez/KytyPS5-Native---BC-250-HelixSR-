@@ -2,6 +2,7 @@
 #include "graphics/shader/shader.h" // ShaderRegister, passed by value to wrapped exports
 #include "libs/agc.h"
 #include "libs/agcDiff.h"
+#include "libs/agcWords.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
@@ -25,8 +26,25 @@ namespace Gen5 = Graphics::Gen5;
 		LIB_FUNC(n, f);                                                                            \
 	}
 
+// KYTY_AGC_WORDS=1: libs/agcWords.cpp's builders (superkeka's 77c6e3d54). KYTY_AGC_REFERENCE does not wrap them.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define AGC_WORDS_FUNC(n, f) LIB_FUNC(n, f)
+
+static void InitAgcWords(Loader::SymbolDatabase* s) {
+	namespace GenW = Graphics::AgcWords::Gen5;
+	if (Gen5::AgcDiff::Requested()) {
+		std::fprintf(stderr, "agc: KYTY_AGC_REFERENCE is not available with KYTY_AGC_WORDS=1: the builders run unwrapped\n");
+	}
+#include "libs/libAgcWordsFuncs.inc"
+}
+
 LIB_DEFINE(InitAgcDriver_1) {
 	PRINT_NAME_ENABLE(true);
+
+	if (Graphics::AgcWords::On()) {
+		InitAgcWords(s);
+		return;
+	}
 
 	AGC_FUNC("23LRUSvYu1M", Gen5::AgcInit);
 	AGC_FUNC("2JtWUUiYBXs", Gen5::AgcGetRegisterDefaults2);

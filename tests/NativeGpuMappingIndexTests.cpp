@@ -19,7 +19,24 @@ static void Check(bool ok, const char *message) {
   }
 }
 
+// KYTY_GEM_LOCKFREE_READ (ours, from 6068915c8): a direct range carries its backing offset, and a split keeps each
+// tail's own offset; external ranges are not direct views.
+static void TestLookupDirect() {
+  GpuMappingIndex index;
+  index.Replace(Kind::External, {0, 1000, true});
+  index.Replace(Kind::Direct, {100, 400, true, 0, 0x5000});
+  Check(!index.LookupDirect(50).backed, "lookup direct: an external range is no view");
+  const auto a = index.LookupDirect(250);
+  Check(a.backed && a.begin == 100 && a.end == 400 && a.backing == 0x5000, "lookup direct: range and backing offset");
+  index.Erase(Kind::Direct, 200, 300);
+  const auto lo = index.LookupDirect(150), hi = index.LookupDirect(350);
+  Check(lo.backed && lo.end == 200 && lo.backing == 0x5000, "lookup direct: lower tail keeps its offset");
+  Check(hi.backed && hi.begin == 300 && hi.backing == 0x5000 + 200, "lookup direct: upper tail's offset moves with it");
+  Check(!index.LookupDirect(250).backed, "lookup direct: the hole has no view");
+}
+
 int main() {
+  TestLookupDirect();
   GpuMappingIndex index;
   index.Replace(Kind::External, {100, 300, true});
   index.Replace(Kind::Direct, {150, 250, false});

@@ -1,4 +1,4 @@
-// Tests for loader/gfxAbc (ABC edits of GTA VI's UI movies for the controller-glyph switch). No game data: a small
+// Tests for loader/gfxAbc (ABC edits of PPSA38500's UI movies for the controller-glyph switch). No game data: a small
 // ABC block with the same shapes as the game's (an icon class defined by its own script, an InputIconV2 class whose
 // static loadAssets calls initPlatformPackagePath) is built here, edited and read back.
 //
@@ -40,13 +40,13 @@ struct Built {
 };
 
 // Two classes: platform_ps5.input_icons::Main_Button_30 (extends mx.core::SpriteAsset, own script) and
-// rockstar.input_icons::InputIconV2 (instance method init, static loadAssets calling initPlatformPackagePath).
+// title.input_icons::InputIconV2 (instance method init, static loadAssets calling initPlatformPackagePath).
 Built Make() {
 	File     f;
 	uint32_t s_pkg = f.AddString("platform_ps5.input_icons"), s_btn = f.AddString("Main_Button_30");
 	uint32_t s_mx = f.AddString("mx.core"), s_sprite = f.AddString("SpriteAsset");
 	uint32_t s_prot = f.AddString("platform_ps5.input_icons:Main_Button_30");
-	uint32_t s_rs = f.AddString("rockstar.input_icons"), s_iv2 = f.AddString("InputIconV2");
+	uint32_t s_rs = f.AddString("title.input_icons"), s_iv2 = f.AddString("InputIconV2");
 	uint32_t s_init = f.AddString("init"), s_call = f.AddString("initPlatformPackagePath");
 	uint32_t s_load = f.AddString("loadAssets"), s_empty_pub = f.AddString("");
 	uint32_t ns_pkg = f.AddNamespace(0x16, s_pkg, false), ns_mx = f.AddNamespace(0x16, s_mx, false);

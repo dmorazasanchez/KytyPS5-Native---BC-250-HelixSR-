@@ -107,7 +107,7 @@ int FindColumn(const std::vector<uint8_t>& a, const Layout& l, uint64_t hash) {
 
 } // namespace
 
-EbootLayout GtaVi010020001() {
+EbootLayout Ppsa38500V010020001() {
 	return {0x9ED4620, 0x9B33D80, 0x9B34D80, 0x9AC0A80, 0x10000005};
 }
 

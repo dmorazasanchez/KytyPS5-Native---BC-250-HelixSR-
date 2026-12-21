@@ -3,8 +3,8 @@
 // The installer for loader/pssrUnlock.h (KYTY_PSSR_BASE=1). Included once, by runtimeLinker.cpp; runs before guest
 // entry. Every check comes before the first write, and a refused install changes nothing and does not stop the launch
 // (one "[pssr-base] not installed: <reason>" line; the title then runs as without the switch). Only a failed instruction
-// cache flush after the writes began stops it. Method and GTA VI data: David (dmorazasanchez), beta d1deec7bd,
-// 1c53e545a, e3c55e44e, bf81e0d2a (gtaPssrInstall.h).
+// cache flush after the writes began stops it. Method and PPSA38500 data: David (dmorazasanchez), beta d1deec7bd,
+// 1c53e545a, e3c55e44e, bf81e0d2a (his PSSR install header).
 
 #include "common/virtualMemory.h"
 #include "graphics/native_gpu/imagePipeline.h"
@@ -12,11 +12,13 @@
 #include "kernel/memory.h"
 #include "loader/elf.h"
 #include "loader/pssrUnlock.h"
+#include "loader/renderDrsBounds.h"
 #include "loader/renderResolution.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +29,7 @@
 namespace Loader::PssrUnlock {
 
 inline Renderer ReadRenderer(uintptr_t base, const Title& t) {
+	if (t.title_render_size) return {}; // (no renderer state on this kind of entry)
 	const auto u32 = [base](uint32_t off) {
 		return __atomic_load_n(reinterpret_cast<const uint32_t*>(base + off), __ATOMIC_RELAXED);
 	};
@@ -34,7 +37,7 @@ inline Renderer ReadRenderer(uintptr_t base, const Title& t) {
 	        u32(t.post_w),     u32(t.post_h),  u32(t.display_w), u32(t.display_h), u32(t.pool)};
 }
 
-// KYTY_PSSR_BASE_FREE (on by default since 2026-12-18; acts only on the KYTY_PSSR_BASE path, GTA VI 01.002.001): unset,
+// KYTY_PSSR_BASE_FREE (on by default since 2026-12-18; acts only on the KYTY_PSSR_BASE path, PPSA38500 01.002.001): unset,
 // empty or 1: on; any other value, 0 included: off. See CheckStage.
 inline bool FreeWanted() {
 	static const bool on = [] {
@@ -58,7 +61,7 @@ inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 	const auto stats = Mem::GetDebugStats();
 	const auto used  = stats.direct_allocated + stats.automatic_allocated + stats.pooled_allocated;
 	bool       ok    = state.soc == 0 && used <= stats.direct_total;
-	if (stage == Stage::Shared || stage == Stage::Context) {
+	if ((stage == Stage::Shared || stage == Stage::Context) && !s->title->blocks_apart) { // (apart: TakeBlocksStage)
 		struct {
 			int64_t start, end;
 			int     type;
@@ -73,11 +76,11 @@ inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 	// KYTY_PSSR_BASE_FREE (on by default): the library's blocks are the title's direct memory, resident from their allocation, and
 	// Kyty's PSSR library never reads or writes them (the packets go to the native upscaler): their host pages go back.
 	uint64_t released = 0;
-	if (ok && (stage == Stage::Shared || stage == Stage::Context) && FreeWanted()) {
+	if (ok && (stage == Stage::Shared || stage == Stage::Context) && FreeWanted() && !s->title->blocks_apart) {
 		released = Mem::ReleaseUnusedDirectBacking(addr, bytes);
 	}
 	char freed[40] = "";
-	if (FreeWanted() && (stage == Stage::Shared || stage == Stage::Context)) {
+	if (FreeWanted() && (stage == Stage::Shared || stage == Stage::Context) && !s->title->blocks_apart) {
 		std::snprintf(freed, sizeof(freed), " released_MiB=%llu", static_cast<unsigned long long>(released / kMiB));
 	}
 	static constexpr const char* kNames[] = {"init", "shared", "context", "dispatch", "release_context", "release_shared"};
@@ -89,6 +92,52 @@ inline bool CheckStage(Stage stage, uint64_t addr, uint64_t bytes) {
 	             static_cast<unsigned long long>(bytes / kMiB), static_cast<unsigned long long>(used / kMiB),
 	             static_cast<unsigned long long>(stats.direct_total / kMiB), freed);
 	return ok;
+}
+
+// blocks_apart entries (PPSA07631): each block is a direct-memory allocation of its own in the kernel's record (any
+// memory type: the type is logged, not required; PPSA38500's 11 was David's observation for his title), and with
+// KYTY_PSSR_BASE_FREE its host pages go back (Kyty's PSSR library never reads or writes them). One log line per call.
+inline bool TakeBlocksStage(Stage stage, const uint64_t* offsets, uint64_t count) {
+	namespace Mem = Libs::LibKernel::Memory;
+	bool     ok   = offsets != nullptr && count != 0;
+	uint64_t released = 0;
+	int      type0 = -1, types_differ = 0;
+	for (uint64_t i = 0; ok && i < count; ++i) {
+		struct {
+			int64_t start, end;
+			int     type;
+		} block {};
+		const auto off = static_cast<int64_t>(offsets[i]);
+		ok = Mem::KernelDirectMemoryQuery(off, 0, &block, sizeof(block)) == 0 && block.start <= off &&
+		     block.end >= off + static_cast<int64_t>(kBlock);
+		if (!ok) break;
+		if (type0 < 0) type0 = block.type;
+		if (block.type != type0) types_differ = 1;
+	}
+	if (ok && FreeWanted()) {
+		for (uint64_t i = 0; i < count; ++i) released += Mem::ReleaseUnusedDirectBacking(offsets[i], kBlock);
+	}
+	std::fprintf(stderr, "[pssr-base] %s blocks=%llu apart ok=%d type=%d%s released_MiB=%llu\n",
+	             stage == Stage::Shared ? "shared" : "context", static_cast<unsigned long long>(count), ok ? 1 : 0, type0,
+	             types_differ ? " (types differ)" : "", static_cast<unsigned long long>(released / kMiB));
+	return ok;
+}
+
+// title_render_size entries (PPSA07631): the largest render size the title's dynamic resolution allows now, from its
+// bounds as the Render resolution rows' backend last read them (percent of the 3840x2160 output per axis); the entry's
+// default height at 16:9 until they are read.
+inline void MaxRenderNow(uint32_t* w, uint32_t* h) {
+	const auto* s = Active();
+	const auto  d = RenderDrsBounds::State();
+	if (d.status == 1 && d.max > 0) {
+		*w = static_cast<uint32_t>(std::ceil(3840.0 * d.max / 100.0));
+		*h = static_cast<uint32_t>(std::ceil(2160.0 * d.max / 100.0));
+	} else if (s != nullptr) {
+		*h = s->title->default_render_h;
+		*w = (s->title->default_render_h * s->title->output_w + s->title->output_h - 1) / s->title->output_h;
+	} else {
+		*w = *h = 0;
+	}
 }
 
 // Returns false only when the launch must stop (a write began and its flush failed).
@@ -135,7 +184,12 @@ inline bool Install(Program* p) {
 	                                                   std::strcmp(fg, "auto") != 0 && !((std::strcmp(fg, "mako") == 0 || std::strcmp(fg, "mako_dynamic") == 0) && mako_kyty)) {
 		return refuse("frame generation is on and neither FSR 3 nor MAKO FG in Kyty's runtime (the ones ported to this route): ", fg);
 	}
-	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT"); o != nullptr && *o != '\0') return refuse("an output size is set: ", o);
+	// (1800 / 1440 / 2160: the size HLX makes, stretched into the title's output, nativeUpscaler.cpp InitDevice; 1080 is
+	// the game's own upscaler told of a 1080p screen, which leaves nothing for the route)
+	if (const char* o = std::getenv("KYTY_UPSCALE_OUTPUT");
+	    o != nullptr && *o != '\0' && std::strcmp(o, "1800") != 0 && std::strcmp(o, "1440") != 0 && std::strcmp(o, "2160") != 0) {
+		return refuse("an output size is set: ", o);
+	}
 	if (const char* m = std::getenv("KYTY_NATIVE_PSSR"); m != nullptr && *m != '\0' && std::strcmp(m, "hlx-hdr") != 0 &&
 	                                                     std::strcmp(m, "linear") != 0 && std::strcmp(m, "probe") != 0) {
 		return refuse("KYTY_NATIVE_PSSR is neither hlx-hdr, linear nor probe: ", m);
@@ -170,6 +224,12 @@ inline bool Install(Program* p) {
 	for (size_t i = 0; i < t->site_count; i++) {
 		if (!same_as_file(t->sites[i], 7)) return refuse("another patch changed a PSSR-path compare");
 	}
+	for (size_t i = 0; i < t->patch_count; i++) {
+		const auto& pt = t->patches[i];
+		std::snprintf(at, sizeof(at), "0x%x", pt.rva);
+		if (!PatchMatches(text + pt.rva, pt)) return refuse("the PSSR plugin's start differs at ", at);
+		if (!same_as_file(pt.rva, pt.len)) return refuse("another patch changed the code at ", at);
+	}
 	// The render size: the player's Render resolution choice, else the HLX preset's ratio, else the title's default.
 	uint32_t rr_fixed = 0, rr_percent = 0;
 	if (const char* rr = std::getenv("KYTY_RENDER_RESOLUTION"); rr != nullptr && *rr != '\0') {
@@ -177,10 +237,11 @@ inline bool Install(Program* p) {
 		if (c.kind == RenderResolution::Kind::Fixed) rr_fixed = static_cast<uint32_t>(c.value);
 		if (c.kind == RenderResolution::Kind::Scale) rr_percent = static_cast<uint32_t>(c.value);
 	}
-	const uint32_t h     = RenderHeight(*t, std::getenv("KYTY_UPSCALE_PRESET"), rr_fixed, rr_percent);
-	const float    scale = ScaleFor(*t, h);
+	// (title_render_size: the title's dynamic resolution, bounded by the Render resolution rows' backend; nothing here)
+	const uint32_t h     = t->title_render_size ? 0 : RenderHeight(*t, std::getenv("KYTY_UPSCALE_PRESET"), rr_fixed, rr_percent);
+	const float    scale = t->title_render_size ? 0.0f : ScaleFor(*t, h);
 	std::array<uint8_t, 16> load {};
-	if (!ScaleLoad(reinterpret_cast<uint64_t>(&g_scale), t->scale_site, t->scale_resume, &load)) {
+	if (!t->title_render_size && !ScaleLoad(reinterpret_cast<uint64_t>(&g_scale), t->scale_site, t->scale_resume, &load)) {
 		return refuse("the scale load cannot reach its resume point");
 	}
 	// Writes: none above this line.
@@ -189,12 +250,29 @@ inline bool Install(Program* p) {
 		text[t->sites[i] + 6] = 0;
 		if (!Common::VirtualMemory::FlushInstructionCache(base + t->sites[i], 7)) return false;
 	}
-	std::memcpy(text + t->scale_site, load.data(), load.size());
-	if (!Common::VirtualMemory::FlushInstructionCache(base + t->scale_site, load.size())) return false;
+	for (size_t i = 0; i < t->patch_count; i++) {
+		const auto& pt = t->patches[i];
+		std::memcpy(text + pt.rva, pt.to, pt.len);
+		if (!Common::VirtualMemory::FlushInstructionCache(base + pt.rva, pt.len)) return false;
+	}
+	if (!t->title_render_size) {
+		std::memcpy(text + t->scale_site, load.data(), load.size());
+		if (!Common::VirtualMemory::FlushInstructionCache(base + t->scale_site, load.size())) return false;
+	}
 	static Session session {};
 	session = {base, t, static_cast<uint32_t>(static_cast<float>(t->output_w) * scale), h,
-	           Libs::LibKernel::Memory::KernelGetDirectMemorySize(), CheckStage};
+	           Libs::LibKernel::Memory::KernelGetDirectMemorySize(), CheckStage, TakeBlocksStage,
+	           t->title_render_size ? MaxRenderNow : nullptr};
 	g_active.store(&session, std::memory_order_release);
+	if (t->title_render_size) {
+		std::fprintf(stderr,
+		             "[pssr-base] installed: %s %s, %zu patch(es), render size: the title's dynamic resolution (the Render "
+		             "resolution rows set its bounds), output %ux%u, direct memory %llu MiB; KYTY_NATIVE_PSSR %s\n",
+		             t->title_id, t->app_ver, t->patch_count, t->output_w, t->output_h,
+		             static_cast<unsigned long long>(session.direct_total / kMiB),
+		             std::getenv("KYTY_NATIVE_PSSR") != nullptr ? std::getenv("KYTY_NATIVE_PSSR") : "hlx-hdr (implied)");
+		return true;
+	}
 	std::fprintf(stderr,
 	             "[pssr-base] installed: %s %s, %zu PSSR-path compares, render %ux%u (scale %.6f) -> %ux%u, direct memory "
 	             "%llu MiB; KYTY_NATIVE_PSSR %s\n",

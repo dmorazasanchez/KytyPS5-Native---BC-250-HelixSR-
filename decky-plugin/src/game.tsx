@@ -493,8 +493,10 @@ function SettingsTab(props: {
   };
   const envNote = (key: string) =>
     game.env_sets[key] !== undefined
-      ? `. The game's env file sets ${key}=${game.env_sets[key]}, which wins over this`
-      : "";
+      ? `. The game's env file pins ${key}=${game.env_sets[key]} (KYTYPS5_PIN), which wins over this`
+      : game.env_starts?.[key] !== undefined
+        ? `. The game's env file starts with ${key}=${game.env_starts[key]} until a choice is made here`
+        : "";
   // The Render resolution rows (Game / Scale / Fixed and its value), as in the Home menu, for the next start, with every
   // upscaler (PPSA38500's live scale too: its render preset row is gone with them, as in the Home menu).
   const upNext = game.upscaler === "default" ? game.upscaler_default : game.upscaler;

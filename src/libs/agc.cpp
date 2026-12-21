@@ -701,6 +701,23 @@ static int patch_program_address_register(ShaderRegister* regs, uint32_t num_reg
 
 		const auto shader_offset = (static_cast<uint64_t>(regs[lo_index].value) << 8u) |
 		                           ((static_cast<uint64_t>(regs[hi_index].value) & 0xffu) << 40u);
+		// PGM_LO/HI that already hold this code's address must not get the base added again. GT7's car wash
+		// (GT Auto) creates such shaders (type 1, most of them twice), all patched copies in the native
+		// shader arena: adding the base put them at twice their address (0x1fa0127e000 for 0xfd0093f000),
+		// where nothing is mapped, and the GPU faulted. Other non-zero offsets are logged to learn what titles put there.
+		static std::atomic<uint32_t> offset_logs {0};
+		if (shader_offset == base) {
+			if (offset_logs.fetch_add(1, std::memory_order_relaxed) < 64) {
+				std::fprintf(stderr, "agc: CreateShader: header already relocated to 0x%llx (type %u); address kept\n",
+				             static_cast<unsigned long long>(base), static_cast<unsigned>(type));
+			}
+			return OK;
+		}
+		if (shader_offset != 0 && offset_logs.fetch_add(1, std::memory_order_relaxed) < 64) {
+			std::fprintf(stderr, "agc: CreateShader: PGM offset 0x%llx on code 0x%llx (type %u)\n",
+			             static_cast<unsigned long long>(shader_offset), static_cast<unsigned long long>(base),
+			             static_cast<unsigned>(type));
+		}
 		const auto addr          = base + shader_offset;
 
 		regs[lo_index].value = static_cast<uint32_t>((addr >> 8u) & 0xffffffffu);

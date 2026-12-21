@@ -41,7 +41,7 @@
 #include "loader/renderModeTable.h"
 #include "loader/renderStepTable.h"
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
-#include "loader/pssrUnlockInstall.h" // KYTY_PSSR_BASE: PSSR on the base console (GTA VI 01.002.001)
+#include "loader/pssrUnlockInstall.h" // KYTY_PSSR_BASE: PSSR on the base console (PPSA38500 01.002.001)
 #endif
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
@@ -459,10 +459,26 @@ bool Pssr() {
 	std::scoped_lock lock(g_live_mutex);
 	return g_live_base != 0 && g_live_pssr;
 }
+// The title takes output * scale and drops the fraction: a scale a hair under a whole size (0.3333333 for a third: the
+// float is 0.33333331) gave 1279x719, a size no upscaler preset has. Such a scale is raised by the few float steps that
+// reach the whole size it means, on both axes of both outputs; a scale that means a fraction stays as it is.
+float SnapScale(float scale) {
+	for (int i = 0; i < 16; i++) {
+		bool under = false;
+		for (const float axis: {3840.0f, 2160.0f, 1920.0f, 1080.0f}) {
+			const float px = axis * scale;
+			under = under || (std::ceil(px) - px > 0.0f && std::ceil(px) - px < 0.02f);
+		}
+		if (!under) break;
+		scale = std::nextafter(scale, 2.0f);
+	}
+	return scale;
+}
 void Request(float scale) {
 	{
 		std::scoped_lock lock(g_live_mutex);
 		if (g_live_base == 0 || !(scale >= 0.2f && scale <= 1.0f)) return;
+		scale = std::min(SnapScale(scale), 1.0f);
 		g_live_target = scale;
 	}
 	g_live_cv.notify_one();
@@ -2009,6 +2025,11 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		                      m_programs)) {
 			EXIT("Failed to apply game cheat\n");
 		}
+	}
+	// KYTY_PAD_GLYPHS (off by default; PPSA38500 01.002.001 only, checks its bytes): the controller-glyph switch's prompt
+	// archive, signature skip and platform tag, after the user's game patches and before the game runs
+	if (!m_programs.empty()) {
+		PadGlyphs::Setup(m_programs.front()->base_vaddr, m_programs.front()->base_size);
 	}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
 	if (!GtaPssr::Install(m_programs.empty() ? nullptr : m_programs.front())) {

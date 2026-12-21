@@ -93,9 +93,19 @@ class Launch(unittest.TestCase):
         self.assertEqual((s["flip_rate_default"], s["refresh_hz"]), ("1", 120))
         self.assertFalse(main._launch_settings("PPSA00001", "01.000.000")["upscaler_supported"])
         self.put("menu/PPSA00001", "KYTY_UPSCALER=game\nKYTY_FRAMEGEN=off\nKYTY_FLIP_RATE=title\n")
+        # An env file line of a name the menu file holds: the menu file wins, nothing to say.
         self.put("env/PPSA00001", "KYTY_FLIP_RATE=0 # mine\n")
         s = main._launch_settings("PPSA00001", "01.002.001")
-        self.assertEqual((s["upscaler"], s["flip_rate"], s["env_sets"]), ("game", "title", {"KYTY_FLIP_RATE": "0"}))
+        self.assertEqual((s["upscaler"], s["flip_rate"], s["env_sets"], s["env_starts"]), ("game", "title", {}, {}))
+        # Pinned (KYTYPS5_PIN): the env file's value wins and the row says so.
+        self.put("env/PPSA00001", "KYTY_FLIP_RATE=0 # mine\nKYTYPS5_PIN=KYTY_FLIP_RATE\n")
+        s = main._launch_settings("PPSA00001", "01.002.001")
+        self.assertEqual((s["flip_rate"], s["env_sets"], s["env_starts"]), ("title", {"KYTY_FLIP_RATE": "0"}, {}))
+        # Not pinned and no menu line: what the game starts with.
+        self.put("menu/PPSA00001", "KYTY_UPSCALER=game\n")
+        self.put("env/PPSA00001", "KYTY_FLIP_RATE=0\n")
+        s = main._launch_settings("PPSA00001", "01.002.001")
+        self.assertEqual((s["env_sets"], s["env_starts"]), ({}, {"KYTY_FLIP_RATE": "0"}))
 
     def test_postfx(self):
         lut = os.path.join(self.root, "lut")
@@ -336,7 +346,7 @@ class Launch(unittest.TestCase):
             self.assertFalse(asyncio.run(p.set_image_option("PPSA00001", "KYTY_HLX_DESPECKLE", bad))["ok"], bad)
         self.put("menu/PPSA00001", "KYTY_HLX_DESPECKLE=7\n")
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["despeckle"], "default")
-        self.put("env/PPSA00001", "KYTY_HLX_DESPECKLE=0\n")
+        self.put("env/PPSA00001", "KYTY_HLX_DESPECKLE=0\nKYTYPS5_PIN=all\n")
         self.assertEqual(main._launch_settings("PPSA00001", "01.002.001")["env_sets"], {"KYTY_HLX_DESPECKLE": "0"})
 
     def test_hlx_fsr4_full(self):
@@ -560,7 +570,7 @@ class Launch(unittest.TestCase):
         self.put("menu/PPSA26344", "KYTY_RENDER_RESOLUTION=fixed:999\n")
         self.assertEqual(main._launch_settings("PPSA26344", "02.002.000")["rr"], "default")
         # The env file's line wins: shown as such.
-        self.put("env/PPSA26344", "KYTY_RENDER_RESOLUTION=fixed:1080\n")
+        self.put("env/PPSA26344", "KYTY_RENDER_RESOLUTION=fixed:1080\nKYTYPS5_PIN=KYTY_RENDER_RESOLUTION\n")
         self.assertEqual(main._launch_settings("PPSA26344", "02.002.000")["env_sets"], {"KYTY_RENDER_RESOLUTION": "fixed:1080"})
         # Wolverine 01.001.005: the "step" backend, only with a Kyty that has it; its table's heights, upper limits;
         # its heights are valid values; KYTY_RENDER_STEP_TABLE=0 in the env file turns it off; another version: none.
@@ -670,7 +680,7 @@ class Launch(unittest.TestCase):
         self.assertFalse(main._flags("PPSA38500")["supports"]["pad_glyphs"])  # a Kyty without the switch
         with open(emu, "wb") as f:
             f.write(b"\0pad glyphs: KYTY_PAD_GLYPHS=\0 not understood\0")
-        self.assertTrue(main._flags("PPSA38500")["supports"]["pad_glyphs"])  # GTA VI: the recipe's title
+        self.assertTrue(main._flags("PPSA38500")["supports"]["pad_glyphs"])  # PPSA38500: the recipe's title
         self.assertFalse(main._flags("PPSA00001")["supports"]["pad_glyphs"])  # another game
         self.assertFalse(main._flags("")["supports"]["pad_glyphs"])  # the page for every game
 
@@ -699,7 +709,7 @@ class Launch(unittest.TestCase):
         # Without the switch in the Kyty in use the row stays hidden on its own title too.
         with open(emu, "wb") as f:
             f.write(b"\0older kyty\0")
-        self.assertFalse(main._flags("PPSA38500")["supports"]["gta_temporal"])
+        self.assertFalse(main._flags("PPSA38500")["supports"]["ppsa38500_temporal"])
         self.assertTrue(main._flags("PPSA07631")["supports"]["rr_bounds"])  # (a pure title gate)
 
     def test_flags(self):
@@ -714,13 +724,13 @@ class Launch(unittest.TestCase):
             self.assertFalse(f["global_supported"])  # no wrapper script in the test's Kyty folder
             self.assertEqual(f["game"], {"KYTY_SYNC_FASTPATH": "1"})
             self.assertEqual(f["title_defaults"], {"KYTY_AMM_APR_ORDER": "0"})
-            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "gta_temporal": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_live_fov": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": False, "rr_mode": False, "rr_step": False, "rr_bounds": False, "rr_tier": False, "dmem_range_1000000000": False, "dmem_range_8000000000": False})  # no helper or Kyty in the test's folder
+            self.assertEqual(f["supports"], {"hlx_vulkan": False, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "ppsa38500_temporal": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_live_fov": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": False, "rr_mode": False, "rr_step": False, "rr_bounds": False, "rr_tier": False, "dmem_range_1000000000": False, "dmem_range_8000000000": False})  # no helper or Kyty in the test's folder
             helper = os.path.join(self.root, "hlx-helper.so")
             with open(helper, "wb") as fh:
                 fh.write(b"\0" * 100 + main.HLX_VULKAN_MARK + b" (HelixSR)\0")
             saved_helper, main.HLX_HELPER = main.HLX_HELPER, helper
             try:
-                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "gta_temporal": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_live_fov": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": True, "rr_mode": True, "rr_step": True, "rr_bounds": True, "rr_tier": True, "dmem_range_1000000000": True, "dmem_range_8000000000": True})
+                self.assertEqual(main._flags("")["supports"], {"hlx_vulkan": True, "live_render_scale": False, "live_render_scale_sync": False, "stream_guards": False, "zar_dontneed": False, "ppsa38500_temporal": False, "fg_flow_direct": False, "amm_winmap": False, "dmem_winmap": False, "status_shm": False, "upscaler_fit": False, "hlx_defer_free": False, "rr_composite": False, "cinematic_scale": False, "present_direct_detile": False, "vrr_anchor": False, "present_tiled_import": False, "present_dcc_import": False, "present_import_gtt": False, "stop_skip_kfd": False, "menu_legacy": False, "hlx_skip_guard": False, "hlx_skip_retry": False, "oom_adj": False, "native_pssr": False, "pssr_base": False, "trinity": False, "mako_fg": False, "pad_glyphs": False, "pssr_live": False, "pssr_base_free": False, "pssr_live_fov": False, "pssr_cb_sil": False, "pssr_tonemap_bridge": False, "pssr_hlx": True, "rr_mode": True, "rr_step": True, "rr_bounds": True, "rr_tier": True, "dmem_range_1000000000": True, "dmem_range_8000000000": True})
             finally:
                 main.HLX_HELPER = saved_helper
             emu = os.path.join(self.root, "kyty_emulator")
@@ -1035,7 +1045,7 @@ class FlagTextTest(unittest.TestCase):
     # Every title the plugin knows (title defaults, the image catalog, the profiles) with the names its texts could use.
     # IDs with the same names are one game (regions).
     TITLES = {
-        "PPSA38500": ("GTA", "Grand Theft"), "PPSA01547": ("GTA", "Grand Theft"), "PPSA29660": ("GTA", "Grand Theft"),
+        "PPSA38500": ("PPSA38500",), "PPSA01547": ("PPSA38500",), "PPSA29660": ("PPSA38500",),
         "PPSA01341": ("Demon",), "PPSA01342": ("Demon",),
         "PPSA26344": ("Yotei", "Yōtei", "Ghost of"),
         "PPSA03671": ("Wolverine",),
@@ -1086,10 +1096,16 @@ class FlagTextTest(unittest.TestCase):
 
     def test_title_rows_on_their_titles(self):
         rows = lambda tid: {n for n, _ in self.page(tid)}
-        for name in ("KYTY_GTA_TEMPORAL", "KYTY_LIVE_RENDER_SCALE", "KYTY_PSSR_BASE", "KYTY_PAD_GLYPHS"):
+        for name in ("KYTY_PPSA38500_TEMPORAL", "KYTY_LIVE_RENDER_SCALE", "KYTY_PSSR_BASE", "KYTY_PAD_GLYPHS"):
             for tid in ("PPSA38500", "PPSA01547", "PPSA29660"):
                 self.assertIn(name, rows(tid))
-            self.assertNotIn(name, rows("PPSA07631"))
+            if name != "KYTY_PSSR_BASE":
+                self.assertNotIn(name, rows("PPSA07631"))
+        # (the base-console PSSR path has a PPSA07631 01.005.002 entry since 2026-12-20; its live render size does not)
+        self.assertIn("KYTY_PSSR_BASE", rows("PPSA07631"))
+        self.assertIn("KYTY_PSSR_BASE_FREE", rows("PPSA07631"))
+        self.assertNotIn("KYTY_PSSR_LIVE", rows("PPSA07631"))
+        self.assertNotIn("KYTY_PSSR_BASE", rows("PPSA01342"))
         self.assertIn("KYTY_RENDER_DRS_BOUNDS", rows("PPSA07631"))
         self.assertNotIn("KYTY_RENDER_DRS_BOUNDS", rows("PPSA38500"))
         self.assertIn("KYTY_RENDER_MODE_TABLE", rows("PPSA01342"))
@@ -1259,7 +1275,7 @@ class RegionTest(unittest.TestCase):
         self.assertEqual(ast.literal_eval(m.group(1)), cat)
 
     def test_profiles_list_the_regions(self):
-        """A profile shipped for a title lists its regions' IDs (GTA VI): those are in the table."""
+        """A profile shipped for a title lists its regions' IDs (PPSA38500): those are in the table."""
         here = os.path.dirname(os.path.abspath(__file__))
         d = os.path.join(here, "..", "..", "beta", "title-profiles")
         for name in os.listdir(d):
@@ -1304,10 +1320,10 @@ class ImagePipelineTest(unittest.TestCase):
                 self.assertEqual(tuple(o["value"] for o in row["options"]), main.IMAGE_KEYS[row["menu_key"]], row["key"])
 
     def test_sharpen_start(self):
-        """As ImagePipeline::StartSharpen (tests/ImagePipelineTests.cpp), with the GTA VI menu file of 2026-12-18."""
-        gta = {"KYTY_UPSCALER": "game", "KYTY_FRAMEGEN": "off", "KYTY_FLIP_RATE": "0", "KYTY_UPSCALE_PRESET": "quality",
+        """As ImagePipeline::StartSharpen (tests/ImagePipelineTests.cpp), with the PPSA38500 menu file of 2026-12-18."""
+        menu = {"KYTY_UPSCALER": "game", "KYTY_FRAMEGEN": "off", "KYTY_FLIP_RATE": "0", "KYTY_UPSCALE_PRESET": "quality",
                "KYTY_HLX_BACKEND": "d3d12", "KYTY_RENDER_RESOLUTION": "scale:50", "KYTY_POSTFX_SHARPEN": "50"}
-        self.assertEqual(main._sharpen_start(gta), "5")
+        self.assertEqual(main._sharpen_start(menu), "5")
         self.assertEqual(main._sharpen_start({"KYTY_UPSCALER": "fsr3", "KYTY_UPSCALER_SHARPNESS": "0.3", "KYTY_POSTFX_SHARPEN": "80"}), "3")
         self.assertEqual(main._sharpen_start({"KYTY_UPSCALER": "game", "KYTY_UPSCALER_SHARPNESS": "0.3", "KYTY_POSTFX_SHARPEN": "80"}), "8")
         self.assertEqual(main._sharpen_start({"KYTY_UPSCALER_SHARPNESS": "off"}), "off")
@@ -1398,7 +1414,7 @@ class DumpFormat(unittest.TestCase):
 class ParamFacts(unittest.TestCase):
     def test_facts(self):
         param = {
-            "contentId": "EP1004-PPSA38500_00-GRANDTHEFTAUTO00",
+            "contentId": "EP1004-PPSA38500_00-TITLEID000000000",
             "localizedParameters": {"defaultLanguage": "en-US", "en-US": {"titleName": "X"}, "fr-FR": {"titleName": "X"}},
             "ageLevel": {"default": 21, "US": 17},
             "pubtools": {"creationDate": "2026-11-14 03:57:48"},
@@ -1406,7 +1422,7 @@ class ParamFacts(unittest.TestCase):
         }
         self.assertEqual(
             main._param_facts(param),
-            {"content_id": "EP1004-PPSA38500_00-GRANDTHEFTAUTO00", "languages": 2, "age": "21", "created": "2026-11-14", "system": "9.50"},
+            {"content_id": "EP1004-PPSA38500_00-TITLEID000000000", "languages": 2, "age": "21", "created": "2026-11-14", "system": "9.50"},
         )
 
     def test_missing_or_odd(self):

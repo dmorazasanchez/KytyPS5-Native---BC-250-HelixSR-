@@ -574,7 +574,7 @@ struct StockEntry {
 	const char* entry;
 };
 
-// Main_Button numbers of GTA VI's PS5 prompt movie -> Steam glyph names (controller_base/images/api/<style>); see
+// Main_Button numbers of PPSA38500's PS5 prompt movie -> Steam glyph names (controller_base/images/api/<style>); see
 // gfxmovie.py SETS for the reasons behind each entry
 const StockEntry kXbox[] = {{4, "shared_dpad_up"}, {5, "shared_dpad_down"}, {6, "shared_dpad_left"}, {7, "shared_dpad_right"},
                             {8, "shared_dpad"}, {9, "shared_dpad"}, {10, "shared_dpad_up,shared_dpad_down"},

@@ -293,7 +293,10 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		r.options.resize(static_cast<size_t>(OptionCount(static_cast<RowKey>(k))));
 	}
 	const bool kyty   = s.upscaler != Upscaler::Game;
-	const bool pssr   = s.source == Source::Pssr;
+	// A title with a PSSR route and no upscaler profile (PPSA07631): Kyty's upscalers run only on the route, so a Kyty
+	// upscaler means PSSR (the run script exports the route for it; the Source row shows it, Standard greyed).
+	const bool pssr_only = caps.pssr_path && !caps.profile;
+	const bool pssr      = s.source == Source::Pssr || (pssr_only && kyty);
 	// The upscaled image: the output row's height with a Kyty upscaler (nativeUpscaler.cpp TargetHeight), else the title's.
 	const auto out_of = [&](Upscaler u, int output) { return u != Upscaler::Game && (output == 1800 || output == 1440) ? output : caps.output_h; };
 	p.output_h        = out_of(s.upscaler, s.output);
@@ -306,7 +309,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 	};
 	const auto adds = [&](Upscaler u, int output, FrameGen fg, Source src) {
 		Add a;
-		if (u != Upscaler::Game && caps.profile) {
+		if (u != Upscaler::Game && (caps.profile || pssr_only)) {
 			const int m = UpscalerMiB(u, s.render_h, out_of(u, output), s.fit);
 			a.upscaler  = std::max(m, 0);
 			a.partial   = a.partial || m < 0;
@@ -314,7 +317,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 		a.framegen = fg == FrameGen::Fsr3 || fg == FrameGen::Fsr3Dynamic                                 ? C::kFrameGenFsr3MiB
 		             : fg == FrameGen::Mako || fg == FrameGen::MakoDynamic ? C::kFrameGenMakoMiB // (dynamic: the same history and guides)
 		                                                                   : 0;
-		a.source   = src == Source::Pssr && caps.pssr_path && u != Upscaler::Game ? C::kPssrMiB : 0;
+		a.source   = (src == Source::Pssr || pssr_only) && caps.pssr_path && u != Upscaler::Game ? C::kPssrMiB : 0;
 		return a;
 	};
 	const Add now  = adds(s.upscaler, s.output, s.framegen, s.source);
@@ -363,17 +366,17 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 	// -- Upscaler: a title with a verified profile (nativeUpscaler.cpp TitleSupported) --
 	{
 		auto& r    = p.Row(RowKey::Upscaler);
-		r.visible  = caps.profile;
-		r.when     = When::Apply;
+		r.visible  = caps.profile || pssr_only;
+		r.when     = pssr_only ? When::NextStart : When::Apply; // (the route installs at start)
 		r.selected = static_cast<int>(s.upscaler);
 		for (int i = 0; i < static_cast<int>(Upscaler::Count); i++) {
 			const auto u = static_cast<Upscaler>(i);
 			auto&      o = r.options[static_cast<size_t>(i)];
-			o.when       = When::Apply;
+			o.when       = r.when;
 			const bool hlx = u == Upscaler::Fsr4Lite || u == Upscaler::Fsr4Full || u == Upscaler::Dlss;
 			if (hlx && !caps.hlx_missing.empty()) Off(o, caps.hlx_missing); // (the run script's hlx_setup: G47 A1)
 			if (u == Upscaler::Fsr4Full && !caps.hlx_full) Off(o, "missing:hlx_full"); // (UpscalerAvailable)
-			// HLX DLSS is built on each PC (kytyps5-setup-helix-dlss.sh): not during play, where it took GTA VI from 31 to
+			// HLX DLSS is built on each PC (kytyps5-setup-helix-dlss.sh): not during play, where it took PPSA38500 from 31 to
 			// 27 fps and the box to 65 MB free for 25+ minutes (gaps.md G65), but before a game: the Decky plugin's Setup
 			// tab, --setup-helix-dlss, or the run script at the next start.
 			if (u == Upscaler::Dlss && !caps.hlx_dlss) Off(o, "missing:hlx_dlss");
@@ -390,15 +393,16 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 	// -- Image source: a PSSR path, and a Kyty upscaler to run on it (dependency: hidden otherwise) --
 	{
 		auto& r    = p.Row(RowKey::Source);
-		r.visible  = caps.pssr_path && caps.profile && kyty;
+		r.visible  = caps.pssr_path && kyty;
 		r.when     = When::NextStart;
 		r.selected = pssr ? 1 : 0;
 		for (auto& o: r.options) o.when = When::NextStart;
+		if (pssr_only) Off(r.options[0], "no_hook"); // (Standard: no upscaler profile, nothing else to feed the upscaler)
 		auto& o = Opt(r, RowKey::Source, "pssr");
 		// pssrUnlockInstall.h: frame generation off, FSR 3 (fixed, dynamic or automatic), or MAKO FG with Kyty's
 		// runtime; no output size.
 		if ((s.framegen == FrameGen::Mako || s.framegen == FrameGen::MakoDynamic) && !s.mako_kyty) Off(o, Code("needs", RowKey::FrameGen, "off"));
-		if (s.output != 0) Off(o, Code("needs", RowKey::Output, "game"));
+		if (s.output == 1080) Off(o, Code("needs", RowKey::Output, "game")); // (1800 / 1440: the route's HLX output)
 		if (!caps.pssr_path) Off(o, "no_hook");
 		memory(o, adds(s.upscaler, s.output, s.framegen, Source::Pssr));
 	}
@@ -459,7 +463,7 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 	}
 
 	// -- Output: 1800 / 1440 with a Kyty upscaler where the title takes them; 1080 with the game's own where checked
-	//    (run script KYTY_MENU_OUTPUT_HLX / _GAME, nativeUpscaler.cpp TargetHeight); none on the PSSR route --
+	//    (run script KYTY_MENU_OUTPUT_HLX / _GAME, nativeUpscaler.cpp TargetHeight; on the PSSR route its HLX output) --
 	{
 		auto& r    = p.Row(RowKey::Output);
 		r.when     = When::NextStart;
@@ -471,7 +475,6 @@ Plan Resolve(const TitleCaps& caps, const ImageSettings& s, const DisplayState& 
 			// HLX keeps 4K for an output below the render size (nativeUpscaler.cpp TargetHeight: hlx_output_kept; G47 B8)
 			if (kyty && s.render_h > h) Off(o, "below_render");
 			if (!kyty) Off(o, Code("not_with", RowKey::Upscaler, "game"));
-			if (pssr && caps.pssr_path && kyty) Off(o, Code("not_with", RowKey::Source, "pssr"));
 			if (kyty) memory(o, adds(s.upscaler, h, s.framegen, s.source));
 		}
 		auto& o1080 = Opt(r, RowKey::Output, "1080");
@@ -679,10 +682,11 @@ std::string StatusLine(const Plan& plan, const TitleCaps& caps, const ImageSetti
 	} else {
 		line += "the game's size";
 	}
-	const bool kyty = caps.profile && s.upscaler != Upscaler::Game;
+	const bool pssr_only = caps.pssr_path && !caps.profile;
+	const bool kyty      = (caps.profile || pssr_only) && s.upscaler != Upscaler::Game;
 	const bool pssr_refused = std::any_of(plan.fallbacks.begin(), plan.fallbacks.end(), [](const Fallback& f) { return f.row == "source"; });
-	if (kyty && s.source == Source::Pssr && caps.pssr_path && !pssr_refused) line += " \xc2\xb7 PSSR"; // (refused: its fallback says so)
-	line += std::string(" \xe2\x86\x92 ") + (caps.profile ? OptionLabel(RowKey::Upscaler, static_cast<int>(s.upscaler)) : "the game's upscaler");
+	if (kyty && (s.source == Source::Pssr || pssr_only) && caps.pssr_path && !pssr_refused) line += " \xc2\xb7 PSSR"; // (refused: its fallback says so)
+	line += std::string(" \xe2\x86\x92 ") + (caps.profile || pssr_only ? OptionLabel(RowKey::Upscaler, static_cast<int>(s.upscaler)) : "the game's upscaler");
 	line += " \xe2\x86\x92 " + std::to_string(plan.output_h) + "p";
 	line += std::string(" \xc2\xb7 FG ") + (s.framegen == FrameGen::Off ? "off" : OptionLabel(RowKey::FrameGen, static_cast<int>(s.framegen)));
 	if (s.fps_cap < 0) {

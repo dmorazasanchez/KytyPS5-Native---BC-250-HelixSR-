@@ -168,6 +168,7 @@ export interface GameInfo {
   refresh_hz: number;
   // KYTY_UPSCALER / KYTY_FLIP_RATE set in the game's env file, which wins over the menu file.
   env_sets: Record<string, string>;
+  env_starts?: Record<string, string>;
   // The game's title-defaults turn native ray tracing on; rt: not switched off (KYTY_NATIVE_RT=0, env file).
   rt_available: boolean;
   rt: boolean;
@@ -324,7 +325,7 @@ export type PlanRow = { key: string; visible: boolean; when: string; selected: s
 // "kyty" from the emulator; text is "asked X, running Y: why".
 export type PlanFallback = { row: string; asked: string; running: string; why: string; source: string; text: string };
 export type ImagePlan = { schema: string; title: string; status: string; memory: { line: string }; rows: PlanRow[]; fallbacks?: PlanFallback[] };
-export type ImagePlanInfo = { plan: ImagePlan | null; values: Record<string, string>; env_sets: Record<string, string>; stale?: boolean };
+export type ImagePlanInfo = { plan: ImagePlan | null; values: Record<string, string>; env_sets: Record<string, string>; env_starts?: Record<string, string>; stale?: boolean };
 export const getImagePlan = callable<[titleId: string], ImagePlanInfo>("get_image_plan");
 export const setImageOption = callable<[titleId: string, key: string, value: string], Result>("set_image_option");
 export const setUpscalePreset = callable<[titleId: string, preset: string], Result>("set_upscale_preset");

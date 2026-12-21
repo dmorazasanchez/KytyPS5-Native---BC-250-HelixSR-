@@ -1,3 +1,4 @@
+#include "common/liveFlags.h"
 #include "common/abi.h"
 #include "common/aprArchiveCache.h"
 #include "common/archive.h"
@@ -859,8 +860,28 @@ static void LogRefusedAppend(const char* why, uint64_t command_buffer, const Com
 	             header ? ReadCommandBufferUnchecked<uint32_t>(command_buffer + COMMAND_BUFFER_TYPE_OFFSET) : 0u);
 }
 
+// #70: KYTY_AMPR_CMDBUF_OVERFLOW=1 (live, off by default until it has more game tests): a record that no longer fits
+// the title's command buffer is still accepted. Kyty runs the commands from state.commands, not from the guest buffer,
+// so the record is kept there, the header's offset and count still advance, and only the copy into guest memory is
+// skipped (it goes to a scratch buffer instead), so nothing is written past the buffer. Off: refused, as before (a
+// title that checks the result stops on int 0x41). AnyPS5 grows the buffer for the same reason (AnyPS5#11727).
+static bool CommandBufferOverflowOn() {
+	static const Common::Live::Int overflow("KYTY_AMPR_CMDBUF_OVERFLOW", 0);
+	return overflow.Get() != 0;
+}
+
+// Where a record's bytes go: the guest buffer, or (past a full buffer, see above) a scratch buffer nobody reads.
+static void* CommandBufferRecordAddress(const CommandBufferState* state, bool in_guest, uint64_t record_size) {
+	alignas(16) static thread_local uint8_t scratch[64];
+	if (in_guest) {
+		return reinterpret_cast<void*>(state->buffer + state->write_offset);
+	}
+	return record_size <= sizeof(scratch) ? scratch : nullptr;
+}
+
 static bool EnsureCommandBufferRecordSpace(uint64_t command_buffer, CommandBufferState* state,
-                                           uint64_t record_size) {
+                                           uint64_t record_size, bool* in_guest) {
+	*in_guest       = true;
 	const char* why = nullptr;
 	if (state == nullptr || record_size == 0) {
 		why = "no state or empty record";
@@ -869,6 +890,17 @@ static bool EnsureCommandBufferRecordSpace(uint64_t command_buffer, CommandBuffe
 	} else if (state->buffer == 0) {
 		why = "no buffer";
 	} else if (record_size > state->size || state->write_offset > state->size - record_size) {
+		if (CommandBufferOverflowOn() && state->write_offset + record_size <= std::numeric_limits<uint32_t>::max()) {
+			static std::atomic<uint32_t> told {0};
+			if (told.fetch_add(1, std::memory_order_relaxed) == 0) {
+				std::fprintf(stderr,
+				             "ampr: command buffer 0x%llx full (size %llu), keeping records past it outside guest memory "
+				             "(KYTY_AMPR_CMDBUF_OVERFLOW); said once\n",
+				             static_cast<unsigned long long>(command_buffer), static_cast<unsigned long long>(state->size));
+			}
+			*in_guest = false;
+			return true;
+		}
 		why = "full";
 	} else if (!ValidateCommandBufferBacking(state)) {
 		why = "buffer not in guest memory";
@@ -1138,14 +1170,18 @@ static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32
 	}
 
 	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size)) {
+	bool  in_guest = true;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size, &in_guest)) {
 		return false;
 	}
 
 	const auto record_offset = state.write_offset;
-	std::memset(reinterpret_cast<void*>(state.buffer + record_offset), 0,
-	            static_cast<size_t>(record_size));
-	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), &opcode, sizeof(opcode));
+	void* record_addr = CommandBufferRecordAddress(&state, in_guest, record_size);
+	if (record_addr == nullptr) {
+		return false;
+	}
+	std::memset(record_addr, 0, static_cast<size_t>(record_size));
+	std::memcpy(record_addr, &opcode, sizeof(opcode));
 	state.commands.push_back({record_offset, CommandBufferState::ReadFileCommand {
 	                                             file_id, destination, size, file_offset}});
 	if (!CommitCommandBufferRecord(command_buffer, &state, record_size)) {
@@ -1178,13 +1214,17 @@ static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_
 	}
 
 	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE)) {
+	bool  in_guest = true;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE, &in_guest)) {
 		return false;
 	}
 
 	const auto record_offset = state.write_offset;
-	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), record.data(),
-	            record.size());
+	void*      record_addr   = CommandBufferRecordAddress(&state, in_guest, KERNEL_EVENT_RECORD_SIZE);
+	if (record_addr == nullptr) {
+		return false;
+	}
+	std::memcpy(record_addr, record.data(), record.size());
 	state.commands.push_back(
 	    {record_offset, CommandBufferState::KernelEventCommand {eq, id, data}});
 	return CommitCommandBufferRecord(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE);
@@ -1342,11 +1382,15 @@ static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::Com
 	}
 
 	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size)) {
+	bool  in_guest = true;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size, &in_guest)) {
 		return false;
 	}
 
-	auto* record_addr    = reinterpret_cast<void*>(state.buffer + state.write_offset);
+	auto* record_addr = CommandBufferRecordAddress(&state, in_guest, record_size);
+	if (record_addr == nullptr) {
+		return false;
+	}
 	std::memset(record_addr, 0, static_cast<size_t>(record_size));
 	state.commands.push_back({state.write_offset, std::move(command)});
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
@@ -2251,12 +2295,16 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) 
 	}
 
 	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size)) {
+	bool  in_guest = true;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size, &in_guest)) {
 		return false;
 	}
 
-	std::memset(reinterpret_cast<void*>(state.buffer + state.write_offset), 0,
-	            static_cast<size_t>(record_size));
+	void* record_addr = CommandBufferRecordAddress(&state, in_guest, record_size);
+	if (record_addr == nullptr) {
+		return false;
+	}
+	std::memset(record_addr, 0, static_cast<size_t>(record_size));
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
 

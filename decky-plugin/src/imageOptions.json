@@ -270,34 +270,34 @@
     },
     {
       "key": "output",
-      "label": "Output",
-      "group": "display",
+      "label": "Upscale to",
+      "group": "graphics",
       "menu_key": "KYTY_UPSCALE_OUTPUT",
-      "description": "How big the upscaled image is before Kyty shows it; the screen shows it scaled.",
+      "description": "The size the upscaler produces. Smaller is faster and uses less memory; the screen scales it to fit.",
       "options": [
         {
           "key": "game",
           "value": "",
-          "label": "4K (PS5)",
-          "description": "The 4K output a PS5 reports."
+          "label": "4K (as on PS5)",
+          "description": "The 4K image a PS5 makes."
         },
         {
           "key": "1800",
           "value": "1800",
-          "label": "3200 x 1800",
-          "description": "The Kyty upscaler outputs 1800p."
+          "label": "1800p",
+          "description": "The Kyty upscaler makes a 3200 x 1800 image."
         },
         {
           "key": "1440",
           "value": "1440",
-          "label": "2560 x 1440",
-          "description": "The Kyty upscaler outputs 1440p."
+          "label": "1440p",
+          "description": "The Kyty upscaler makes a 2560 x 1440 image."
         },
         {
           "key": "1080",
           "value": "1080",
-          "label": "1920 x 1080",
-          "description": "The game is told of a 1080p output (its own upscaler)."
+          "label": "1080p (game's upscaler)",
+          "description": "The game is told of a 1080p screen and upscales to it with its own upscaler."
         }
       ]
     },
@@ -423,7 +423,7 @@
       "label": "MAKO FG HUD mask",
       "group": "advanced",
       "menu_key": "KYTY_MAKO_FG_HUD_MASK",
-      "description": "With Kyty's runtime: keeps the HUD in place in generated frames, found by comparing each frame with the game's HUD-less frame (fixed HUD text no longer looks doubled). Needs a profile with a HUD-less frame. No measurable fps cost, +0.4 ms to ready (n=3, one title).",
+      "description": "With Kyty's runtime: MAKO FG interpolates the game's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene. Needs a profile with a HUD-less frame. Not measured yet.",
       "options": [
         {
           "key": "on",
@@ -749,19 +749,19 @@
   "titles": [
     {
       "title": "PPSA38500",
-      "name": "GTA VI",
+      "name": "PPSA38500",
       "budget_mib": null
     },
     {
       "title": "PPSA01547",
       "region_of": "PPSA38500",
-      "name": "GTA VI",
+      "name": "PPSA38500",
       "budget_mib": null
     },
     {
       "title": "PPSA29660",
       "region_of": "PPSA38500",
-      "name": "GTA VI",
+      "name": "PPSA38500",
       "budget_mib": null
     },
     {
@@ -830,7 +830,7 @@
       "ms": 4.4,
       "mib": null,
       "n": 2,
-      "source": "ISSUES.md 2026-12-11 13:47 GTA VI D2 series"
+      "source": "ISSUES.md 2026-12-11 13:47 PPSA38500 D2 series"
     },
     {
       "row": "upscaler",

@@ -1,0 +1,35 @@
+#version 450
+// Kyty's own MAKO FG runtime (makoRuntime.cpp): the title's HUD-less frame (the frame generation guides' `hudless`
+// plane: the scene before the UI, in the real frame's format) into a history image, so MAKO FG interpolates the scene
+// without the HUD; makoHudPaste.comp puts the newest real frame's HUD back on the generated frame. Kyty's code, GPL-2.
+//
+// Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kMakoHudlessSpv -o makoHudless.spv.h makoHudless.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly buffer Guides {
+	uint g[];
+};
+layout(binding = 1) writeonly uniform image2D u_dst; // format-less store (shaderStorageImageWriteWithoutFormat)
+
+layout(push_constant) uniform Pc {
+	ivec2 size;
+	uint  hl_offset; // in 4-byte words
+	uint  hl_pitch;  // in texels
+	uint  packed10;  // 1: A2B10G10R10, 0: R8G8B8A8
+} pc;
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= pc.size.x || p.y >= pc.size.y) {
+		return;
+	}
+	const uint v = g[pc.hl_offset + uint(p.y) * pc.hl_pitch + uint(p.x)];
+	vec4 c;
+	if (pc.packed10 != 0u) {
+		c = vec4(float(v & 1023u), float((v >> 10u) & 1023u), float((v >> 20u) & 1023u), 0.0) / 1023.0;
+		c.a = float(v >> 30u) / 3.0;
+	} else {
+		c = unpackUnorm4x8(v);
+	}
+	imageStore(u_dst, p, c);
+}

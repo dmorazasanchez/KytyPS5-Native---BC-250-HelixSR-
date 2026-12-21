@@ -9,7 +9,7 @@
 #include <vector>
 
 // ActionScript 3 bytecode (ABC) inside Scaleform GFx movies, for the controller-glyph switch (design-pad-glyphs.md,
-// KYTY_PAD_GLYPHS). Two edits of GTA VI's UI movies, both proven in game (P0g2/P0h, 2026-12-18):
+// KYTY_PAD_GLYPHS). Two edits of PPSA38500's UI movies, both proven in game (P0g2/P0h, 2026-12-18):
 //  - AddPlatformSets: the icon movie gets copies of its `platform_ps5.input_icons::Main_Button_<n>` classes under
 //    `platform_<tag>` packages, inside its one ABC block (copies in extra blocks are not found by the game);
 //  - AddPlatformReinit: `InputIconV2.init` calls `initPlatformPackagePath` first, so each prompt reads the platform

@@ -2236,6 +2236,9 @@ bool Enabled() {
 bool Dynamic() {
 	return false;
 }
+bool Mako() {
+	return false;
+}
 bool Active() {
 	return false;
 }

@@ -32,7 +32,7 @@ void Check(bool value, const char* message) {
 }
 
 void TestPicture() {
-	const auto& r = PadGlyphs::GtaVi01002001();
+	const auto& r = PadGlyphs::Ppsa38500V01002001();
 	auto        head = r.picture.head;
 	std::string why;
 	Check(PadGlyphs::CheckPicture(r, head.data(), head.size(), r.picture.file_size, &why), "picture: the analysed file");
@@ -65,7 +65,7 @@ void TestChoice() {
 	Check(!c.on && !c.valid, "unknown: off, reported");
 	Check(std::strcmp(PadGlyphs::Tag(Pad::Xbox), "Xbx") == 0 && std::strcmp(PadGlyphs::Tag(Pad::Switch), "Nsw") == 0, "tags");
 	Check(PadGlyphs::NormalizeGuestPath("/app0/./data//data/ui/./x.rpf") == "/app0/data/data/ui/x.rpf", "guest path normalised");
-	Check(PadGlyphs::NormalizeGuestPath(PadGlyphs::GtaVi01002001().loose) == PadGlyphs::GtaVi01002001().loose, "recipe path normal");
+	Check(PadGlyphs::NormalizeGuestPath(PadGlyphs::Ppsa38500V01002001().loose) == PadGlyphs::Ppsa38500V01002001().loose, "recipe path normal");
 	Check(PadGlyphs::Fnv("", 0) == 0xcbf29ce484222325ull && PadGlyphs::Fnv("a", 1) == 0xaf63dc4c8601ec8cull, "FNV-1a");
 	auto names = PadGlyphs::GlyphNames();
 	auto has   = [&](const char* n) { return std::find(names.begin(), names.end(), n) != names.end(); };
@@ -104,7 +104,7 @@ struct Image {
 };
 
 Image GoodImage() {
-	const auto& r = PadGlyphs::GtaVi01002001();
+	const auto& r = PadGlyphs::Ppsa38500V01002001();
 	Image       im;
 	im.Put(r.signature_skip.at, r.signature_skip.off.data(), r.signature_skip.off.size());
 	im.Put(r.os_name, "Ps5", 4);
@@ -116,7 +116,7 @@ Image GoodImage() {
 }
 
 void TestCheck() {
-	const auto& r = PadGlyphs::GtaVi01002001();
+	const auto& r = PadGlyphs::Ppsa38500V01002001();
 	std::string why;
 	Image       im = GoodImage();
 	Check(PadGlyphs::CheckExecutable(r, im.Reader(), &why), "analysed executable accepted");
@@ -242,7 +242,7 @@ int RealCheck(char** argv, int argc) {
 	EbootFile e;
 	Check(e.Open(argv[1]), "open eboot");
 	PadGlyphs::Reader read = [&](uint64_t va, void* dst, size_t n) { return e.Read(va, dst, n); };
-	const auto&       r    = PadGlyphs::GtaVi01002001();
+	const auto&       r    = PadGlyphs::Ppsa38500V01002001();
 	std::string       why;
 	bool              exe = PadGlyphs::CheckExecutable(r, read, &why);
 	std::printf("executable check: %s\n", exe ? "ok" : why.c_str());

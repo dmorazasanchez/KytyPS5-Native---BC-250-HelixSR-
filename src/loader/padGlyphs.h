@@ -1,7 +1,7 @@
 #ifndef KYTY_LOADER_PAD_GLYPHS_H_
 #define KYTY_LOADER_PAD_GLYPHS_H_
 
-// Controller glyphs that follow the pad in use (design-pad-glyphs.md; KYTY_PAD_GLYPHS, off by default). For GTA VI
+// Controller glyphs that follow the pad in use (design-pad-glyphs.md; KYTY_PAD_GLYPHS, off by default). For PPSA38500
 // 01.002.001 (PPSA38500), at start:
 //  - the executable is checked byte for byte at every place this touches (another version: nothing is done);
 //  - the game's prompt archive (scaleform_platform_ps5.rpf, nested in the user's data_concat.rpf) gets its table
@@ -15,7 +15,7 @@
 //    icons ("platform_ps5.input_icons.Main_Button_%d") get the set's three letters (Ps5 / Xbx / Stm / Nsw), now and
 //    whenever player 1's pad changes kind (KYTY_PAD_GLYPHS=auto), or once (a fixed choice). Prompts already on screen
 //    change when the game sets them up again.
-// The idea, the signature skip and the Steam Controller picture come from Cralant's GTAVI-controller-patch.
+// The idea, the signature skip and the Steam Controller picture come from Cralant's controller patch.
 // Not covered: the HUD's MeterMicrogame prompts (their own copy of the platform path); other titles.
 #include "loader/gfxSvg.h"
 #include "loader/rpf9Archive.h"
@@ -70,7 +70,7 @@ struct Recipe {
 		std::vector<uint8_t> head;          // the file's first bytes (header and texture descriptors) as analysed
 	} picture;
 };
-const Recipe& GtaVi01002001();
+const Recipe& Ppsa38500V01002001();
 
 using Reader = std::function<bool(uint64_t rva, void* dst, size_t size)>;
 

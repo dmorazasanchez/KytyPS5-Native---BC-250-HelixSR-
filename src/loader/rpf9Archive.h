@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-// RPF9 archives of GTA VI (PPSA38500) for the controller-glyph switch (design-pad-glyphs.md, KYTY_PAD_GLYPHS): turn a
+// RPF9 archives of PPSA38500 for the controller-glyph switch (design-pad-glyphs.md, KYTY_PAD_GLYPHS): turn a
 // nested archive's encrypted table of contents into a plain one and replace one stored file in it. Nothing here
 // touches the game: the caller hands in the archive's bytes and a reader of the game's own executable, and serves the
 // result as a loose file.
@@ -30,8 +30,8 @@ struct EbootLayout {
 	uint32_t root_key_id; // key of the table's first stream
 };
 
-// GTA VI 01.002.001 (ViceViewerVI's addresses; the root key id and loader address match the user's eboot read).
-EbootLayout GtaVi010020001();
+// PPSA38500 01.002.001 (ViceViewerVI's addresses; the root key id and loader address match the user's eboot read).
+EbootLayout Ppsa38500V010020001();
 
 // Reads `size` bytes at executable virtual address `va`; false when unmapped.
 using EbootReader = std::function<bool(uint64_t va, void* dst, size_t size)>;

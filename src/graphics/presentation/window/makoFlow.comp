@@ -3,15 +3,35 @@
 // generation guides, nativeUpscaler.h FgFrame) into the flow tensor MAKO FG's compositor reads. Kyty's code, GPL-2.
 //
 // Input: the guide buffer (R16G16_FLOAT motion and R32_FLOAT depth planes at the guide size; previous position =
-// current + mv * mv_scale, in guide pixels). Each pixel takes the motion of the nearest surface (by depth) in its 3x3
-// neighbourhood, so a moving object's edge keeps the object's motion (as FSR 3 dilates its vectors).
+// current + mv * mv_scale, in guide pixels).
 //
 // Output: 8 planes of fp32 at the guide size (cstep = w * h), pixels of the guide size, pointing backward from the
 // generated frame at time t: (F0x, F0y, F1x, F1y) into frame A (earlier) and frame B (later), written twice (planes
 // 0..3 and 4..7; with an all-zero mask the compositor reads 4..7). For a point that sits at q in B and moved there from
-// q + m in A: at time t it is at q + (1 - t) m, so F0 = t m and F1 = -(1 - t) m, with m read at the generated pixel.
+// q + m in A: at time t it is at q + (1 - t) m, so F0 = t m and F1 = -(1 - t) m.
 // With the HUD mask (zero_static = 1), planes 0..3 hold zero motion instead: the compositor reads them where the mask
 // says a static overlay is, so the HUD stays in place while the scene under it moves.
+//
+// The motion field at time t, made by moving every pixel of B to where it is at t, in four passes (and a fifth for the fill). (Reading B's motion at
+// the generated pixel instead puts each object's motion where the object is in B, not where it is at time t: when the
+// camera turns around a figure, the strip beside it got the wrong surface's motion and one warp landed on the figure,
+// a dark copy of its edge in the generated frame; user report 2026-12-20.)
+//   1 clear: the scratch planes 8..11 (uint) to 0.
+//   2 splat: each pixel q of B goes to the 2x2 pixels around q + (1 - t) m (plane 8; a 2x2 footprint, so a surface
+//     that turns or stretches leaves fewer cracks) and to round(q + m), its place in A (plane 9), with atomicMax of its
+//     nearness (the depth as a monotonic uint, larger = nearer): the nearer surface wins.
+//   3 resolve: the winner at t writes its motion (plane 10, half2) and its class (plane 11): 2 when a nearer surface
+//     wins its place in A (hidden in A: only frame B shows it), else 1 (both).
+//   4 flow: a pixel no surface of B reached is a hole. Its border is the first reached pixel on each of 8 rays (out to
+//     128 pixels). If the border holds both a near and a far surface (nearness ratio above 1.25: a figure against the
+//     background), the hole is background hidden in B: the farthest border surface's motion, class 3 (only frame A
+//     shows it). Otherwise it is a crack inside one surface (a head turning spreads its pixels apart): the closest
+//     border pixel's motion and class. (A crack wider than one pixel was taken for a hole before, and the fill then
+//     copied the background from A into the hair: light streaks.) Then
+//     F0, F1 as above, and the class into plane 9 (0 none found, 1 both, 2 B only, 3 A only).
+//   5 weights: the 3x3 share of A-only and B-only pixels around each pixel (half2 in plane 8), so a lone classed pixel
+//     falls below one half and the boundary makoFill.comp draws from the bilinear weights is smooth, not 4-px blocks.
+// Planes 8..11 are scratch (EnsureFlow); the dump copies planes 0..7.
 //
 // Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kMakoFlowSpv -o makoFlow.spv.h makoFlow.comp
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -19,8 +39,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) readonly buffer Guides {
 	uint g[];
 };
-layout(std430, binding = 1) writeonly buffer Flow {
-	float f[];
+layout(std430, binding = 1) coherent buffer Flow {
+	uint f[];
 };
 
 layout(push_constant) uniform Pc {
@@ -33,13 +53,40 @@ layout(push_constant) uniform Pc {
 	float t;
 	uint  inverted;     // 1: larger depth is nearer
 	uint  zero_static;  // 1: planes 0..3 zero (the HUD's set)
+	uint  pass;         // 1..5 (above)
 } pc;
 
 float Depth(ivec2 p) {
 	return uintBitsToFloat(g[pc.depth_offset + uint(p.y) * pc.depth_pitch + uint(p.x)]);
 }
 vec2 Motion(ivec2 p) {
-	return unpackHalf2x16(g[pc.mv_offset + uint(p.y) * pc.mv_pitch + uint(p.x)]) * pc.mv_scale;
+	vec2 m = unpackHalf2x16(g[pc.mv_offset + uint(p.y) * pc.mv_pitch + uint(p.x)]) * pc.mv_scale;
+	return any(isnan(m)) || any(isinf(m)) ? vec2(0.0) : m;
+}
+// Nearness as a uint that grows toward the camera (0 is kept for "nothing here").
+uint Key(float d) {
+	d = isnan(d) ? 0.0 : clamp(d, 0.0, 1.0);
+	const uint k = pc.inverted != 0u ? floatBitsToUint(d) : floatBitsToUint(1.0 - d);
+	return max(k, 1u);
+}
+float Near(uint k) {
+	return uintBitsToFloat(k);
+}
+
+void WriteFlow(uint i, uint cstep, vec2 m) {
+	const vec2 f0 = pc.t * m;
+	const vec2 f1 = -(1.0 - pc.t) * m;
+	for (uint s = 0u; s < 2u; s++) {
+		const float k = s == 0u && pc.zero_static != 0u ? 0.0 : 1.0;
+		f[(s * 4u + 0u) * cstep + i] = floatBitsToUint(k * f0.x);
+		f[(s * 4u + 1u) * cstep + i] = floatBitsToUint(k * f0.y);
+		f[(s * 4u + 2u) * cstep + i] = floatBitsToUint(k * f1.x);
+		f[(s * 4u + 3u) * cstep + i] = floatBitsToUint(k * f1.y);
+	}
+}
+
+bool Inside(ivec2 p) {
+	return p.x >= 0 && p.y >= 0 && p.x < pc.size.x && p.y < pc.size.y;
 }
 
 void main() {
@@ -47,32 +94,99 @@ void main() {
 	if (p.x >= pc.size.x || p.y >= pc.size.y) {
 		return;
 	}
-	ivec2 best   = p;
-	float best_d = Depth(p);
-	for (int dy = -1; dy <= 1; dy++) {
-		for (int dx = -1; dx <= 1; dx++) {
-			const ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), pc.size - 1);
-			const float d = Depth(q);
-			const bool  nearer = pc.inverted != 0u ? d > best_d : d < best_d;
-			if (nearer) {
-				best   = q;
-				best_d = d;
-			}
-		}
-	}
-	vec2 m = Motion(best);
-	if (any(isnan(m)) || any(isinf(m))) {
-		m = vec2(0.0);
-	}
-	const vec2 f0 = pc.t * m;
-	const vec2 f1 = -(1.0 - pc.t) * m;
 	const uint cstep = uint(pc.size.x) * uint(pc.size.y);
 	const uint i     = uint(p.y) * uint(pc.size.x) + uint(p.x);
-	for (uint s = 0u; s < 2u; s++) {
-		const float k = s == 0u && pc.zero_static != 0u ? 0.0 : 1.0;
-		f[(s * 4u + 0u) * cstep + i] = k * f0.x;
-		f[(s * 4u + 1u) * cstep + i] = k * f0.y;
-		f[(s * 4u + 2u) * cstep + i] = k * f1.x;
-		f[(s * 4u + 3u) * cstep + i] = k * f1.y;
+	const uint KT = 8u * cstep, KA = 9u * cstep, MT = 10u * cstep, CL = 11u * cstep;
+
+	if (pc.pass == 1u) {
+		f[KT + i] = 0u;
+		f[KA + i] = 0u;
+		f[MT + i] = 0u;
+		f[CL + i] = 0u;
+		return;
 	}
+	const vec2  m   = Motion(p);
+	const uint  key = Key(Depth(p));
+	const ivec2 pa  = ivec2(floor(vec2(p) + m + 0.5));
+	const vec2  pos = vec2(p) + (1.0 - pc.t) * m;
+	const ivec2 p00 = ivec2(floor(pos));
+	if (pc.pass == 2u) {
+		for (int k = 0; k < 4; k++) {
+			const ivec2 q = p00 + ivec2(k & 1, k >> 1);
+			if (Inside(q)) atomicMax(f[KT + uint(q.y) * uint(pc.size.x) + uint(q.x)], key);
+		}
+		if (Inside(pa)) atomicMax(f[KA + uint(pa.y) * uint(pc.size.x) + uint(pa.x)], key);
+		return;
+	}
+	if (pc.pass == 3u) {
+		uint cls = 1u;
+		if (Inside(pa)) {
+			const float na = Near(f[KA + uint(pa.y) * uint(pc.size.x) + uint(pa.x)]);
+			if (na > Near(key) * 1.02 + 1e-6) cls = 2u; // a nearer surface covers this one's place in A
+		}
+		for (int k = 0; k < 4; k++) {
+			const ivec2 q = p00 + ivec2(k & 1, k >> 1);
+			if (!Inside(q)) continue;
+			const uint j = uint(q.y) * uint(pc.size.x) + uint(q.x);
+			if (f[KT + j] != key) continue;
+			f[MT + j] = packHalf2x16(m);
+			f[CL + j] = cls;
+		}
+		return;
+	}
+	if (pc.pass == 5u) {
+		float wa = 0.0, wb = 0.0;
+		for (int dy = -1; dy <= 1; dy++) {
+			for (int dx = -1; dx <= 1; dx++) {
+				const ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), pc.size - 1);
+				const uint  c = f[KA + uint(q.y) * uint(pc.size.x) + uint(q.x)];
+				wa += c == 3u ? 1.0 / 9.0 : 0.0;
+				wb += c == 2u ? 1.0 / 9.0 : 0.0;
+			}
+		}
+		f[KT + i] = packHalf2x16(vec2(wa, wb));
+		return;
+	}
+	// pass 4
+	vec2 mt  = vec2(0.0);
+	uint cls = 0u;
+	if (f[KT + i] != 0u) {
+		mt  = unpackHalf2x16(f[MT + i]);
+		cls = f[CL + i];
+	} else {
+		const ivec2 dir[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
+		const int   steps[14] = int[14](1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128);
+		float far_n = 3.0e38, near_n = 0.0;
+		uint  far_j = 0xffffffffu, close_j = 0xffffffffu;
+		int   close_s = 1000;
+		for (int r = 0; r < 8; r++) {
+			for (int n = 0; n < 14; n++) {
+				const ivec2 q = p + dir[r] * steps[n];
+				if (!Inside(q)) break;
+				const uint j = uint(q.y) * uint(pc.size.x) + uint(q.x);
+				const uint k = f[KT + j];
+				if (k == 0u) continue;
+				const float nk = Near(k); // the first reached pixel on this ray: part of the hole's border
+				if (nk < far_n) {
+					far_n = nk;
+					far_j = j;
+				}
+				near_n = max(near_n, nk);
+				if (steps[n] < close_s) {
+					close_s = steps[n];
+					close_j = j;
+				}
+				break;
+			}
+		}
+		if (far_j != 0xffffffffu && near_n > far_n * 1.25 + 1e-6) {
+			mt  = unpackHalf2x16(f[MT + far_j]);
+			cls = 3u;
+		} else if (close_j != 0xffffffffu) {
+			mt  = unpackHalf2x16(f[MT + close_j]);
+			cls = f[CL + close_j];
+		}
+	}
+	f[KA + i] = cls; // the final class goes to plane 9 (pass 4 reads planes 8, 10 and 11 only)
+	WriteFlow(i, cstep, mt);
 }

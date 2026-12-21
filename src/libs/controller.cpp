@@ -1616,6 +1616,19 @@ int GetActiveControllerIdForUser(int user_id) {
 	return g_players[player]->GetActiveControllerId();
 }
 
+// KYTY_PAD_SPEAKER_PORT=controller: the pad speaker port is advertised to every pad except a DualShock 4, as it
+// was to all pads from 92374328 until 23bb9775. The title then feeds the port its controller-speaker sound
+// (PPSA38500: phone calls), and audio.cpp plays a pad speaker port that no pad takes on the main output, at
+// the speaker volume. Without it PPSA38500 plays those sounds through its own main mix for a pad without a
+// speaker, which was heard far too loud with an Xbox pad on a BC-250 (2026-12-13). Read once.
+static bool PadSpeakerPortForced() {
+	static const bool forced = [] {
+		const char* v = std::getenv("KYTY_PAD_SPEAKER_PORT");
+		return v != nullptr && std::strcmp(v, "controller") == 0;
+	}();
+	return forced;
+}
+
 // The DualSense haptics backend drives a single pad (player 1's), so the pad speaker and vibration ports
 // answer for that pad. The vibration port is advertised to every pad with rumble motors, but the pad speaker
 // only to a DualSense (or a Steam Controller (2026) whose grips take it); a DualShock 4 keeps both on the
@@ -1656,7 +1669,7 @@ static void PublishPadPorts() {
 			const auto type = SDL_GetGamepadType(pad);
 			// A DualShock 4 is the pad whose Bluetooth input stopped when a title fed both ports.
 			vibration = type != SDL_GAMEPAD_TYPE_PS4;
-			speaker   = type == SDL_GAMEPAD_TYPE_PS5;
+			speaker   = type == SDL_GAMEPAD_TYPE_PS5 || (PadSpeakerPortForced() && type != SDL_GAMEPAD_TYPE_PS4);
 			glyph_pad = GlyphsFor(SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad), type);
 			glyphs    = true;
 		}
@@ -1668,6 +1681,14 @@ static void PublishPadPorts() {
 		if (SteamGrip::Supported(id)) {
 			speaker   = true;
 			vibration = true;
+		}
+	}
+	if (PadSpeakerPortForced()) {
+		static int last = -1; // (under g_router_mutex)
+		if (last != static_cast<int>(speaker)) {
+			last = static_cast<int>(speaker);
+			std::fprintf(stderr, "[pad-ports] KYTY_PAD_SPEAKER_PORT=controller: the pad speaker port answers as %s\n",
+			             speaker ? "the controller" : "the main output (no pad, or a DualShock 4)");
 		}
 	}
 	SetActiveControllerPadPorts(speaker, vibration);

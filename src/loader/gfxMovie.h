@@ -1,7 +1,7 @@
 #ifndef LOADER_GFX_MOVIE_H_
 #define LOADER_GFX_MOVIE_H_
 
-// Builds GTA VI's prompt icon movie (input_icons.gfx, a Scaleform GFx movie: SWF tags with a "GFX" signature) with
+// Builds PPSA38500's prompt icon movie (input_icons.gfx, a Scaleform GFx movie: SWF tags with a "GFX" signature) with
 // extra icon sets drawn from Steam's controller glyphs, for the controller-glyph switch. Each set gets its own copies
 // of the icon sprites (new character ids, new DefineShape3 shapes built from the glyph's colour layers with the game's
 // black outline round the outer contours), its names in ExportAssets and SymbolClass, and its classes in the movie's
@@ -24,7 +24,7 @@ struct PlatformSet {
 	GlyphSet    glyphs;
 };
 
-// The sets tried on GTA VI (design-pad-glyphs.md): "xbox", "steamcontroller" (Steam Controller 2026), "switchpro"
+// The sets tried on PPSA38500 (design-pad-glyphs.md): "xbox", "steamcontroller" (Steam Controller 2026), "switchpro"
 bool StockGlyphSet(const std::string& pad, GlyphSet* out, std::string* error);
 
 // gfxmovie.py rebuild: the listed icons' shapes replaced in place (one set, no new classes)

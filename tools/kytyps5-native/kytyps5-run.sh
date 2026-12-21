@@ -25,8 +25,9 @@
 # forever (Ghost of Yotei stays on a black loading screen without its two).
 # <game folder>/addcont: a folder of add-on packages (each with its sce_sys/param.json), passed as
 # --addcont-dir, the way the launcher's add-ons folder setting does. A .zar cannot hold one the emulator
-# sees: --addcont-dir=<folder> names it (kytyps5-steam-sync writes the addcont folder of a folder named
-# as the .zar without .zar, beside it).
+# sees: the addcont folder of a folder named as the .zar without .zar (or .lz4.zar), beside it, is passed
+# the same way (PPSA26344-app0/addcont next to PPSA26344-app0.lz4.zar), whoever made the shortcut;
+# --addcont-dir=<folder> names any other (kytyps5-steam-sync writes it for the folder beside the .zar too).
 # ~/.config/KytyPS5-Native/present-mode/<title id> holds the game's present mode while it is not Kyty's
 # default (Mailbox): the word Fifo or Immediate on its first line. The plugin's game page writes it.
 # ~/.config/KytyPS5-Native/vblank/<title id> and ~/.config/KytyPS5-Native/vblank-default hold the refresh
@@ -149,8 +150,16 @@ if [ -f "$CONFIG/addcont/$TITLE" ]; then
 	done < "$CONFIG/addcont/$TITLE"
 fi
 [ -d "$GAME/addcont" ] && ADDCONT_ARGS+=(--addcont-dir "$GAME/addcont")
+if [ -f "$GAME" ] && [ "${GAME%.zar}" != "$GAME" ]; then
+	stem=${GAME%.zar}
+	stem=${stem%.lz4}
+	[ -d "$stem/addcont" ] && ADDCONT_DIRS=("$stem/addcont" "${ADDCONT_DIRS[@]}")
+fi
+declare -A addcont_seen=()
 for dir in "${ADDCONT_DIRS[@]}"; do
-	[ -d "$dir" ] && ADDCONT_ARGS+=(--addcont-dir "$dir")
+	key=$(realpath -m "$dir")
+	[ -d "$dir" ] && [ -z "${addcont_seen[$key]:-}" ] && ADDCONT_ARGS+=(--addcont-dir "$dir")
+	addcont_seen[$key]=1
 done
 # Shipped PS Patch System files (patches/ next to this script, or /usr/share/kytyps5-native/patches from the package):
 # a game without a patch file of its own gets the one naming its title id, copied to $CONFIG/patches/<title id>.xml with
@@ -527,7 +536,7 @@ def load(path):
         with open(path, encoding='utf-8') as f: return json.load(f)
     except (OSError, ValueError): return None
 # The in-game menu's last choice of upscaler, FSR 3.1.4 sharpening, frame generation and flip rate cap (Kyty writes $CONFIG/menu/<title id> when they are
-# switched there): it wins over title-defaults; the env file wins over it. KYTY_UPSCALE_PRESET (render resolution) and
+# switched there): it wins over title-defaults and over the env file's line for the same name (below). KYTY_UPSCALE_PRESET (render resolution) and
 # KYTY_UPSCALE_OUTPUT (output resolution) lines there are the player's choices, from the menu's rows for the next start
 # or the Decky plugin; no line = the game's own size (as on a PS5). KYTY_HLX_BACKEND (d3d12 or vulkan): the menu's HLX
 # DLSS backend row (no line: D3D12, the default). KYTY_RENDER_RESOLUTION (game, scale:<N>, fixed:<H>): the menu's and
@@ -543,14 +552,19 @@ user_output = E.get('KYTY_UPSCALE_OUTPUT', '')  # the env file's output resoluti
 menu = os.path.join(config, 'menu', title)
 export('KYTY_MENU_SETTINGS', menu, force=True)
 menu_set = set()  # the keys taken from the menu file
-# The image pipeline rows' keys (beta/image-options.json menu_key; a Decky test compares them) that the env file (or the
-# launcher) sets before the menu file is read: those win over the menu file at every start, so the Home menu greys their
-# rows with "Set by the env file" (gaps.md G21). Names only.
+# The menu and the env file (2026-12-20): for a name the menu file may hold, its line wins over the env file's, which is
+# then only the value a game starts with until the player picks one in the menu or the plugin. KYTYPS5_PIN=<names,
+# comma-separated, or all> (the env file, for a test series or a setting the menu must not change) keeps the env file's
+# value of those names: the menu file's line is not taken and the Home menu greys the row with "Set by the env file"
+# (gaps.md G21). KYTY_ENV_FILE_KEYS: the pinned image pipeline rows' keys (beta/image-options.json menu_key; a Decky
+# test compares them) that are set. Names only.
+PINNED = {x.strip() for x in E.get('KYTYPS5_PIN', '').split(',') if x.strip()}
+def pinned(k): return 'all' in PINNED or k in PINNED
 IMAGE_ROW_KEYS = ('KYTY_RENDER_RESOLUTION', 'KYTY_UPSCALER', 'KYTY_IMAGE_SOURCE', 'KYTY_SHARPEN', 'KYTY_HLX_DESPECKLE',
                   'KYTY_FRAMEGEN', 'KYTY_UPSCALE_OUTPUT', 'KYTY_FLIP_RATE', 'KYTY_HLX_BACKEND', 'KYTY_UPSCALER_FIT',
                   'KYTY_MAKO_FG_RUNTIME', 'KYTY_MAKO_FG_DRAW_AHEAD', 'KYTY_MAKO_FG_HUD_MASK', 'KYTY_MAKO_FG_PACE_LEAD',
                   'KYTYPS5_TRINITY')
-export('KYTY_ENV_FILE_KEYS', ','.join(k for k in IMAGE_ROW_KEYS if E.get(k)), force=True)
+export('KYTY_ENV_FILE_KEYS', ','.join(k for k in IMAGE_ROW_KEYS if E.get(k) and pinned(k)), force=True)
 try:
     with open(menu, encoding='utf-8') as f:
         for line in f:
@@ -560,8 +574,10 @@ try:
                      'KYTY_UPSCALER_FIT', 'KYTY_HLX_DESPECKLE', 'KYTY_PAD_GLYPHS', 'KYTY_SHARPEN', 'KYTY_IMAGE_SOURCE',
                      'KYTY_MAKO_FG_RUNTIME', 'KYTY_MAKO_FG_DRAW_AHEAD', 'KYTY_MAKO_FG_HUD_MASK', 'KYTY_MAKO_FG_PACE_LEAD')
                     or k.startswith('KYTY_POSTFX_')) \
-                    and v and not E.get(k):
-                export(k, v)
+                    and v and not (E.get(k) and pinned(k)):
+                if E.get(k) and E[k] != v:
+                    print("kytyps5-run: %s=%s from the menu file; the env file's %s is not pinned (KYTYPS5_PIN)" % (k, v, E[k]), file=sys.stderr)
+                export(k, v, force=True)
                 menu_set.add(k)
                 if k == 'KYTY_UPSCALER': user_upscaler = v
                 if k == 'KYTY_UPSCALE_PRESET': user_preset = v
@@ -573,12 +589,17 @@ if os.path.isfile(lut): export('KYTY_POSTFX_LUT', lut)
 try: version = json.loads(sys.argv[1]).get('contentVersion', '')
 except ValueError: version = ''
 # Image source PSSR (the menu's and Decky's row, KYTY_IMAGE_SOURCE=pssr): the PSSR route for a title that has one
-# (loader/pssrUnlock.h: GTA VI PPSA38500 01.002.001). Kyty checks the rest at start (pssrUnlockInstall.h) and logs why
+# (loader/pssrUnlock.h: PPSA38500 01.002.001). Kyty checks the rest at start (pssrUnlockInstall.h) and logs why
 # it refuses. An env file's KYTY_PSSR_BASE wins.
 # Another region's ID of a title Kyty's features are keyed by (beta/image-options.json "region_of"; the Decky tests check
 # this copy): gaps.md G17. Each feature checks the version and the executable's bytes itself.
 REGION_OF = {'PPSA01547': 'PPSA38500', 'PPSA29660': 'PPSA38500', 'PPSA01342': 'PPSA01341'}
-if E.get('KYTY_IMAGE_SOURCE') == 'pssr' and REGION_OF.get(title, title) == 'PPSA38500' and version == '01.002.001':
+# The titles and versions with a route (pssrUnlock.h's table). True: no upscaler profile, so a Kyty upscaler runs only on
+# the route and implies it (ImagePipeline: the Source row shows PSSR, Standard greyed).
+PSSR_ROUTES = {('PPSA38500', '01.002.001'): False, ('PPSA07631', '01.005.002'): True}
+_route = PSSR_ROUTES.get((REGION_OF.get(title, title), version))
+_kyty_up = E.get('KYTY_UPSCALER', '') in ('hlx_fsr4', 'hlx_fsr4_full', 'hlx_dlss_e', 'fsr3')
+if _route is not None and (E.get('KYTY_IMAGE_SOURCE') == 'pssr' or (_route and _kyty_up)):
     export('KYTY_PSSR_BASE', '1')
 elif E.get('KYTY_IMAGE_SOURCE') == 'pssr':
     fallback('source', 'PSSR (as on PS5 Pro)', 'Standard', 'Kyty has no PSSR route for this game or version (%s %s)' % (title, version or '?'))
@@ -587,7 +608,7 @@ def executable():  # the game's eboot.bin (read once, only when needed)
     if not _exe:
         data = b''
         try:
-            if game.endswith('.zar'):
+            if game.endswith(('.zar', '.pkg', '.fpkg')):
                 data = subprocess.run([E['EMU'], '--zar-cat', game, 'eboot.bin'], capture_output=True, timeout=120).stdout
             else:
                 with open(os.path.join(game, 'eboot.bin'), 'rb') as f: data = f.read()
@@ -860,8 +881,9 @@ if isinstance(defaults, dict):
     # streamed; e.g. fixed-size chunks for a title whose compute waits behind whole graphics buffers there.
     if stock_kernel:
         for k, v in (defaults.get('env_stock_kernel') or {}).items(): export(k, v)
-    # PPSA26344's profile is built into Kyty (nativeUpscaler.cpp Profiles::BuiltinYotei), with no file to find.
-    if E.get('KYTY_UPSCALER_PROFILE') or title == 'PPSA26344':
+    # PPSA26344's profile is built into Kyty (nativeUpscaler.cpp Profiles::BuiltinYotei), with no file to find. A title
+    # with a PSSR route (PSSR_ROUTES above) runs Kyty's upscalers on it without a profile: the helper is set up there too.
+    if E.get('KYTY_UPSCALER_PROFILE') or title == 'PPSA26344' or _route is not None:
         up = defaults.get('upscaler', '')
         hlx_ok = hlx_setup()  # also when the game starts with its own: the menu can switch to HLX during play
         # (not set up: the menu greys HLX with the reason, catalog missing:hlx_helper / missing:helixsr / missing:proton)
@@ -1043,7 +1065,8 @@ rc = (((load(shipped) or {}).get('runtime') or {}).get('resolution_controller') 
 hlx_comp = bool(taa.get('startup_render_presets') and (taa.get('upscale_composite') or {}).get('shader_hash'))
 hlx_out = title == 'PPSA26344' or (E.get('KYTY_UPSCALER_PROFILE') and (hlx_comp or (isinstance(rc, dict)
                                    and rc.get('kind') == 'level_table_override' and not taa.get('startup_render_presets'))))
-export('KYTY_MENU_OUTPUT_HLX', '1800,1440' if hlx_out else '', force=True)
+# (a title with a PSSR route: the route's HLX output takes 1800 / 1440, nativeUpscaler.cpp InitDevice)
+export('KYTY_MENU_OUTPUT_HLX', '1800,1440' if hlx_out or _route is not None else '', force=True)
 # The menu's HLX DLSS backend row (next start) needs a helper with the Vulkan route: 1, or "built" when HelixSR's
 # Vulkan kernels are built already (helixsr_setup.json beside the DLL, as helix_dlss_first_start checks below).
 try:
@@ -1063,9 +1086,9 @@ if out_h == '1080' and not hlx_run:
         export('KYTY_VIDEO_OUT_RESOLUTION', '1080', force=True)
         print('kytyps5-run: output 1080p (the player\'s, the game\'s own upscaler)', file=sys.stderr)
     elif '1080' not in out_game:
-        fallback('output', '1920 x 1080', '4K (PS5)', 'the 1080p output is not checked for this game')
+        fallback('output', "1080p (game's upscaler)", '4K (as on PS5)', 'the 1080p output is not checked for this game')
 elif out_h == '1080':
-    fallback('output', '1920 x 1080', '4K (PS5)', 'Kyty\'s upscalers have no 1080p output yet')
+    fallback('output', "1080p (game's upscaler)", '4K (as on PS5)', 'Kyty\'s upscalers have no 1080p output yet')
 # E1: HDR asked for and not given (the shell part above)
 if E.get('HDR_FB'): fallback('hdr', 'HDR', 'SDR', E['HDR_FB'])
 export('KYTY_FALLBACKS', ';'.join(FALLBACKS), force=True)  # (also empty: no stale list from the caller's environment)

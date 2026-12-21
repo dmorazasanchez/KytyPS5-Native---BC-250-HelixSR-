@@ -64,8 +64,8 @@ LIVE_SCALE_SYNC_MARK = b"KYTY_LIVE_RENDER_SCALE_SYNC=0"
 # names them.
 STREAM_GUARDS_MARK = b"KYTY_NATIVE_GPU_STREAM_GUARDS"
 ZAR_DONTNEED_MARK = b"KYTY_ZAR_DONTNEED"
-# A kyty_emulator with GTA VI's TAA-route inputs (KYTY_GTA_TEMPORAL) names the switch.
-GTA_TEMPORAL_MARK = b"KYTY_GTA_TEMPORAL"
+# A kyty_emulator with PPSA38500's TAA-route inputs (KYTY_PPSA38500_TEMPORAL) names the switch.
+PPSA38500_TEMPORAL_MARK = b"KYTY_PPSA38500_TEMPORAL"
 FG_FLOW_DIRECT_MARK = b"KYTY_FRAMEGEN_FLOW_DIRECT"
 # A kyty_emulator that handles PSSR packets on the native GPU path (KYTY_NATIVE_PSSR) names the switch.
 NATIVE_PSSR_MARK = b"KYTY_NATIVE_PSSR"
@@ -141,7 +141,7 @@ PRESENT_DCC_IMPORT_MARK = b"the presenter's driver does not offer the DCC import
 STOP_SKIP_KFD_MARK = b"stop: KFD queues left to process exit"
 MENU_LEGACY_MARK = b"game menu: KYTY_MENU_LEGACY=1: "
 # A kyty_emulator with the controller-glyph switch (KYTY_PAD_GLYPHS, loader/padGlyphs.h) names it in a log line. It acts
-# only for a title with a recipe there (GtaVi01002001 in padGlyphs.cpp); the row is shown only for those titles.
+# only for a title with a recipe there (Ppsa38500V01002001 in padGlyphs.cpp); the row is shown only for those titles.
 PAD_GLYPHS_MARK = b"KYTY_PAD_GLYPHS="
 PAD_GLYPHS_TITLES = ("PPSA38500",)
 RENDER_RES_TIER_RESIZE_MARK = b"render fixed tier: tier 3 resized to"
@@ -313,12 +313,12 @@ FLAG_TITLES = {
     "pad_glyphs": PAD_GLYPHS_TITLES,  # KYTY_PAD_GLYPHS: titles with a recipe
     "live_render_scale": (GFX_TITLE,),  # KYTY_LIVE_RENDER_SCALE (loader/liveRenderScale.h)
     "live_render_scale_sync": (GFX_TITLE,),
-    "gta_temporal": (GFX_TITLE,),  # KYTY_GTA_TEMPORAL
-    "pssr_base": (GFX_TITLE,),  # KYTY_PSSR_BASE (loader/pssrUnlock.h)
+    "ppsa38500_temporal": (GFX_TITLE,),  # KYTY_PPSA38500_TEMPORAL
+    "pssr_base": (GFX_TITLE, RENDER_RES_BOUNDS[0]),  # KYTY_PSSR_BASE (loader/pssrUnlock.h kTitles)
     "pssr_hlx": (GFX_TITLE,),  # KYTY_NATIVE_PSSR=hlx-hdr: titles with a PSSR recipe
     "pssr_live": (GFX_TITLE,),  # KYTY_PSSR_LIVE: acts only with KYTY_PSSR_BASE
     "pssr_live_fov": (GFX_TITLE,),  # KYTY_PSSR_FG_LIVE_FOV: acts only with KYTY_PSSR_BASE
-    "pssr_base_free": (GFX_TITLE,),  # KYTY_PSSR_BASE_FREE: acts only with KYTY_PSSR_BASE
+    "pssr_base_free": (GFX_TITLE, RENDER_RES_BOUNDS[0]),  # KYTY_PSSR_BASE_FREE: acts only with KYTY_PSSR_BASE
     "pssr_cb_sil": (GFX_TITLE,),  # KYTY_PSSR_CB_SIL: its PSSR route (pssr_pack.s)
     "pssr_tonemap_bridge": (GFX_TITLE,),  # KYTY_PSSR_TONEMAP_BRIDGE: its PSSR route
     "rr_mode": tuple(t for t, _ in RENDER_RES_MODE),  # KYTY_RENDER_MODE_TABLE (loader/renderModeTable.cpp)
@@ -574,10 +574,23 @@ def _image_plan(tid):
             except OSError:
                 return 0.0
         stale = max(mtime(os.path.join(MENU_DIR, tid)), mtime(os.path.join(ENV_DIR, tid))) > mtime(os.path.join(PLAN_DIR, tid + ".json"))
-    return {"plan": plan, "values": values, "env_sets": {k: env[k] for k in IMAGE_KEYS if k in env}, "stale": stale}
+    return {"plan": plan, "values": values, "env_sets": {k: env[k] for k in IMAGE_KEYS if k in env and _env_pinned(env, k)},
+            "env_starts": {k: env[k] for k in IMAGE_KEYS if k in env and not _env_pinned(env, k) and k not in menu},
+            "stale": stale}
 # ~/.config/KytyPS5-Native/env/<title id>: the game's own variables (NAME=VALUE lines, # comments), read
 # last by the launch wrapper, so they win over everything above.
 ENV_DIR = os.path.join(CONFIG_DIR, "env")
+# The menu file and the env file (the launch wrapper, 2026-12-20): for a name the menu file may hold, its line wins over
+# the env file's, which is then only what the game starts with while the menu file has no line. KYTYPS5_PIN=<names,
+# comma-separated, or all> in the env file keeps the env file's value of those names ("env_sets": the rows say so);
+# "env_starts": the env file's unpinned values of names the menu file does not hold.
+ENV_NOTE_KEYS = ("KYTY_UPSCALER", "KYTY_FLIP_RATE", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_UPSCALER_SHARPNESS",
+                 "KYTY_RENDER_RESOLUTION", "KYTY_HLX_DESPECKLE")
+
+
+def _env_pinned(env, key):
+    pins = {x.strip() for x in env.get("KYTYPS5_PIN", "").split(",") if x.strip()}
+    return "all" in pins or key in pins
 # ~/.config/KytyPS5-Native/hdr/<title id>: "on" or "off", this game's HDR over the switch for all games
 # (SDR_FLAG). Read by launch wrappers from this change on; an older one uses the switch for all games.
 HDR_DIR = os.path.join(CONFIG_DIR, "hdr")
@@ -733,7 +746,7 @@ MAKO_FILES = dict(_mako.FILES)  # repository path: (file name, size, SHA-256)
 # HLX DLSS's set-up (gaps.md G65): HelixSR's own setup (by Lonewolf) builds HLX DLSS's network on this PC from NVIDIA's
 # DLSS DLL, which it downloads from NVIDIA under NVIDIA's licence; the built files are never shipped. The run script
 # does it before a game when they are missing; this plugin's Setup tab does it after its dialog, with no game running
-# (during GTA VI it took the game from 31 to 27 fps and the box to 65 MB free for 25+ minutes; Kyty's menu greys HLX
+# (during PPSA38500 it took the game from 31 to 27 fps and the box to 65 MB free for 25+ minutes; Kyty's menu greys HLX
 # DLSS until it is built and names this tab). kytyps5-setup-helix-dlss.sh (next to kyty_emulator, or the package's)
 # runs as the user at nice 19 in a session of its own, its progress in HLX_DLSS_STATUS ("title=", "state=", "percent=",
 # "text=" lines) and its pid next to it (the run script starts no second one beside it).
@@ -2152,7 +2165,7 @@ def _flags(tid):
                      "live_render_scale_sync": _binary_has(_emulator(), LIVE_SCALE_SYNC_MARK),
                      "stream_guards": _binary_has(_emulator(), STREAM_GUARDS_MARK),
                      "zar_dontneed": _binary_has(_emulator(), ZAR_DONTNEED_MARK),
-                     "gta_temporal": _binary_has(_emulator(), GTA_TEMPORAL_MARK),
+                     "ppsa38500_temporal": _binary_has(_emulator(), PPSA38500_TEMPORAL_MARK),
                      "fg_flow_direct": _binary_has(_emulator(), FG_FLOW_DIRECT_MARK),
                      "amm_winmap": _binary_has(_emulator(), AMM_WINMAP_MARK),
                      "dmem_winmap": _binary_has(_emulator(), DMEM_WINMAP_MARK),
@@ -2314,8 +2327,8 @@ def _upscaler_default(defaults, plan=None):
 
 def _launch_settings(tid, version):
     """The game page's view of the upscaler and the flip rate cap: the choice in the menu file ("default"
-    when there is none), what the game starts with without one, and any of them its env file sets (which
-    wins over the menu file)."""
+    when there is none), what the game starts with without one, and any of them its env file pins (KYTYPS5_PIN:
+    those win over the menu file) or only starts with."""
     menu = _keys_read(os.path.join(MENU_DIR, tid))
     env = _keys_read(os.path.join(ENV_DIR, tid))
     defaults = _title_defaults(tid)
@@ -2342,8 +2355,8 @@ def _launch_settings(tid, version):
         "flip_rate": menu.get("KYTY_FLIP_RATE") if menu.get("KYTY_FLIP_RATE") in FLIP_RATES else "default",
         "flip_rate_default": flip_default if flip_default in FLIP_RATES else "title",
         "refresh_hz": int(hz),
-        "env_sets": {k: env[k] for k in ("KYTY_UPSCALER", "KYTY_FLIP_RATE", "KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT",
-                                         "KYTY_UPSCALER_SHARPNESS", "KYTY_RENDER_RESOLUTION", "KYTY_HLX_DESPECKLE") if k in env},
+        "env_sets": {k: env[k] for k in ENV_NOTE_KEYS if k in env and _env_pinned(env, k)},
+        "env_starts": {k: env[k] for k in ENV_NOTE_KEYS if k in env and not _env_pinned(env, k) and k not in menu},
         # The render size of a game whose profile has render presets: the player's choice in the menu file
         # ("default": none, the game's own size with its own TAA; title-defaults' preset with HLX). The wrapper
         # reads it from the menu file since 2026-12-10 (6ff5cffff); an older one ignores it there.

@@ -198,6 +198,49 @@ option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 
 config_compiler_and_linker()
 
+# PS5 PKG/FPKG direct reader (src/common/pkgArchive.cpp): headerless PFS/NAPS Kraken blocks are decoded by the MIT
+# oozextract decoder, wrapped by 3rdparty/kyty_kraken/wrapper. Building it needs cargo; without cargo the
+# reader is disabled and the build continues without .pkg/.fpkg support.
+option(KYTY_ENABLE_PKG "Read PS5 debug/fake packages (.pkg/.fpkg) directly (requires cargo)" ON)
+set(KYTY_PKG_ENABLED FALSE)
+set(KYTY_KRAKEN_SOURCE_DIR "${KYTY_THIRD_PARTY_DIR}/kyty_kraken")
+if(KYTY_ENABLE_PKG)
+	find_program(KYTY_CARGO_EXECUTABLE NAMES cargo HINTS "$ENV{HOME}/.cargo/bin" "$ENV{CARGO_HOME}/bin")
+	if(KYTY_CARGO_EXECUTABLE)
+		set(KYTY_KRAKEN_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/kyty_kraken")
+		set(KYTY_KRAKEN_LIB "${KYTY_KRAKEN_TARGET_DIR}/release/libkyty_kraken.a")
+		file(GLOB_RECURSE KYTY_KRAKEN_SOURCES CONFIGURE_DEPENDS
+			"${KYTY_KRAKEN_SOURCE_DIR}/oozextract/src/*.rs"
+			"${KYTY_KRAKEN_SOURCE_DIR}/wrapper/src/*.rs"
+		)
+		add_custom_command(
+			OUTPUT "${KYTY_KRAKEN_LIB}"
+			COMMAND "${CMAKE_COMMAND}" -E make_directory "${KYTY_KRAKEN_TARGET_DIR}"
+			COMMAND "${KYTY_CARGO_EXECUTABLE}" build --release
+				--manifest-path "${KYTY_KRAKEN_SOURCE_DIR}/wrapper/Cargo.toml"
+				--target-dir "${KYTY_KRAKEN_TARGET_DIR}"
+			COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+				"${KYTY_KRAKEN_TARGET_DIR}/release/libkyty_kraken.a" "${KYTY_KRAKEN_LIB}.tmp"
+			COMMAND "${CMAKE_COMMAND}" -E rename "${KYTY_KRAKEN_LIB}.tmp" "${KYTY_KRAKEN_LIB}"
+			DEPENDS ${KYTY_KRAKEN_SOURCES}
+			COMMENT "Building kyty_kraken (oozextract)"
+			VERBATIM
+		)
+		add_custom_target(kyty_kraken_build DEPENDS "${KYTY_KRAKEN_LIB}")
+		add_library(kyty_kraken_lib STATIC IMPORTED GLOBAL)
+		set_target_properties(kyty_kraken_lib PROPERTIES IMPORTED_LOCATION "${KYTY_KRAKEN_LIB}")
+		add_dependencies(kyty_kraken_lib kyty_kraken_build)
+		if(LINUX)
+			find_package(Threads REQUIRED)
+			target_link_libraries(kyty_kraken_lib INTERFACE ${CMAKE_DL_LIBS} Threads::Threads m)
+		endif()
+		set(KYTY_PKG_ENABLED TRUE)
+		message(STATUS "PS5 PKG reader: enabled (cargo: ${KYTY_CARGO_EXECUTABLE})")
+	else()
+		message(WARNING "KYTY_ENABLE_PKG is ON but cargo was not found; building without .pkg/.fpkg support")
+	endif()
+endif()
+
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
 add_subdirectory("${KYTY_SOURCE_DIR}/common" "${CMAKE_CURRENT_BINARY_DIR}/common")
 
@@ -457,6 +500,14 @@ add_executable(archive_file_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(archive_file_tests common ZArchive::zarchive)
 target_include_directories(archive_file_tests PRIVATE ${inc_headers})
+
+if(KYTY_PKG_ENABLED)
+	add_executable(pkg_archive_tests EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/PkgArchiveTests.cpp"
+	)
+	target_link_libraries(pkg_archive_tests common kyty_kraken_lib kyty_test_gtest)
+	target_include_directories(pkg_archive_tests PRIVATE ${inc_headers})
+endif()
 
 add_executable(direct_read_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DirectReadTests.cpp"
@@ -924,6 +975,9 @@ if(BUILD_TESTING)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
+	if(TARGET pkg_archive_tests)
+		add_test(NAME pkg_archive COMMAND $<TARGET_FILE:pkg_archive_tests>)
+	endif()
 	add_test(NAME direct_read COMMAND $<TARGET_FILE:direct_read_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
@@ -1165,6 +1219,9 @@ if(BUILD_TESTING)
 	if(TARGET guest_signal_dispatch_block_tests)
 		add_dependencies(kyty_tests guest_signal_dispatch_block_tests)
 	endif()
+	if(TARGET pkg_archive_tests)
+		add_dependencies(kyty_tests pkg_archive_tests)
+	endif()
 endif()
 
 # Test Darwin signal-context restoration for SSE4a instructions.
@@ -1223,7 +1280,7 @@ add_custom_target(kyty_touch_cursors
 add_dependencies(kyty_emulator kyty_touch_cursors)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/cursors" DESTINATION assets)
 
-# KYTY_PAD_GLYPHS: GTA VI's Settings controller pictures (loader/padGlyphs.h; assets/pad-glyphs/README.md)
+# KYTY_PAD_GLYPHS: PPSA38500's Settings controller pictures (loader/padGlyphs.h; assets/pad-glyphs/README.md)
 add_custom_target(kyty_pad_glyph_pictures
 	COMMAND ${CMAKE_COMMAND} -E copy_directory
 		"${CMAKE_CURRENT_SOURCE_DIR}/assets/pad-glyphs"

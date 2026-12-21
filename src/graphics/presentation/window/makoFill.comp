@@ -1,0 +1,94 @@
+#version 450
+// Kyty's own MAKO FG runtime (makoRuntime.cpp): after MAKO FG's compositor has written the
+// generated frame, the pixels that only one of the two real frames shows are taken from that frame alone. Kyty's code,
+// GPL-2.
+//
+// MAKO FG's compositor has no occlusion test: its small network mixes the two warped frames and their cross-fade from
+// colour differences only, so where the background comes into view beside a moving figure it blends in some of the
+// figure (warped from the frame that still covers that spot). makoFlow.comp (passes 1..4) classes every flow pixel in
+// plane 9: 2 = only frame B shows it (a nearer surface covers it in A), 3 = only frame A shows it (no surface of B
+// reaches it). Here, per output pixel, the smoothed A-only and B-only weights of plane 8 (pass 5: their 3x3 share) are
+// read bilinearly; where one weighs at least one half, the pixel becomes A(p + F0) (or B(p + F1)) with the flow of the
+// flow pixels of that class among the four around it (not mixed with the other surface's). Pixels the
+// HUD mask marks (byte plane > 0) are left as the compositor made them.
+//
+// Rebuild the header: glslangValidator -V --target-env vulkan1.2 --vn kMakoFillSpv -o makoFill.spv.h makoFill.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) writeonly uniform image2D u_out;
+layout(binding = 1) uniform sampler2D u_a;
+layout(binding = 2) uniform sampler2D u_b;
+layout(std430, binding = 3) readonly buffer Flow {
+	uint f[];
+};
+layout(std430, binding = 4) readonly buffer Mask {
+	uint mask[];
+};
+
+layout(push_constant) uniform Pc {
+	ivec2 frame;
+	ivec2 fsize;
+	uint  cstep;
+	uint  mask_w4; // words per row of the mask's byte plane
+	uint  use_mask;
+} pc;
+
+uint Cls(ivec2 q) {
+	q = clamp(q, ivec2(0), pc.fsize - 1);
+	return f[9u * pc.cstep + uint(q.y) * uint(pc.fsize.x) + uint(q.x)];
+}
+vec4 Flow4(ivec2 q) {
+	q = clamp(q, ivec2(0), pc.fsize - 1);
+	const uint i = uint(q.y) * uint(pc.fsize.x) + uint(q.x);
+	return vec4(uintBitsToFloat(f[4u * pc.cstep + i]), uintBitsToFloat(f[5u * pc.cstep + i]), uintBitsToFloat(f[6u * pc.cstep + i]),
+	            uintBitsToFloat(f[7u * pc.cstep + i]));
+}
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= pc.frame.x || p.y >= pc.frame.y) {
+		return;
+	}
+	if (pc.use_mask != 0u && ((mask[uint(p.y) * pc.mask_w4 + uint(p.x) / 4u] >> (8u * (uint(p.x) & 3u))) & 0xffu) != 0u) {
+		return;
+	}
+	const vec2  scale = vec2(pc.fsize) / vec2(pc.frame);
+	const vec2  fp    = (vec2(p) + 0.5) * scale - 0.5;
+	const ivec2 q0    = ivec2(floor(fp));
+	const vec2  w     = fp - vec2(q0);
+	float wa = 0.0, wb = 0.0;
+	for (int k = 0; k < 4; k++) {
+		const ivec2 q  = clamp(q0 + ivec2(k & 1, k >> 1), ivec2(0), pc.fsize - 1);
+		const float kw = ((k & 1) != 0 ? w.x : 1.0 - w.x) * ((k >> 1) != 0 ? w.y : 1.0 - w.y);
+		const vec2  s  = unpackHalf2x16(f[8u * pc.cstep + uint(q.y) * uint(pc.fsize.x) + uint(q.x)]);
+		wa += kw * s.x;
+		wb += kw * s.y;
+	}
+	if (wa < 0.5 && wb < 0.5) {
+		return;
+	}
+	const uint want = wa >= wb ? 3u : 2u;
+	vec4       fl   = vec4(0.0);
+	float      fw   = 0.0;
+	for (int k = 0; k < 4; k++) {
+		const ivec2 q  = q0 + ivec2(k & 1, k >> 1);
+		const float kw = ((k & 1) != 0 ? w.x : 1.0 - w.x) * ((k >> 1) != 0 ? w.y : 1.0 - w.y) + 1e-4;
+		if (Cls(q) == want) {
+			fl += kw * Flow4(q);
+			fw += kw;
+		}
+	}
+	if (fw <= 0.0) { // none of the four is of that class: the nearest flow pixel's flow
+		fl = Flow4(ivec2(floor(fp + 0.5)));
+		fw = 1.0;
+	}
+	fl /= fw;
+	const vec2 px = vec2(pc.frame) / vec2(pc.fsize); // flow pixels to output pixels
+	vec4       c;
+	if (want == 3u) {
+		c = texelFetch(u_a, clamp(ivec2(floor(vec2(p) + fl.xy * px + 0.5)), ivec2(0), pc.frame - 1), 0);
+	} else {
+		c = texelFetch(u_b, clamp(ivec2(floor(vec2(p) + fl.zw * px + 0.5)), ivec2(0), pc.frame - 1), 0);
+	}
+	imageStore(u_out, p, c);
+}

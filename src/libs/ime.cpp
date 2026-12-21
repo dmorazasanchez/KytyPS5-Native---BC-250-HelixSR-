@@ -190,9 +190,21 @@ bool CommitFilteredText(uint64_t generation, uint64_t revision, std::u16string o
 	    g_state.editor.GetText() != old_text || candidate.GetText() == old_text) {
 		return false;
 	}
-	const auto edit = ImeCommon::ComputeEditDelta(old_text, candidate.GetText());
-	g_state.editor  = std::move(candidate);
+	const auto     edit       = ImeCommon::ComputeEditDelta(old_text, candidate.GetText());
+	const uint32_t old_cursor = g_state.editor.GetCursor();
+	g_state.editor            = std::move(candidate);
 	QueueEventLocked(MakeTextEventLocked(1, edit.index, edit.length));
+	// Typed characters also move the caret by caret events, one per character as for the arrow keys. GT7
+	// keeps its own caret: after each text event it sets it back with sceImeSetCaret, and it advances it only
+	// on these events, so without them every typed character went in front of the previous one ("KE" ->
+	// "EK"). A deletion needs none: GT7 moves its caret back itself, and a caret event moved it a second time.
+	const uint32_t new_cursor = g_state.editor.GetCursor();
+	for (uint32_t i = old_cursor; i < new_cursor; i++) {
+		QueuedEvent caret;
+		caret.event.id               = 2;
+		caret.event.param.caret_move = 2;
+		QueueEventLocked(caret);
+	}
 	UpdateRevisionLocked();
 	return true;
 }

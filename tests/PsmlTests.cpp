@@ -1111,7 +1111,7 @@ TEST_F(PsmlMfsr2Test, PacketVersion2CarriesParticleMaskDepthRangeAndColorSpace) 
                              Pssr::kHasColorSpace);
   EXPECT_EQ(ext.issues, 0u);
 
-  // The block GTA VI 01.002.001 fills (static stores at its one call site:
+  // The block PPSA38500 01.002.001 fills (static stores at its one call site:
   // no particle mask, bits, encoding, motion offset or sharpness; flags 1)
   // stays temporal.
   params.particle_mask = nullptr;

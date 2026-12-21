@@ -106,10 +106,10 @@ inline constexpr Option kOptions_framegen[] = {
     {"mako_dynamic", "mako_dynamic", "MAKO FG (dynamic 60)", "Generates only the frames the game misses for a steady 60, at the time each refresh shows: none at 60 fps, 15 a second at 45, one per real frame at 30, two at 20. Less generated picture near 60 than 2x, but less even pacing. MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial; its model files come from your own MAKO FG package. Kyty's runtime only."},
 };
 inline constexpr Option kOptions_output[] = {
-    {"game", "", "4K (PS5)", "The 4K output a PS5 reports."},
-    {"1800", "1800", "3200 x 1800", "The Kyty upscaler outputs 1800p."},
-    {"1440", "1440", "2560 x 1440", "The Kyty upscaler outputs 1440p."},
-    {"1080", "1080", "1920 x 1080", "The game is told of a 1080p output (its own upscaler)."},
+    {"game", "", "4K (as on PS5)", "The 4K image a PS5 makes."},
+    {"1800", "1800", "1800p", "The Kyty upscaler makes a 3200 x 1800 image."},
+    {"1440", "1440", "1440p", "The Kyty upscaler makes a 2560 x 1440 image."},
+    {"1080", "1080", "1080p (game's upscaler)", "The game is told of a 1080p screen and upscales to it with its own upscaler."},
 };
 inline constexpr Option kOptions_fps_cap[] = {
     {"game", "title", "Game", "The rate the game asks for."},
@@ -154,13 +154,13 @@ inline constexpr Row kRows[] = {
     {"sharpen", "Sharpening", nullptr, "graphics", "KYTY_SHARPEN", "One sharpening for the picture: the upscaler's own with a Kyty upscaler (RCAS in FSR 3.1.4, the helper's in HLX), AMD CAS otherwise. Never both.", kOptions_sharpen, 12},
     {"despeckle", "Despeckle", nullptr, "graphics", "KYTY_HLX_DESPECKLE", "Cleans the game's picture before the upscaler on the composite route.", kOptions_despeckle, 3},
     {"framegen", "Frame generation", nullptr, "graphics", "KYTY_FRAMEGEN", "One generated frame between two real ones: the screen shows twice the game's frame rate.", kOptions_framegen, 5},
-    {"output", "Output", nullptr, "display", "KYTY_UPSCALE_OUTPUT", "How big the upscaled image is before Kyty shows it; the screen shows it scaled.", kOptions_output, 4},
+    {"output", "Upscale to", nullptr, "graphics", "KYTY_UPSCALE_OUTPUT", "The size the upscaler produces. Smaller is faster and uses less memory; the screen scales it to fit.", kOptions_output, 4},
     {"fps_cap", "Frame rate cap", nullptr, "display", "KYTY_FLIP_RATE", "How often the game may show a new frame. A game whose timing follows its frames can run too fast without its own cap.", kOptions_fps_cap, 4},
     {"hlx_backend", "HLX DLSS backend", nullptr, "advanced", "KYTY_HLX_BACKEND", "The graphics API the HLX helper runs DLSS on. D3D12 measured faster (4.4 against 5.4 ms at 4K, one title).", kOptions_hlx_backend, 2},
     {"fit", "Upscaler memory fit", nullptr, "advanced", "KYTY_UPSCALER_FIT", "Sizes the upscaler's shared textures and context to the render and output sizes instead of 4K.", kOptions_fit, 2},
     {"mako_runtime", "MAKO FG runtime", nullptr, "advanced", "KYTY_MAKO_FG_RUNTIME", "Who runs MAKO FG's frame blend. Kyty (default): Kyty itself, from MAKO FG's model files, with the game's own motion vectors. MAKO FG's program: the mako-fg-host program (the default only when KYTY_MAKO_FG_HOST is set).", kOptions_mako_runtime, 2},
     {"mako_draw_ahead", "MAKO FG real frame drawn ahead", nullptr, "advanced", "KYTY_MAKO_FG_DRAW_AHEAD", "The real frame's screen image is drawn right after the generated frame, so at its time it only has to be handed over. Refreshes at the shortest 8.33 ms 36.9 -> 28.4 %, fps 47.39 against 47.62 (n=3+3, one title).", kOptions_mako_draw_ahead, 2},
-    {"mako_hud_mask", "MAKO FG HUD mask", nullptr, "advanced", "KYTY_MAKO_FG_HUD_MASK", "With Kyty's runtime: keeps the HUD in place in generated frames, found by comparing each frame with the game's HUD-less frame (fixed HUD text no longer looks doubled). Needs a profile with a HUD-less frame. No measurable fps cost, +0.4 ms to ready (n=3, one title).", kOptions_mako_hud_mask, 2},
+    {"mako_hud_mask", "MAKO FG HUD mask", nullptr, "advanced", "KYTY_MAKO_FG_HUD_MASK", "With Kyty's runtime: MAKO FG interpolates the game's HUD-less frames and puts the newest real frame's HUD back on top, so the HUD neither looks doubled nor leaves pieces in the moving scene. Needs a profile with a HUD-less frame. Not measured yet.", kOptions_mako_hud_mask, 2},
     {"mako_pace_lead", "MAKO FG pacing lead", nullptr, "advanced", "KYTY_MAKO_FG_PACE_LEAD", "The real frame is handed over early by how late it has been so far (up to 2 ms), so it reaches the screen at its time. With draw-ahead: even 9-12.5 ms refreshes 57.3 -> 61.7 % (n=1, one title).", kOptions_mako_pace_lead, 2},
     {"pro_mode", "Pro console mode", nullptr, "advanced", "KYTYPS5_TRINITY", "PS5 Pro mode (--trinity) for a game whose param.sfo allows it: the game takes its PS5 Pro paths (PSSR among them) and Kyty adds 1216 MiB to its memory. The game's env file sets it (KYTYPS5_TRINITY=1).", kOptions_pro_mode, 2},
 };
@@ -234,9 +234,9 @@ inline constexpr const char* kFrameGenMakoSource = "ISSUES.md 2026-12-17 MAKO FG
 inline constexpr int         kPssrMiB           = 310;
 inline constexpr const char* kPssrSource        = "ISSUES.md 2026-12-18 00:58 TAA vs PSSR comparison: MemAvailable about 280 MiB lower (n=2); the PSSR library's blocks 246 + 64 MiB";
 inline constexpr Title kTitles[] = {
-    {"PPSA38500", "GTA VI", -1, ""},
-    {"PPSA01547", "GTA VI", -1, "PPSA38500"},
-    {"PPSA29660", "GTA VI", -1, "PPSA38500"},
+    {"PPSA38500", "PPSA38500", -1, ""},
+    {"PPSA01547", "PPSA38500", -1, "PPSA38500"},
+    {"PPSA29660", "PPSA38500", -1, "PPSA38500"},
     {"PPSA01341", "Demon's Souls", -1, ""},
     {"PPSA01342", "Demon's Souls", -1, "PPSA01341"},
     {"PPSA26344", "Ghost of Yotei", -1, ""},
@@ -261,7 +261,7 @@ inline constexpr const char* CanonicalTitle(const char* id) {
 inline constexpr Cost kCosts[] = {
     {"upscaler", "hlx_fsr4", "PPSA38500", "2560x1440 -> 3840x2160", 5.02, -1, 3, "ISSUES.md 2026-12-12 12:51 HLX FSR 4 tier series"},
     {"upscaler", "hlx_fsr4_full", "PPSA38500", "2560x1440 -> 3840x2160", 8.8, -1, 3, "ISSUES.md 2026-12-12 12:51 HLX FSR 4 Full first runs"},
-    {"upscaler", "hlx_dlss_e", "PPSA38500", "2560x1440 -> 3840x2160, D3D12", 4.4, -1, 2, "ISSUES.md 2026-12-11 13:47 GTA VI D2 series"},
+    {"upscaler", "hlx_dlss_e", "PPSA38500", "2560x1440 -> 3840x2160, D3D12", 4.4, -1, 2, "ISSUES.md 2026-12-11 13:47 PPSA38500 D2 series"},
     {"upscaler", "fsr3", "PPSA03671", "1664x936 -> 2560x1440", 1.65, -1, 1, "ISSUES.md 2026-12-12 08:48 FSR 3.1 (Kyty) on Wolverine"},
     {"upscaler", "hlx_fsr4", "PPSA03671", "-> 2560x1440", 2.9, -1, 1, "ISSUES.md 2026-12-12 08:52 Wolverine HLX control"},
     {"upscaler", "fsr3", "PPSA01341", "1920x1080 -> 2560x1440, composite route", 1.63, -1, 6, "ISSUES.md 2026-12-13 03:32 Demon's Souls composite-route series"},

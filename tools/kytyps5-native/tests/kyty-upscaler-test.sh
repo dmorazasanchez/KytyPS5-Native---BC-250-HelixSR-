@@ -7,7 +7,7 @@
 # the game's own, as before), the game's own, fsr3 from the menu file, and fsr3 in HDR from title-defaults and from the
 # env file (the player's choice, kept).
 # Ghost of Yotei (PPSA26344, built-in profile): the menu's default preset is the one this start runs with (gaps.md G14).
-# GTA VI (PPSA38500's test copy) with FSR 3.1: the Render resolution line picks the startup preset (gaps.md G39).
+# PPSA38500's test copy with FSR 3.1: the Render resolution line picks the startup preset (gaps.md G39).
 # Usage: bash tools/kytyps5-native/tests/kyty-upscaler-test.sh [kytyps5-run.sh]   (default: the one beside tests/)
 # Needs bash, python3, flock. Works in a temp dir; systemctl, systemd-run and xprop are stubs. Exit status 0 when every
 # check passed.
@@ -111,6 +111,27 @@ check "player's preset patch" 'patch_is balanced'
 check "title-defaults output" '[ "$(envv KYTY_UPSCALE_OUTPUT)" = 1440 ]'
 rm -rf "$T"
 
+echo "== the menu file's choice wins over the env file's line"
+setup game 0
+printf 'KYTY_UPSCALER=game\nKYTY_FLIP_RATE=1\n' >> "$C/env/$ID"
+printf 'KYTY_UPSCALER=fsr3\n' > "$C/menu/$ID"
+run
+check "upscaler fsr3 (menu)" '[ "$(envv KYTY_UPSCALER)" = fsr3 ]'
+check "flip rate 1 (env file, no menu line)" '[ "$(envv KYTY_FLIP_RATE)" = 1 ]'
+check "no row greyed" '[ -z "$(envv KYTY_ENV_FILE_KEYS)" ]'
+check "said in the log" 'grep -q "KYTY_UPSCALER=fsr3 from the menu file" "$T/share/KytyPS5-Native/logs/$ID.log"'
+rm -rf "$T"
+
+echo "== KYTYPS5_PIN keeps the env file's value, the row is greyed"
+setup game 0
+printf 'KYTY_UPSCALER=game\nKYTYPS5_PIN=KYTY_UPSCALER\n' >> "$C/env/$ID"
+printf 'KYTY_UPSCALER=fsr3\nKYTY_FLIP_RATE=0\n' > "$C/menu/$ID"
+run
+check "upscaler game (pinned)" '[ "$(envv KYTY_UPSCALER)" = game ]'
+check "flip rate 0 (menu, not pinned)" '[ "$(envv KYTY_FLIP_RATE)" = 0 ]'
+check "greyed row named" '[ "$(envv KYTY_ENV_FILE_KEYS)" = KYTY_UPSCALER ]'
+rm -rf "$T"
+
 echo "== HDR, profile without an HDR composite: title-defaults fsr3 keeps the game's own TAA"
 setup fsr3 1
 run
@@ -147,7 +168,7 @@ check "menu default balanced" '[ "$(envv KYTY_MENU_RENDER_DEFAULT)" = balanced ]
 rm -rf "$T"
 ID=TEST00001
 
-echo "== GTA VI test copy, FSR 3.1: the Render resolution line picks the preset (G39)"
+echo "== PPSA38500 test copy, FSR 3.1: the Render resolution line picks the preset (G39)"
 ID=PPSA38500
 rr_case() { # <name> <expected preset> <env lines...>: title-defaults fsr3 (preset performance)
 	local name=$1 want=$2

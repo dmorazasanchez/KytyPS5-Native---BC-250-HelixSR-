@@ -94,6 +94,12 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
+      # The PS5 PKG/FPKG reader (src/common/pkgArchive.cpp) decodes Kraken blocks with the Rust oozextract
+      # decoder (3rdparty/kyty_kraken), linked statically into the emulator. Without cargo CMake builds Kyty
+      # without .pkg/.fpkg support, so the release must have it: installed here, checked after configure.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Verify toolchain
         shell: bash
         run: |
@@ -103,6 +109,7 @@ jobs:
           clang++ --version
           ld.lld --version
           glslangValidator --version
+          cargo --version
           echo "Qt6_DIR=$Qt6_DIR"
 
       # The runner's kernel headers (Ubuntu's linux-libc-dev) lag the kernels this is built for: the native GPU code
@@ -145,7 +152,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="$Qt6_DIR" 2>&1 | tee _Build/configure.log
           exit "${PIPESTATUS[0]}"
 
-      - name: Verify SDL3 backends
+      - name: Verify SDL3 backends and the PKG reader
         shell: bash
         run: |
           status=0
@@ -157,6 +164,12 @@ jobs:
               status=1
             fi
           done
+          if grep -q "PS5 PKG reader: enabled" _Build/configure.log; then
+            echo "ok   PS5 PKG reader"
+          else
+            echo "FAIL PS5 PKG reader is not enabled (cargo missing?)"
+            status=1
+          fi
           exit "$status"
 
       - name: Build
@@ -166,14 +179,14 @@ jobs:
             --target launcher page_manager_tests memory_tracker_tests memory_budget_tests \
               audio_out2_port_tests ngs2_sampler_tests pad_haptics_tests controller_settings_tests host_input_tests ime_dialog_tests lru_cache_tests virtual_memory_allocation_tests \
               resource_tracking_tests scalar_provenance_tests \
-              resource_materialization_tests shader_vertex_metadata_tests archive_file_tests avplayer_file_tests direct_read_tests \
+              resource_materialization_tests shader_vertex_metadata_tests archive_file_tests avplayer_file_tests direct_read_tests pkg_archive_tests \
             --parallel
 
       - name: Test
         shell: bash
         run: |
           ctest --test-dir _Build/linux --output-on-failure \
-            -R '^(audio_out2_port|ngs2_sampler|pad_haptics|controller_settings|host_input|ime_dialog|lru_cache|memory_tracker|memory_budget|page_manager|resource_tracking|scalar_provenance|resource_materialization|shader_vertex_metadata|archive_file|avplayer_file|virtual_memory_allocation|direct_read)$'
+            -R '^(audio_out2_port|ngs2_sampler|pad_haptics|controller_settings|host_input|ime_dialog|lru_cache|memory_tracker|memory_budget|page_manager|resource_tracking|scalar_provenance|resource_materialization|shader_vertex_metadata|archive_file|avplayer_file|virtual_memory_allocation|direct_read|pkg_archive)$'
 
       - name: Install
         shell: bash

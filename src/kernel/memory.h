@@ -241,6 +241,11 @@ uint64_t AllocateProgramMemory(uint64_t search_addr, uint64_t size,
 void ChargeFlexibleMemory(uint64_t size);
 void ReleaseFlexibleMemory(uint64_t size);
 void SetProgramMemoryProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode);
+// Makes runtime memory the GPU is handed an address of resident in the GPU's view now (the blocks under it), as the
+// PS5 kernel has a module's pages in the GPU page tables from its load. Returns the blocks made resident; 0 without
+// the GEM backing or when they were resident. Emulator-side allocations are not mapped by the guest with GPU access,
+// so "residency at map time" never reaches them, and the GPU would read the shared dummy buffer in their place.
+uint32_t MakeRuntimeMemoryGpuResident(uint64_t vaddr, uint64_t size);
 uint64_t AllocateRuntimeMemory(uint64_t search_addr, uint64_t size,
                                Common::VirtualMemory::Mode mode, const char* name,
                                bool fixed = false);
@@ -267,6 +272,8 @@ uint64_t TestFlexibleMappingCount();
 uint64_t TestBackingBytesZeroed();
 bool     TestGuestFreeRangeBounds();
 void     TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(uint64_t));
+// KYTY_AMM_FAST_RESERVE for the process's pool: -1 the switch decides, 0 the legacy walk, 1 the index, 2 both compared.
+void     TestSetAutomaticFastReserve(int mode);
 void     TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms,
                                              size_t keep_spare, size_t max_demote,
                                              std::vector<uint64_t>* out_blocks);

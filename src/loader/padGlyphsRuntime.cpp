@@ -181,7 +181,7 @@ void Setup(uint64_t base, uint64_t size) {
 		return;
 	}
 	const auto t0 = std::chrono::steady_clock::now();
-	const Recipe& r = GtaVi01002001();
+	const Recipe& r = Ppsa38500V01002001();
 	if (std::strcmp(ImagePipeline::Catalog::CanonicalTitle(TitleOfMenu().c_str()), r.title) != 0) { // (other regions too: G17)
 		if (env != nullptr && *env != '\0') Say("no recipe for this title: off"); // (the default auto: silent)
 		return;
@@ -196,7 +196,7 @@ void Setup(uint64_t base, uint64_t size) {
 		return true;
 	};
 	std::string why;
-	if (!CheckExecutable(r, read, &why)) return Unavailable(std::string("not GTA VI ") + r.version + " as analysed (" + why + ")");
+	if (!CheckExecutable(r, read, &why)) return Unavailable(std::string("not PPSA38500 ") + r.version + " as analysed (" + why + ")");
 	const auto dir = GlyphDir();
 	if (dir.empty()) return Unavailable("no Steam glyphs found (controller_base/images/api/light; KYTY_PAD_GLYPHS_DIR)");
 
@@ -276,7 +276,7 @@ void Setup(uint64_t base, uint64_t size) {
 		g_info.message = std::string(reuse ? "cached " : "built ") + file.string();
 		g_ready.store(true, std::memory_order_release);
 		g_pictures_ready.store(pictures.empty(), std::memory_order_release);
-		Say(std::string("GTA VI ") + r.version + ": " + g_info.message + " (" + std::to_string(ms) + " ms, glyphs " + dir.string() +
+		Say(std::string("PPSA38500 ") + r.version + ": " + g_info.message + " (" + std::to_string(ms) + " ms, glyphs " + dir.string() +
 		    "), signature check skipped, " + (c.follow ? "following player 1's pad" : std::string("fixed ") + Name(c.pad)) +
 		    (pictures.empty() ? ", Settings pictures ready" : ", no Settings pictures (" + pictures + ")"));
 		Show(c.follow ? static_cast<Pad>(g_active.load()) : c.pad, "start");
@@ -323,7 +323,7 @@ void PatchAprRead(uint32_t id, uint64_t file_offset, uint64_t destination, uint6
 }
 
 bool TitleSupported() {
-	return std::strcmp(ImagePipeline::Catalog::CanonicalTitle(TitleOfMenu().c_str()), GtaVi01002001().title) == 0;
+	return std::strcmp(ImagePipeline::Catalog::CanonicalTitle(TitleOfMenu().c_str()), Ppsa38500V01002001().title) == 0;
 }
 
 Choice CurrentChoice() {

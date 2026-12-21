@@ -104,7 +104,7 @@ std::string NormalizeGuestPath(const std::string& path) {
 	return out.empty() ? "/" : out;
 }
 
-const Recipe& GtaVi01002001() {
+const Recipe& Ppsa38500V01002001() {
 	// Addresses: the user's eboot (design-pad-glyphs.md, P0d-P0h; ISSUES.md 2026-12-17/18). The signature skip is the
 	// 6 bytes of Cralant's zip (jz -> jmp).
 	static const Recipe r {
@@ -116,7 +116,7 @@ const Recipe& GtaVi01002001() {
 	    "/app0/data/data/ui/scaleform/scaleform_platform_ps5.rpf",
 	    3,
 	    {4, 5, 6},
-	    Rpf9::GtaVi010020001(),
+	    Rpf9::Ppsa38500V010020001(),
 	    {0x8e1285, {0x0f, 0x84, 0xdc, 0x00, 0x00, 0x00}, {0xe9, 0xdd, 0x00, 0x00, 0x00, 0x90}},
 	    0x9c694e6,
 	    0x37a7eb2,
