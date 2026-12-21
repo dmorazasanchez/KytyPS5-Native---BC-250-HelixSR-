@@ -23,7 +23,7 @@ from kyty_upscaler_scan.selfelf import SelfImage  # noqa: E402
 FIELDS = ['title', 'version', 'profile', 'self_size', 'self_sha256', 'text_filesz', 'mapped_min', 'soc', 'pool', 'size',
           'checks', 'intact', 'support', 'mode', 'render', 'post', 'display_w', 'display_h', 'reset_flag', 'reset_busy',
           'reset_list', 'reset_count', 'renderer_ready', 'final_output', 'frame_check', 'reset_sites', 'pool_sites',
-          'reset_callbacks', 'reset_invoker', 'original']
+          'reset_callbacks', 'reset_invoker', 'scene_projection_cs', 'original']
 
 
 def entry(name):

@@ -220,6 +220,9 @@ int main() {
     assert(!GB::IsProfile(GB::kPpsa01547,"/p/xPPSA01547-01.003.001-c6ffaa504ac5.json"));
     assert(!GB::IsProfile(GB::kPpsa01547,"/p/PPSA01547-01.003.001-c6ffaa504ac5.calibration.json"));
     assert(GB::kPpsa38500.original && !GB::kPpsa01547.original);
+    // The scene projection CS: the original's hash is the value ObservePssrPass had hard-coded; 01.003.001 recompiled it.
+    assert(GB::kPpsa38500.scene_projection_cs==0x9de67a7435960e6aull &&
+           GB::kPpsa01547.scene_projection_cs==0x9b8df8d0cdd6d0eaull);
     std::printf("PASS: %zu GTA VI builds: frame check, site displacements, callback registry, lookup by title/SHA/profile\n",
                 GB::kBuilds.size());
     munmap(mem,2*page);

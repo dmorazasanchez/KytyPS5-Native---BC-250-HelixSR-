@@ -7122,7 +7122,9 @@ uint64_t ObservePssrPass(uint64_t shader, uint64_t table, uint32_t groups_x) {
 	if (groups_x == 240 || groups_x == 288 || groups_x == 320) {
 		// Captured scene CS reads a pointer at user data pair 2 + 0xd0.
 		// The projection at dword 16 belongs to this frame's scene.
-		if (CodeHash64(shader) != 0x9de67a7435960e6aull) return 0;
+		// (the build's own hash: 01.003.001 recompiled it with a larger global table, gtaBuild.h)
+		const auto* build = Loader::GtaPssr::g_build;
+		if (build == nullptr || CodeHash64(shader) != build->scene_projection_cs) return 0;
 		uint64_t base = 0;
 		float projection[16] {};
 		if (TryRead(table + 0xd0, &base, 8) != 8 || base < 0x10000 || base > 0x7fffffffff80ull ||

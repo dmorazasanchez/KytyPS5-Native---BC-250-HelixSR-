@@ -8,6 +8,8 @@
 // PPSA01547 01.003.001 (EU, Dec 20): every address re-located from that executable, read only: the same PSSR (mode 5)
 // methods, size code and getters moved as one block (-0xf14e0), the reset executor (-0x8b6c0), the late .bss (-0xe3980);
 // each check site verified as a Pro-flag compare next to a PSML support-bit test (handoffs/dec20-gta-01.003.001-port).
+// Its scene projection CS is the same code with 11 descriptor-table offsets (s[0:1]) moved, so its hash changed
+// (shaders.rpf 0xa88bc50); the pair-2 + 0xd0 pointer and the reads behind it are unchanged.
 // The TAA live render, the scale/getter/lifecycle diagnostics and the startup render presets (0x62eadc0 family) stay
 // with the original build only (`original`).
 #include <array>
@@ -50,6 +52,10 @@ struct Build {
 	std::array<uint64_t, 2> reset_callbacks; // render-size recompute, scaler re-create
 	uint64_t                 reset_invoker;
 
+	// Runtime code hash (FNV-1a 64 over the first 64 dwords) of the scene compute shader whose user-data pair 2
+	// + 0xd0 points at the frame's constants, projection at +64 (the PSSR route's camera match for its guides).
+	uint64_t scene_projection_cs;
+
 	bool original;
 };
 
@@ -70,6 +76,7 @@ inline constexpr Build kPpsa38500 {
     {{{0x3e0fb70, {0xb8, 0x50, 0x35, 0x00, 0x00, 0xbb, 0x80, 0x2d}, 8},
       {0x8530d97, {0x48, 0x8b, 0x05, 0x82, 0x11, 0xea, 0x05, 0x48}, 8}}},
     {0x64fe220, 0x64b0940}, 0x113c110,
+    0x9de67a7435960e6a,
     true};
 
 inline constexpr Build kPpsa01547 {
@@ -89,6 +96,7 @@ inline constexpr Build kPpsa01547 {
     {{{0x3c977c0, {0xb8, 0x50, 0x35, 0x00, 0x00, 0xbb, 0x80, 0x2d}, 8},
       {0x84a56d7, {0x48, 0x8b, 0x05, 0xc2, 0x8e, 0xe4, 0x05, 0x48}, 8}}},
     {0x6414520, 0x63c6b60}, 0x1076b70,
+    0x9b8df8d0cdd6d0ea,
     false};
 
 inline constexpr std::array<const Build*, 2> kBuilds {&kPpsa38500, &kPpsa01547};
