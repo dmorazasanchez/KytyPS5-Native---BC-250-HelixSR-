@@ -43,7 +43,12 @@ for name in KYTY_PRESENT_TILED_IMPORT KYTY_PRESENT_DCC_IMPORT KYTY_PRESENT_DCC_C
             KYTY_PAD_TRACKPADS KYTY_PAD_FOLLOW KYTY_PAD_FOLLOW_IDLE_MS KYTY_PAD_HAPTIC_RUMBLE \
             KYTY_STEAM_GRIP_HAPTICS KYTY_STEAM_GRIP_GAIN KYTY_AVPLAYER_CONVERT KYTY_AVPLAYER_TRIM \
             KYTY_AVPLAYER_THREADS KYTY_AVPLAYER_THREAD_PRIO KYTY_AVPLAYER_DROP KYTY_AVPLAYER_STATS \
-            KYTY_GEM_LOCK_STATS KYTY_VRR_TRACE KYTY_QUIET_PLAY KYTY_FRAMEGEN_BACKEND; do
+            KYTY_GEM_LOCK_STATS KYTY_VRR_TRACE KYTY_QUIET_PLAY KYTY_FRAMEGEN_BACKEND \
+            KYTY_MAKO_FG_VARIANT KYTY_MAKO_FG_RUNTIME KYTY_MAKO_FG_MOTION KYTY_MAKO_FG_PACKAGE KYTY_MAKO_FG_HOST \
+            KYTY_MAKO_FG_HUD_MASK KYTY_MAKO_FG_HUD_DIFF KYTY_MAKO_FG_GUIDE_LINES KYTY_MAKO_FG_MODE KYTY_MAKO_FG_FLOW \
+            KYTY_MAKO_FG_DUMP KYTY_MAKO_FG_PACE_LOG KYTY_FRAMEGEN_DYNAMIC_CLOCK KYTY_LSFG_LIB KYTY_FRAMEGEN_LSFG_DLL \
+            KYTY_FRAMEGEN_LSFG_PERF KYTY_FRAMEGEN_LSFG_FLOW KYTY_FRAMEGEN_LSFG_HUDLESS KYTY_FRAMEGEN_LSFG_UI_THRESHOLD \
+            KYTY_FRAMEGEN_LSFG_UI_DEBUG KYTY_FRAMEGEN_LSFG_TIMING KYTY_FRAMEGEN_FP16 KYTY_NET_OFFLINE_ISOLATE; do
     if [[ -v "$name" ]]; then candidate_overrides["$name"]="${!name}"; fi
 done
 unset KYTY_PSSR_TRACKER_GO KYTY_PSSR_FG_TRACKER_GO KYTY_PSSR_MERGE_EOP KYTY_NATIVE_GPU_STREAM_REHEAD KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH
@@ -113,7 +118,7 @@ case "$up_output" in
     ""|native|2160) up_output= ;;
     *) up_output=; gta_fg_output_valid=0 ;;
 esac
-up_fg="${KYTY_FRAMEGEN:-}"; case "$up_fg" in off|fsr3|fsr3_dynamic|auto) ;; *) up_fg= ;; esac
+up_fg="${KYTY_FRAMEGEN:-}"; case "$up_fg" in off|fsr3|fsr3_dynamic|auto|mako|mako_dynamic|lsfg) ;; *) up_fg= ;; esac
 case "$up_kind" in auto|game|hlx_fsr4|hlx_fsr4_full|hlx_dlss_e) ;; *) up_kind=game ;; esac
 fg_reconstruct="${KYTY_FRAMEGEN_RECONSTRUCT:-1}"
 unset KYTY_FRAMEGEN_RECONSTRUCT
@@ -564,7 +569,12 @@ PYJITTER
         done
         export KYTY_NATIVE_GPU_SHADER_SCAN=0
         export KYTY_SAVEDATA_TRANSACTIONS=1
-        if [[ "$up_kind" != game && "$fg_mode" == off && ( "$up_fg" == auto || "$up_fg" == fsr3 || "$up_fg" == fsr3_dynamic ) ]]; then
+        # The FG backend (FSR 3, MAKO FG 2x or dynamic, LSFG): every one takes the route's guides; the checks below
+        # treat any of them as "fsr3" (FG on) and the backend chosen is put back before KYTY_FRAMEGEN is exported.
+        gta_fg_backend=fsr3
+        case "$up_fg" in mako|mako_dynamic|lsfg) gta_fg_backend="$up_fg" ;; esac
+        if [[ "$up_kind" != game && "$fg_mode" == off && ( "$up_fg" == auto || "$up_fg" == fsr3 || "$up_fg" == fsr3_dynamic ||
+              "$gta_fg_backend" != fsr3 ) ]]; then
             up_fg=fsr3
         else
             up_fg=off
@@ -640,7 +650,7 @@ PYJITTER
                     fi
                 fi
                 if [[ "$up_fg" == fsr3 ]]; then
-                    echo '[Kyty launcher] PPSA38500: HelixSR on the game'"'"'s PSSR inputs (DLSS, 1080p -> 4K) with FSR 3 frame generation. "PPSA38500 HelixSR inputs = taa" selects the TAA inputs.' >&2
+                    echo "[Kyty launcher] PPSA38500: HelixSR on the game's PSSR inputs (DLSS, 1080p -> 4K) with frame generation ($gta_fg_backend). \"PPSA38500 HelixSR inputs = taa\" selects the TAA inputs." >&2
                 else
                     echo '[Kyty launcher] PPSA38500: HelixSR on the game'"'"'s PSSR inputs (DLSS, 1080p -> 4K). "PPSA38500 HelixSR inputs = taa" selects the TAA inputs.' >&2
                 fi
@@ -765,6 +775,8 @@ PY
         echo "[Kyty launcher] Marvel's Wolverine: this copy's executable is not the one the package's upscaler profile was tested with; the game keeps its own upscaler." >&2
     fi
 fi
+# PPSA38500: the FG backend chosen (MAKO FG, LSFG) after the route's checks, which counted it as "fsr3".
+if [[ "$up_fg" == fsr3 && -n "${gta_fg_backend:-}" ]]; then up_fg="$gta_fg_backend"; fi
 if [[ "$up_state" == "available" && "${KYTYPS5_SAFE_LAUNCH:-0}" == 1 ]]; then
     up_state=unknown
     up_build=0
@@ -1077,6 +1089,21 @@ case "${selected##*/}" in
                     # anything it cannot run falls back to FSR 3). Unset: FSR 3.
                     KYTY_FRAMEGEN_BACKEND)
                         [[ "${candidate_overrides[$name]}" == native-motion ]] || continue ;;
+                    # MAKO FG (KYTY_FRAMEGEN=mako | mako_dynamic) and LSFG (KYTY_FRAMEGEN=lsfg) switches.
+                    KYTY_MAKO_FG_VARIANT)
+                        [[ "${candidate_overrides[$name]}" =~ ^(flow|game|program)$ ]] || continue ;;
+                    KYTY_MAKO_FG_RUNTIME)
+                        [[ "${candidate_overrides[$name]}" =~ ^(kyty|host)$ ]] || continue ;;
+                    KYTY_MAKO_FG_MOTION)
+                        [[ "${candidate_overrides[$name]}" =~ ^(flow|game)$ ]] || continue ;;
+                    KYTY_FRAMEGEN_DYNAMIC_CLOCK)
+                        [[ "${candidate_overrides[$name]}" =~ ^(tick|smooth)$ ]] || continue ;;
+                    KYTY_MAKO_FG_PACKAGE|KYTY_MAKO_FG_HOST|KYTY_LSFG_LIB|KYTY_FRAMEGEN_LSFG_DLL|KYTY_MAKO_FG_DUMP|KYTY_MAKO_FG_PACE_LOG)
+                        [[ "${candidate_overrides[$name]}" == /* ]] || continue ;;
+                    KYTY_MAKO_FG_HUD_MASK|KYTY_FRAMEGEN_LSFG_PERF|KYTY_FRAMEGEN_LSFG_HUDLESS|KYTY_FRAMEGEN_LSFG_UI_DEBUG|KYTY_FRAMEGEN_LSFG_TIMING|KYTY_FRAMEGEN_FP16|KYTY_NET_OFFLINE_ISOLATE)
+                        [[ "${candidate_overrides[$name]}" =~ ^[01]$ ]] || continue ;;
+                    KYTY_FRAMEGEN_LSFG_FLOW|KYTY_FRAMEGEN_LSFG_UI_THRESHOLD|KYTY_MAKO_FG_HUD_DIFF|KYTY_MAKO_FG_GUIDE_LINES|KYTY_MAKO_FG_MODE|KYTY_MAKO_FG_FLOW)
+                        [[ "${candidate_overrides[$name]}" =~ ^[A-Za-z0-9.,-]{1,32}$ ]] || continue ;;
                     # Presentation pacing A/B switches (all off unless set): VRR due-time anchoring, direct detile of
                     # native display buffers, fixed-2x FG early real on idle VRR vblanks, and the SetFlip submit depth
                     # (0 off, 2..16 frames; the queue holds 16).

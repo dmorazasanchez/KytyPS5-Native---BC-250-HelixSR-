@@ -266,6 +266,19 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertNotIn("KYTY_FRAMEGEN_WORKING_HEIGHT", fg)
             self.assertNotIn("KYTY_FRAMEGEN_GUIDE_HEIGHT", fg)
             self.assertEqual(fg.get("KYTY_HLX_EARLY_START"), "0")
+            # MAKO FG (2x, dynamic) and LSFG take the same route and its guides; their switches survive the KYTY_* strip.
+            for backend in ("mako", "mako_dynamic", "lsfg"):
+                with self.subTest(backend=backend):
+                    other = self.select_gta({"KYTY_FRAMEGEN": backend, "KYTY_MAKO_FG_VARIANT": "flow",
+                                             "KYTY_MAKO_FG_PACKAGE": "/tmp/mako/model", "KYTY_LSFG_LIB": "/tmp/libkyty-lsfg.so"})
+                    self.assertEqual(other.get(PSSR), "hlx-hdr")
+                    self.assertEqual(other.get("KYTY_FRAMEGEN"), backend)
+                    self.assertEqual(other.get("KYTY_PSSR_LIVE"), "1")
+                    self.assertEqual(other.get("KYTY_PSSR_FRAMEGEN"), "1")
+                    self.assertEqual(other.get("KYTY_MAKO_FG_VARIANT"), "flow")
+                    self.assertEqual(other.get("KYTY_MAKO_FG_PACKAGE"), "/tmp/mako/model")
+                    self.assertEqual(other.get("KYTY_LSFG_LIB"), "/tmp/libkyty-lsfg.so")
+            self.assertNotIn("KYTY_MAKO_FG_VARIANT", self.select_gta({"KYTY_MAKO_FG_VARIANT": "bogus"}))
             # An A/B arm may preselect an offered height; invalid requests leave FG off.
             for lines in ("2160", "1440"):
                 with self.subTest(lines=lines):
