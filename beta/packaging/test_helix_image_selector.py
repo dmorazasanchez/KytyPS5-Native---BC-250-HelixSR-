@@ -388,6 +388,30 @@ class HelixImageSelectorTest(unittest.TestCase):
                     self.assertIsNone(preload())
                     self.assertIn("Vice Suite not available", self.last.stderr)
 
+    def test_vice_suite_eu_01003001_build(self):
+        """GTA VI EU 01.003.001 loads its own Vice Suite build; the other version's folder is never used for it."""
+        def preload():
+            lines = [l for l in self.last.stdout.splitlines() if l.startswith("Vice Suite preload: ")]
+            return lines[0].split(": ", 1)[1] if lines else None
+        eu_profile = "PPSA01547-01.003.001-c6ffaa504ac5.tested.json"
+        with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as eu:
+            for d in (old, eu):
+                for name in ("vice_suite.elf", "libvs-kyty.so"):
+                    (Path(d) / name).touch()
+            on = {"KYTYPS5_VICE_SUITE": "1", "KYTYPS5_VICE_SUITE_DIR": old, "KYTYPS5_VICE_SUITE_DIR_01547": eu}
+            for title in ("PPSA01547", "PPSA38500"):   # the title may be aliased to PPSA38500 for tuning
+                with self.subTest(title=title):
+                    got = self.select_gta(on, profile_name=eu_profile, title=title)
+                    self.assertEqual(got.get("VICE_SUITE_ELF"), eu + "/vice_suite.elf")
+                    self.assertEqual(preload(), eu + "/libvs-kyty.so")
+            got = self.select_gta(on)
+            self.assertEqual(got.get("VICE_SUITE_ELF"), old + "/vice_suite.elf", "01.002.001 keeps its own build")
+            missing = dict(on, KYTYPS5_VICE_SUITE_DIR_01547=eu + "/missing")
+            got = self.select_gta(missing, profile_name=eu_profile, title="PPSA01547")
+            self.assertFalse([k for k in got if k.startswith("VICE_SUITE_")], "never the 01.002.001 build on 01.003.001")
+            self.assertIsNone(preload())
+            self.assertIn("Vice Suite not available", self.last.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

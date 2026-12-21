@@ -1188,11 +1188,21 @@ unset VICE_SUITE_ELF VICE_SUITE_DATA VICE_SUITE_OVERLAY VICE_SUITE_DELAY VICE_SU
 if [[ "${KYTYPS5_VICE_SUITE:-0}" == 1 ]]; then
     vice_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
     vice_dir="${KYTYPS5_VICE_SUITE_DIR:-${vice_home:-$HOME}/.local/share/vice-suite-kyty}"
+    # The exact executable decides: GTA VI EU 01.003.001 needs its own build (make KYTY=1 GTA=01547),
+    # KYTYPS5_VICE_SUITE_DIR_01547, else ~/.local/share/vice-suite-kyty-01547. (The title can be aliased to PPSA38500
+    # for tuning.) Each build also checks the game's cheat table at its own addresses and stays out of the other one.
+    vice_build=0
+    case "${gta_profile##*/}" in
+        PPSA38500-01.002.001-f32c890c6adf.tested.json) vice_build=1 ;;
+        PPSA01547-01.003.001-c6ffaa504ac5.tested.json)
+            vice_build=1
+            vice_dir="${KYTYPS5_VICE_SUITE_DIR_01547:-${vice_home:-$HOME}/.local/share/vice-suite-kyty-01547}" ;;
+    esac
     vice_delay="${KYTYPS5_VICE_SUITE_DELAY:-20}"
     [[ "$vice_delay" =~ ^[0-9]{1,3}$ && "$vice_delay" -le 600 ]] || vice_delay=20
     if [[ "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && "$runtime_backend" == dmoraza &&
-          "$content_title" == PPSA38500 && "$selected" == "$gta_binary" &&
-          "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json &&
+          ( "$content_title" == PPSA38500 || "$content_title" == PPSA01547 ) && "$selected" == "$gta_binary" &&
+          "$vice_build" == 1 &&
           "$vice_dir" == /* && -f "$vice_dir/vice_suite.elf" && -f "$vice_dir/libvs-kyty.so" ]]; then
         vice_preload="$vice_dir/libvs-kyty.so"
         export VICE_SUITE_ELF="$vice_dir/vice_suite.elf" VICE_SUITE_DATA="$beta_data/vice-suite" VICE_SUITE_DELAY="$vice_delay"
@@ -1211,7 +1221,7 @@ if [[ "${KYTYPS5_VICE_SUITE:-0}" == 1 ]]; then
         printf '[Kyty launcher] Vice Suite from %s: the menu goes in after %s s of play (R3 + D-pad right opens it).\n' \
             "$vice_dir" "$vice_delay" >&2
     else
-        echo '[Kyty launcher] Vice Suite not available for this launch (PPSA38500 01.002.001 on its tested profile, and vice_suite.elf and libvs-kyty.so in KYTYPS5_VICE_SUITE_DIR or ~/.local/share/vice-suite-kyty); continuing without it.' >&2
+        echo '[Kyty launcher] Vice Suite not available for this launch (PPSA38500 01.002.001 or PPSA01547 01.003.001 on its tested profile, and vice_suite.elf and libvs-kyty.so in KYTYPS5_VICE_SUITE_DIR(_01547) or ~/.local/share/vice-suite-kyty(-01547)); continuing without it.' >&2
     fi
 fi
 vice_env=()
