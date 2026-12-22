@@ -20,7 +20,7 @@ layout(push_constant) uniform Params {
     vec2 oldJitter;
     int pitch;
     int inverted;
-    int search;
+    float light;
 } pc;
 
 ivec2 cell(vec2 uv, vec2 jitter) {
@@ -76,7 +76,8 @@ float depthThen(vec2 uv) { return closeness(texelFetch(previousDepth, cell(uv, p
 // if the motion there is the same, and at `b` in the previous one if the depth there is the same. Seen in both: the
 // nearest such surface wins. Seen in one only (the other frame has something in front): that frame's colour.
 // `z`: the depth where the motion was read.
-void consider(vec2 uv, vec2 v, float z, vec3 scene, inout vec3 best, inout float top) {
+struct Pick { vec3 color; float top; vec2 v; bool useNow, useThen; }; // the ends: seen, and not an overlay
+void consider(vec2 uv, vec2 v, float z, vec3 scene, inout Pick best) {
     vec2 a = uv - 0.5 * v, b = uv + 0.5 * v;
     float len = length(v * vec2(pc.size));
     bool inA = inside(a), inB = inside(b), seenNow = false;
@@ -88,8 +89,8 @@ void consider(vec2 uv, vec2 v, float z, vec3 scene, inout vec3 best, inout float
     }
     bool seenThen = inB && surface(za, depthThen(b));
     float score = seenNow ? (seenThen ? 4.0 : 2.0) + za : seenThen ? 2.0 - z : -1.0;
-    if (score <= top) return;
-    top = score;
+    if (score <= best.top) return;
+    best.top = score;
     vec3 now = textureLod(currentScene, a, 0).rgb, then = textureLod(previousScene, b, 0).rgb;
     // An end that does not move on the screen while its surface should is an overlay (a HUD without a HUD-less image).
     bool pinA = false, pinB = false;
@@ -103,16 +104,73 @@ void consider(vec2 uv, vec2 v, float z, vec3 scene, inout vec3 best, inout float
     vec3 both = mix(now, mean, w);
     vec3 any = seenNow ? (seenThen ? both : now) : then;
     bool useNow = seenNow && !pinA, useThen = seenThen && !pinB;
-    best = useNow && useThen ? both : useNow ? now : useThen ? then : delta(scene, any) > same(scene, any) ? scene : any;
+    best.color = useNow && useThen ? both : useNow ? now : useThen ? then : delta(scene, any) > same(scene, any) ? scene : any;
+    best.v = v;
+    best.useNow = useNow;
+    best.useThen = useThen;
+}
+float sat(float v) { return clamp(v, 0.0, 1.0); }
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+// Shadows (and headlights) that go along with the camera stand still on the screen while the ground under them moves. The
+// title's motion is the ground's, so it drags them along: a displaced second shadow. Upstream found the test for FSR 3
+// (PartyPooper37, 79c3649aa and 4b2225ba3), 3x3 samples that compare standing still with following the motion:
+// `mask`: both ends of the motion are the same ground, so where they differ, and the pixel itself did not change, it is
+//         the light;
+// `hole`: both ends agree with each other but not with this pixel, which did not change: a shadow narrower than the motion.
+// There the current frame has the right light, and ground that is at most half a step off. Here, unlike upstream, a hole
+// also needs both ends to stand still, or a small thing on its way across the pixel looks like one; an end that is
+// hidden does not count; and only pixels that failed the test are kept from being brighter than their surroundings.
+vec3 holdLight(vec2 uv, Pick k, vec3 scene) {
+    vec2 tap = (float(pc.size.y) / 720.0) / vec2(pc.size), h = 0.5 * k.v;
+    float sum = 0.0, top1 = 0.0, top2 = 0.0, top3 = 0.0;
+    float p = 0.0, q = 0.0, a = 0.0, b = 0.0; // sums: this pixel then and now, the motion's ends then and now
+    vec3 ceiling = vec3(0);
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        vec2 t = uv + vec2(x, y) * tap;
+        vec3 c0 = textureLod(previousScene, t, 0).rgb, c1 = textureLod(currentScene, t, 0).rgb;
+        float pt = luminance(c0), qt = luminance(c1);
+        float at = luminance(textureLod(previousScene, t + h, 0).rgb), bt = luminance(textureLod(currentScene, t - h, 0).rgb);
+        float moved = abs(at - bt) / (bt + 0.05), stood = abs(pt - qt) / (qt + 0.05);
+        float w = sat((moved - 0.10) / 0.20) * sat((moved - stood) / max(0.001, moved));
+        sum += w;
+        top3 = max(top3, min(top2, w)); top2 = max(top2, min(top1, w)); top1 = max(top1, w);
+        p += pt; q += qt; a += at; b += bt;
+        ceiling = max(ceiling, max(c0, c1));
+    }
+    float here = (p + q) / 18.0, unit = 9.0 * (here + 0.05), self = abs(p - q) / unit;
+    // The third largest, not only the mean: it reaches the shadow's edge.
+    float same = 1.0 - sat((abs(p - q) / (0.5 * (p + q) + 0.45) - 0.08) / 0.17);
+    float mask = sum / 9.0 + 0.5 * max(0.0, top3 - sum / 9.0) * same;
+    bool both = k.useNow && k.useThen;
+    if (!both) mask *= sat((0.20 - self) / 0.15);
+    float ends = both || k.useNow == k.useThen ? 0.5 * (a + b) : k.useNow ? b : a;
+    float diff = abs(ends - 9.0 * here) / unit;
+    float hole = sat((diff - 0.12) / 0.23) * sat(3.0 * (0.4 * diff - self) / max(0.001, diff));
+    if (hole > 0.0) {
+        float a1 = 0.0, b1 = 0.0; // the ends' places in the other frame
+        for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+            vec2 t = uv + vec2(x, y) * tap;
+            a1 += luminance(textureLod(currentScene, t + h, 0).rgb);
+            b1 += luminance(textureLod(previousScene, t - h, 0).rgb);
+        }
+        float da = k.useThen || !k.useNow ? abs(a1 - a) : 0.0, db = k.useNow || !k.useThen ? abs(b1 - b) : 0.0;
+        hole *= sat(3.0 * (0.5 * diff - max(da, db) / unit) / max(0.001, diff));
+    }
+    float hold = max(mask, hole);
+    if (hold <= 0.0) return k.color;
+    // Twice as sure where this pixel is steadier than the difference.
+    float contrast = max(abs(a - b), abs(0.5 * (a + b) - 0.5 * (p + q))) / unit;
+    float gain = 1.0 + sat(2.0 - 4.0 * self / max(0.001, contrast));
+    vec3 color = mix(k.color, min(k.color, ceiling), pc.light * sat(8.0 * hold));
+    return mix(color, scene, pc.light * sat(gain * hold));
 }
 const ivec2 kRing[12] = ivec2[](ivec2(5,0), ivec2(-5,0), ivec2(0,5), ivec2(0,-5), ivec2(4,4), ivec2(-4,4), ivec2(4,-4), ivec2(-4,-4),
                                 ivec2(14,0), ivec2(-14,0), ivec2(0,14), ivec2(0,-14));
 vec3 interpolate(vec2 uv, vec3 base, vec3 scene) {
     vec2 v = motionAt(uv);
     if (!valid(v)) return base;
-    vec3 best = base;
-    float top = 0.0;
-    consider(uv, v, depthNow(uv), scene, best, top);
+    Pick best = Pick(base, 0.0, vec2(0), false, false);
+    consider(uv, v, depthNow(uv), scene, best);
     // Another surface can cross this pixel at the middle: the one this motion comes from, or one nearby. Only motions
     // that differ are worth a look, so a plain pan costs one candidate.
     vec2 seen[4] = vec2[](v, vec2(9), vec2(9), vec2(9));
@@ -126,14 +184,14 @@ vec3 interpolate(vec2 uv, vec3 base, vec3 scene) {
         for (int k = 0; k < n; ++k) known = known || length((m - seen[k]) * vec2(pc.size)) < 1.0;
         if (known) continue;
         seen[n++] = m;
-        consider(uv, m, depthNow(at), scene, best, top);
+        consider(uv, m, depthNow(at), scene, best);
     }
     // Something fixed on the screen in front of a moving surface, or a followed character with the camera's vectors.
     if (length(v * vec2(pc.size)) > 1.5) {
         vec3 old = textureLod(previousScene, uv, 0).rgb;
-        if (delta(scene, old) < 0.5 * still(scene, old) && delta(scene, best) > 0.25 * same(scene, best)) return base;
+        if (delta(scene, old) < 0.5 * still(scene, old) && delta(scene, best.color) > 0.25 * same(scene, best.color)) return base;
     }
-    return best;
+    return pc.light > 0.0 && length(best.v * vec2(pc.size)) > 1.0 ? holdLight(uv, best, scene) : best.color;
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);

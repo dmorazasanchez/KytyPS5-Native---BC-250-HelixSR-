@@ -14,6 +14,10 @@ guest, compositor, inter-process waits or driver/clock controls. BC-250 only.
 - `verify`: FNV-1a hash of the generated image for the last 6 frames (stderr).
 - `jobs`: GPU timestamp after every FidelityFX job (adds timestamps).
 - `plain`: no Generator timing queries (lowest overhead, for A/B timing).
+- `replay=FILE dump=OUT out=2160 fg=1440`: two real game frames instead of the
+  drawn scenes, and the picture made between them. `replay.py` makes FILE from
+  a capture of three frames in a row and scores OUT against the second one.
+- `spv=FILE`: try a native-motion shader without rebuilding.
 - CSV on stdout: recorded GPU clock (MHz, read from hwmon, never changed),
   GPU ms, Generator::Record CPU ms, submit ms, wall ms, barrier counts.
 

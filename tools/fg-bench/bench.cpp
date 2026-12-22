@@ -5,12 +5,14 @@
 #include <bit>
 #include <cmath>
 #include "graphics/native_gpu/upscaler/fgQuality.h"
+#include "graphics/presentation/window/fgNativeMotion.spv.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <vector>
 #include <unistd.h>
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 using namespace Libs::Graphics;
@@ -22,6 +24,11 @@ VkDeviceSize bytes, colorBytes;
 VkExtent3D full{W,H,1};
 bool cuts, stress, missingPush, faults, paired, street, lag, recordFail, shownOnly;
 bool shadow, shadowhard;
+// replay=FILE (replay.py): two real frames in turn instead of the drawn scenes. dump=FILE: the picture made between them.
+const char *replay, *dump;
+float replayJitter[4];
+std::vector<uint8_t> replayData;
+std::vector<uint32_t> trial; // spv=FILE: this native-motion shader instead of the built-in one
 bool held[N]{};
 constexpr VkImageSubresourceLayers layer = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 constexpr auto dma = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -67,6 +74,14 @@ void VKAPI_CALL barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelin
     ++barriers;
     images += i;
     vkCmdPipelineBarrier(cmd, src, dst, flags, m, mb, b, bb, i, ib);
+}
+VkResult VKAPI_CALL module(VkDevice device, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *ac, VkShaderModule *out) {
+    VkShaderModuleCreateInfo swapped = *ci;
+    if (!trial.empty() && ci->codeSize == sizeof(kFgNativeMotionSpv) && !memcmp(ci->pCode, kFgNativeMotionSpv, ci->codeSize)) {
+        swapped.pCode = trial.data();
+        swapped.codeSize = trial.size() * 4;
+    }
+    return vkCreateShaderModule(device, &swapped, ac, out);
 }
 PFN_vkVoidFunction VKAPI_CALL proc(VkDevice device, const char *name) {
     if (!strcmp(name, "vkCmdPipelineBarrier"))
@@ -178,6 +193,7 @@ bool FgTake(uint64_t after, FgFrame *f, uint64_t want) {
     if (faults && want == 17) f->jitter[0] = NAN;
     f->mv_scale[0] = street ? -float(W) : 1;
     f->mv_scale[1] = street ? float(H) : 1;
+    if (replay) memcpy(f->jitter, replayJitter + 2 * (slot % 2), 2 * sizeof(float));
     f->near_plane = .1f;
     f->far_plane = 10000;
     f->fov_y = 1;
@@ -321,6 +337,15 @@ void fill(uint32_t s, uint32_t *data, uint32_t *composite, int speed) {
     auto *depth = data + 2 * s * plane / 4;
     auto *mv = depth + plane / 4;
     auto *color = data + (2 * N * plane + s * colorBytes) / 4;
+    if (replay) {
+        const size_t guide = W * H * 4, scene = size_t(fw) * fh * 4, real = size_t(full.width) * full.height * 4;
+        const uint8_t *in = replayData.data() + sizeof(replayJitter) + (s % 2) * (2 * guide + scene + real);
+        memcpy(depth, in, guide);
+        memcpy(mv, in + guide, guide);
+        memcpy(color, in + 2 * guide, scene);
+        memcpy(composite, in + 2 * guide + scene, real);
+        return;
+    }
     for (uint32_t y = 0; y < H; y++)
         for (uint32_t x = 0; x < W; x++) {
             auto p = scene(x+.5f-(int(s%3)-1)*.25f, y+.5f-(s%2 ? .25f : -.25f), s, speed);
@@ -528,7 +553,8 @@ void run(int frames, int speed, float period, bool verify) {
                 uint64_t h = 14695981039346656037ull;
                 for (unsigned i = 0; i < fw * fh; i++)
                     h = (h ^ staging.data[i]) * 1099511628211ull;
-                if (!hdr) score(staging.data, speed);
+                if (dump && slot % 2) std::ofstream(dump, std::ios::binary).write(reinterpret_cast<const char *>(staging.data), size_t(fw) * fh * 4);
+                if (!hdr && !replay) score(staging.data, speed);
                 fprintf(stderr, "hash %d %016llx\n", n, (unsigned long long)h);
             }
         }
@@ -576,6 +602,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(f, "recordfail")) recordFail = true;
         else if (!strcmp(f, "nopush")) missingPush = true;
         else if (!strncmp(f, "out=",4)) full.height = atoi(f+4);
+        else if (!strncmp(f, "replay=",7)) replay = f+7;
+        else if (!strncmp(f, "spv=",4)) {
+            std::ifstream in(f+4, std::ios::binary);
+            std::vector<char> code((std::istreambuf_iterator<char>(in)), {});
+            check(!code.empty() && code.size() % 4 == 0, "spv file");
+            trial.resize(code.size() / 4);
+            memcpy(trial.data(), code.data(), code.size());
+        }
+        else if (!strncmp(f, "dump=",5)) { dump = f+5; verify = true; }
         else if (!strncmp(f, "fg=",3)) { fh = atoi(f+3); chosen = true; }
         else known = false;
         check(known, "usage: fg_bench [probe | frames [pan [jobs|verify|sdk|plain|hdr ...]]]");
@@ -592,6 +627,13 @@ int main(int argc, char **argv) {
     fw = fh*16/9;
     full.width = full.height*16/9;
     colorBytes = (fw*fh*4+65535)&~65535;
+    if (replay) {
+        std::ifstream in(replay, std::ios::binary);
+        replayData.assign(std::istreambuf_iterator<char>(in), {});
+        check(replayData.size() == sizeof(replayJitter) + 2 * (size_t(W) * H * 8 + size_t(fw) * fh * 4 + size_t(full.width) * full.height * 4),
+              "replay file: wrong size for these out= and fg=");
+        memcpy(replayJitter, replayData.data(), sizeof(replayJitter));
+    }
     bytes = N*(2*plane+colorBytes);
     if (hdr || stress)
         format = vk::Format::eA2B10G10R10UnormPack32;
@@ -669,6 +711,7 @@ int main(int argc, char **argv) {
         }
     } else {
         d.vkGetDeviceProcAddr = proc;
+        d.vkCreateShaderModule = module;
         ctx.queue = ctx.device.getQueue(0, 0);
         run(frames, speed, props.limits.timestampPeriod, verify);
     }

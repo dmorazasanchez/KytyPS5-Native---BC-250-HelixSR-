@@ -299,7 +299,8 @@ struct Generator::Impl {
 		float scale[2], hud_threshold;
 		int32_t linear;
 		float jitter[2], previous[2];
-		int32_t pitch, inverted, search;
+		int32_t pitch, inverted;
+		float light;
 	};
 	static_assert(sizeof(NativeParams) == 60);
 	static vk::DescriptorType NativeType(uint32_t n) {
@@ -459,14 +460,17 @@ struct Generator::Impl {
 			if (n == 3) writes[n].pBufferInfo = &motion_info;
 			else writes[n].pImageInfo = &info[n];
 		}
-		const char* search = std::getenv("KYTY_FRAMEGEN_NATIVE_FLOW");
+		static const float light = [] { // KYTY_FRAMEGEN_NATIVE_LIGHT=0..1: shadows that stand still on the screen (0: off)
+			const char* e = std::getenv("KYTY_FRAMEGEN_NATIVE_LIGHT");
+			return e != nullptr && *e != '\0' ? std::clamp(float(std::atof(e)), 0.0f, 1.0f) : 1.0f;
+		}();
 		const NativeParams pc {{int32_t(display.width), int32_t(display.height)},
 		                       {int32_t(frame.depth.width), int32_t(frame.depth.height)},
 		                       {frame.mv_scale[0] / frame.depth.width, frame.mv_scale[1] / frame.depth.height},
 		                       !frame.hudless_ok ? 8.0f : (real.extent == display ? 0.5f : 2.0f) /
 		                           (format == vk::Format::eA2B10G10R10UnormPack32 ? 1023.0f : 255.0f),
 		                       int32_t(real.linear), {frame.jitter[0], frame.jitter[1]}, {previous_jitter[0], previous_jitter[1]},
-		                       int32_t(frame.motion.pitch), int32_t(NativeUpscaler::FgDepthFlags() & 1u), search && !std::strcmp(search, "1")};
+		                       int32_t(frame.motion.pitch), int32_t(NativeUpscaler::FgDepthFlags() & 1u), light};
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, native_cut_pipeline);
 		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, native_layout, 0, writes.size(), writes.data());
 		command.pushConstants(native_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
