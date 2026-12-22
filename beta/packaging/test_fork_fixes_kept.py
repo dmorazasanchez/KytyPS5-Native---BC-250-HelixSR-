@@ -13,6 +13,7 @@ KEPT = {
     'Stream: 61 empty closes in a row must not lock the gfx ring': ('src/graphics/native_gpu/nativeShadow.cpp', 'AppendStreamHeadProgress(batch,'),
     'PRT net on kernels without explicit sync (PR 20, stock Bazzite)': ('src/graphics/native_gpu/gemBacking.h', 'KYTY_NATIVE_GPU_PRT_NET_UNSYNC'),
     'Selector passes the PRT net setting on': ('beta/packaging/selector-relocated.sh', 'KYTY_NATIVE_GPU_PRT_NET_UNSYNC|KYTY_PSSR_TRACKER_GO'),
+    'HelixSR and FG without PSSR start on the core that has their hooks': ('beta/packaging/selector-relocated.sh', 'selected="$bundle_root/emulator/kyty_emulator_taa"'),
     'Selector turns the pacer skip on': ('beta/packaging/selector-relocated.sh', 'KYTY_NATIVE_GPU_SPIN_PACER="${user_spin_pacer:-skip}"'),
 }
 

@@ -81,9 +81,9 @@ internal static class KytyBridge
         // Kyty's own frame generation (all GTA VI / Yotei / Wolverine backends: FSR 3, Native-motion, MAKO Flow/Game/Dynamic/Program, LSFG).
         new("framegen", "Native frame generation", "Upscaling", "auto",
             ["auto","off","fsr3","native_motion","mako_flow","mako_game","mako_dynamic","mako_program","lsfg"]),
-        // GTA VI, Ghost of Yotei, Marvel's Wolverine: "auto" = HelixSR on the game's own PSSR (mfsr2) inputs when available,
-        // "taa" = the title's non-PSSR (TAA / FSR 3) inputs. "auto" is never passed on, so other titles see nothing.
-        // "hlx-hdr" asks for PSSR on the base-mode unlock titles: Marvel's Wolverine's "auto" is still its TAA inputs.
+        // GTA VI, Ghost of Yotei, Marvel's Wolverine: "auto" = HelixSR on the game's own PSSR (mfsr2) inputs when available
+        // (Marvel's Wolverine: in the tested executable), "taa" = the title's non-PSSR (TAA / FSR 3) inputs, on the TAA core.
+        // "auto" is never passed on, so other titles see nothing. "hlx-hdr" asks for PSSR on the base-mode unlock titles.
         new("KYTY_NATIVE_PSSR", "HelixSR inputs", "Upscaling", "auto", ["auto","hlx-hdr","taa"]),
 
         new("KYTY_BC250_CPU_AFFINITY", "Host CPU affinity", "CPU / Controller", "auto", ["auto","0-3","4-7","0-7"]),

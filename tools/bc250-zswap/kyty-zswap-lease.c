@@ -71,7 +71,7 @@ static int ReadSysfsChar(const char* path, char* out) {
 
 // Single source of truth for Auto policy resolution:
 //   PPSA26344 (Ghost of Yotei) -> 'Y'
-//   PPSA01341 (Demon's Souls, provisional) -> 'Y'
+//   PPSA01341, PPSA01342 (Demon's Souls, provisional) -> 'Y'
 //   PPSA03671 (Marvel's Wolverine, provisional) -> 'Y': 52-90 MiB of RAM left with HelixSR at 4K (2026-12-22)
 //   PPSA38500 (GTA VI) -> 'N'
 //   Other / unknown -> 'U' (unchanged)
@@ -82,7 +82,7 @@ static char ResolvePolicy(const char* policy, const char* title, bool* provision
 	// Default: auto
 	if (title != NULL) {
 		if (strcmp(title, "PPSA26344") == 0) return 'Y';
-		if (strcmp(title, "PPSA01341") == 0 || strcmp(title, "PPSA03671") == 0) {
+		if (strcmp(title, "PPSA01341") == 0 || strcmp(title, "PPSA01342") == 0 || strcmp(title, "PPSA03671") == 0) {
 			if (provisional_out) *provisional_out = true;
 			return 'Y';
 		}

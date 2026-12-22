@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 CONSOLIDATED = "dmoraza"
-NATIVE_CORES = {"kyty_emulator_native", "kyty_emulator_gta_vi", "kyty_emulator_archive_compat"}
+NATIVE_CORES = {"kyty_emulator_native", "kyty_emulator_gta_vi", "kyty_emulator_taa", "kyty_emulator_archive_compat"}
 
 
 def kernel_enabled(parameter):

@@ -354,7 +354,8 @@ internal static class Verification
                     $"Per-game zswap shrinker policy '{policy}' persists and survives upstream filtering");
             }
             Check(ZswapShrinker.Resolve("auto", "PPSA26344") is { Desired: "Y", Provisional: false }, "Auto enables shrinker for Ghost of Yotei");
-            Check(ZswapShrinker.Resolve("auto", "PPSA01341") is { Desired: "Y", Provisional: true }, "Auto enables shrinker (provisional) for Demon's Souls");
+            Check(ZswapShrinker.Resolve("auto", "PPSA01341") is { Desired: "Y", Provisional: true } &&
+                ZswapShrinker.Resolve("auto", "PPSA01342") is { Desired: "Y", Provisional: true }, "Auto enables shrinker (provisional) for Demon's Souls");
             Check(ZswapShrinker.Resolve("auto", "PPSA03671") is { Desired: "Y", Provisional: true }, "Auto enables shrinker (provisional) for Marvel's Wolverine");
             Check(ZswapShrinker.Resolve("auto", "PPSA38500") is { Desired: "N", Provisional: false }, "Auto disables shrinker for PPSA38500");
             Check(ZswapShrinker.Resolve("auto", "PPSA21567") is { Desired: "unchanged", Provisional: false }, "Auto leaves host policy unchanged for other titles");

@@ -1,0 +1,31 @@
+From 66c5755987f81f00100ddf9800da7a623d6dbb53 Mon Sep 17 00:00:00 2001
+From: dmorazasanchez <dmorazasanchez@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:24:13 +0100
+Subject: [PATCH 2/2] Portable build option for the TAA core of 0.2.0
+
+KYTY_STATIC_CXX_RUNTIME links libstdc++ into kyty_emulator, as in release/v0.2.0: with KYTY_PORTABLE_LIBM the program
+starts on distributions with glibc 2.38 or newer.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f5070f758..aec9dae8e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1087,6 +1087,13 @@ endif()
+ # dlopen/dlsym/dladdr for RenderDoc.
+ target_link_libraries(kyty_emulator ${CMAKE_DL_LIBS})
+ target_include_directories(kyty_emulator PRIVATE ${inc_headers})
++# Release packages: the C++ runtime goes into the program, because the newest libstdc++ symbols (GLIBCXX_3.4.35 with
++# GCC 16) are missing on current Bazzite, Fedora, Ubuntu and SteamOS, as libm's newest are (KYTY_PORTABLE_LIBM). libgcc_s
++# stays shared: guest threads end with pthread_exit, whose unwinder glibc takes from the system's libgcc_s.
++option(KYTY_STATIC_CXX_RUNTIME "Link libstdc++ into kyty_emulator" OFF)
++if(KYTY_STATIC_CXX_RUNTIME AND LINUX)
++    target_link_options(kyty_emulator PRIVATE -static-libstdc++)
++endif()
+ option(KYTY_PORTABLE_LIBM "Bind selected libm calls to stable x86-64 glibc symbols" OFF)
+ if(KYTY_PORTABLE_LIBM AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+     target_sources(kyty_emulator PRIVATE beta/packaging/portable-libm.c)

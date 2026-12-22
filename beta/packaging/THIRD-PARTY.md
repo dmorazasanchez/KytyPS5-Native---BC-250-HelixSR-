@@ -21,8 +21,11 @@ SDL2 2.26.5 (zlib), Debian bookworm binary: https://www.libsdl.org/ ; Debian pac
 metadata is recorded in runtime-downloads.json. The host's SDL3 compatibility
 library is deliberately not shipped.
 
-GNU binutils (Debian bookworm), GPL. The release uses the host C++ runtime for
-the application and Vulkan driver processes. GNU binutils metadata is recorded
+GNU binutils (Debian bookworm), GPL. The main core has the GCC 16 C++ runtime
+linked in; the Vulkan driver and the launcher use the host's. For the cores kept
+from earlier releases, runtime/libstdcxx/ holds the unmodified libstdc++.so.6 of
+GCC 16 (GPL-3.0-or-later WITH GCC-exception-3.1, https://gcc.gnu.org ; notice in
+licenses/libstdc++), used only where the host's is older. GNU binutils metadata is recorded
 in runtime-downloads.json. https://www.gnu.org/software/binutils/
 
 For optional HLX, install a compatible Proton 11 runtime separately. The HelixSR

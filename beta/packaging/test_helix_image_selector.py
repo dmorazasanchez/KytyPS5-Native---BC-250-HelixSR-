@@ -72,7 +72,7 @@ class HelixImageSelectorTest(unittest.TestCase):
                 (root / name).touch()
             script = shutil.copy(Path(__file__).with_name("selector-relocated.sh"), root)
             (root / "emulator").mkdir()
-            for name in ("kyty_emulator_gta_vi", "kyty_emulator_native"):
+            for name in ("kyty_emulator_gta_vi", "kyty_emulator_native", "kyty_emulator_taa"):
                 binary = root / "emulator" / name
                 binary.write_text("#!/bin/sh\nexit 0\n")
                 binary.chmod(0o700)
@@ -117,6 +117,7 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.last = result
             self.last_root = root
+            self.core = next((line.rsplit("/", 1)[-1] for line in result.stdout.splitlines() if "/emulator/kyty_emulator_" in line), None)
             self.last_plan = None
             for line in result.stdout.splitlines():
                 if line.startswith("KYTY_RENDER_PRESET_PATCH=") and Path(line.partition("=")[2]).is_file():
@@ -125,19 +126,21 @@ class HelixImageSelectorTest(unittest.TestCase):
                     if k.startswith(("KYTY_", "VICE_SUITE_"))}
 
     def test_title_presentation(self):
-        for inputs in ("auto", "taa"):
+        # The PSSR inputs run on the main core; the TAA inputs on the TAA core, with 0.1.9's settings.
+        for inputs, core, lines, present in (("auto", "kyty_emulator_gta_vi", "1440", "1"), ("taa", "kyty_emulator_taa", None, None)):
             opts = {PSSR: inputs, "KYTY_FRAMEGEN": "fsr3"}
             base = self.select_gta(opts)
-            self.assertEqual(base.get("KYTY_FRAMEGEN_LIVE_LINES"), "1440")
-            self.assertEqual(base.get("KYTY_PRESENT_TILED_IMPORT"), "1")
-            self.assertEqual(base.get("KYTY_FRAMEGEN_RECONSTRUCT"), "1")
+            self.assertEqual(self.core, core)
+            self.assertEqual(base.get("KYTY_FRAMEGEN_LIVE_LINES"), lines)
+            self.assertEqual(base.get("KYTY_PRESENT_TILED_IMPORT"), present)
+            self.assertEqual(base.get("KYTY_FRAMEGEN_RECONSTRUCT"), present)
             self.assertEqual(base.get("KYTY_PRESENT_DCC_IMPORT", "0"), "0")
             self.assertNotIn("KYTY_VRR", base)
             for vrr in ("0", "1"):
                 alt = self.select_gta(dict(opts, KYTY_VRR=vrr, KYTY_PRESENT_TILED_IMPORT="0",
                                            KYTY_FRAMEGEN_LIVE_LINES="2160", KYTY_FRAMEGEN_RECONSTRUCT="0"))
                 self.assertEqual(alt.get("KYTY_VRR"), vrr)
-                self.assertEqual(alt.get("KYTY_PRESENT_TILED_IMPORT"), "0")
+                self.assertEqual(alt.get("KYTY_PRESENT_TILED_IMPORT"), "0") # an explicit choice always arrives
                 self.assertEqual(alt.get("KYTY_FRAMEGEN_LIVE_LINES"), "2160")
                 self.assertNotIn("KYTY_FRAMEGEN_RECONSTRUCT", alt)
 
@@ -270,8 +273,20 @@ class HelixImageSelectorTest(unittest.TestCase):
         self.assertEqual(pick(yotei, {shrink: "0"}).get(shrink), "0")
         self.assertNotIn(shrink, pick(yotei, {shrink: "512"}))
         self.assertNotIn(shrink, pick(wolverine, {shrink: "1536"}))
-        # Frame generation "Auto" is native motion for Wolverine only.
-        self.assertEqual(pick(wolverine, {'KYTY_FRAMEGEN': 'auto'}).get('KYTY_FRAMEGEN_BACKEND'), 'native-motion')
+        # Frame generation "Auto" is native motion for Wolverine only. It needs the PSSR inputs: on the TAA core it is FSR 3.
+        self.assertEqual(pick(wolverine, {PSSR: 'hlx-hdr', 'KYTY_FRAMEGEN': 'auto'}).get('KYTY_FRAMEGEN_BACKEND'), 'native-motion')
+        self.assertEqual(self.core, 'kyty_emulator_native')
+        for title in (yotei, wolverine):
+            for asked, backend in (('auto', None), ('fsr3', 'native-motion'), ('mako', None), ('mako_dynamic', None), ('lsfg', None)):
+                with self.subTest(title=title, asked=asked, backend=backend):
+                    got = pick(title, {PSSR: 'taa', 'KYTY_FRAMEGEN': asked, **({'KYTY_FRAMEGEN_BACKEND': backend} if backend else {})})
+                    self.assertEqual(self.core, 'kyty_emulator_taa')
+                    self.assertEqual(got.get('KYTY_FRAMEGEN'), 'auto' if asked == 'auto' else 'fsr3')
+                    self.assertNotIn('KYTY_FRAMEGEN_BACKEND', got)
+        # The game's own upscaler: the main core, and automatic frame generation stays off with it.
+        for asked, fg, core in (('auto', 'off', 'kyty_emulator_native'), ('off', 'off', 'kyty_emulator_native'), ('fsr3', 'fsr3', 'kyty_emulator_taa')):
+            got = pick(yotei, {PSSR: 'taa', 'KYTY_UPSCALER': 'game', 'KYTY_FRAMEGEN': asked})
+            self.assertEqual((got.get('KYTY_FRAMEGEN'), self.core), (fg, core))
         self.assertNotIn('KYTY_FRAMEGEN_BACKEND', pick(wolverine, {'KYTY_FRAMEGEN': 'fsr3'}))
         # On the PSSR route Wolverine's preset is held at run time (live in the PS menu) under a ceiling in the game's table;
         # the TAA route keeps the one-size patch. With neither the game climbs to 1872 lines (18-28 fps, 2026-12-22).
@@ -390,7 +405,8 @@ class HelixImageSelectorTest(unittest.TestCase):
                     self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE"), "1")
                     self.assertIn(f"-{output}p", got["KYTY_RENDER_PRESET_PATCH"])
                     self.assertEqual(got.get("KYTY_FRAMEGEN"), "fsr3" if not lines or lines in allowed else "off")
-                    self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE_LINES"), lines if lines in allowed else ("1440" if not lines and output == "2160" else None))
+                    self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE_LINES"), lines if lines in allowed else None)
+                    self.assertEqual(self.core, "kyty_emulator_taa")
                     self.assertNotIn("KYTY_FRAMEGEN_WORKING_HEIGHT", got)
                     self.assertNotIn("KYTY_FRAMEGEN_GUIDE_HEIGHT", got)
                     self.assertEqual(got.get("KYTY_FRAMEGEN_REQUIRE_HUDLESS"), "1")

@@ -4834,6 +4834,9 @@ std::string Status() {
 		if (const float t = g_last_hlx_ms.load(); t > 0) std::snprintf(ms, sizeof(ms), ", %.1f ms", double(t));
 		return name + " on the game's PSSR inputs" + ms + ".";
 	}
+	// This core runs the title's command buffers in place and has the PSSR route's hooks only. HelixSR and frame generation on
+	// a title's own TAA / FSR 3 inputs run on the package's TAA core, which the run script picks at the start.
+	if (!PssrSession()) return "This session uses the game's own upscaler. HelixSR or frame generation chosen here start with the next launch.";
 	if (!RuntimeVerified()) {
 		char line[256];
 		const std::string why = [] {

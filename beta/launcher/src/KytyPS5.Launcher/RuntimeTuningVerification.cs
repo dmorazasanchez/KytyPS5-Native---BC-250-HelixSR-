@@ -112,7 +112,7 @@ internal static class RuntimeTuningVerification
         File.Copy(Path.Combine(bundle, "selector-relocated.sh"), launcher);
         foreach (var file in new[] { "prepare-runtime.py", "runtime-implementation.py", "runtime-settings.json" })
             File.Copy(Path.Combine(bundle, file), Path.Combine(staged, file));
-        foreach (var name in new[] { "kyty_emulator_auto_upscaler", "kyty_emulator_gta_vi" })
+        foreach (var name in new[] { "kyty_emulator_auto_upscaler", "kyty_emulator_gta_vi", "kyty_emulator_taa" })
         {
             var stub = Path.Combine(staged, "emulator", name);
             File.WriteAllText(stub, "#!/bin/sh\nexit 0\n");

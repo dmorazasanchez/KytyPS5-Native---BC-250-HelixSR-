@@ -106,17 +106,17 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
     for adapter,legacy in [('fsr3_description_v1','kyty_emulator_auto_upscaler'),('taa_paths_v1','kyty_emulator_launcher_taa_fg')]:
         profile.write_text(json.dumps({'capabilities':{'upscaler':{'state':'available'},'frame_generation':{'state':'available'}},'runtime':{'adapter':adapter}}))
         extra={'KYTY_NATIVE_UPSCALER_BUILD':'1','KYTY_UPSCALER':'game','KYTY_FRAMEGEN':'fsr3'}
-        route(extra, adapter, 'kyty_emulator_native', ['KYTY_FRAMEGEN=fsr3', 'KYTY_HLX_EARLY_RELEASE=1', 'KYTY_HLX_EARLY_START=1'])
+        route(extra, adapter, 'kyty_emulator_taa', ['KYTY_FRAMEGEN=fsr3', 'KYTY_HLX_EARLY_RELEASE=1', 'KYTY_HLX_EARLY_START=1'])
         route(dict(extra, KYTYPS5_LEGACY_UPSCALER_BACKEND='1'), adapter + ' (0.1.0 routing)', legacy, ['KYTY_FRAMEGEN=fsr3'],
               ['KYTY_HLX_EARLY_RELEASE=1'])
-        route(dict(extra, KYTYPS5_HLX_EARLY='0'), adapter + ' (Helix hand-off off)', 'kyty_emulator_native', absent=['KYTY_HLX_EARLY_START=1'])
+        route(dict(extra, KYTYPS5_HLX_EARLY='0'), adapter + ' (Helix hand-off off)', 'kyty_emulator_taa', absent=['KYTY_HLX_EARLY_START=1'])
     route(dict(extra, KYTY_BC250_TITLE_ID='PPSA01341'),
-          "Demon's Souls default consolidated backend", 'kyty_emulator_native', ['KYTY_HLX_EARLY_START=1'])
+          "Demon's Souls default consolidated backend", 'kyty_emulator_taa', ['KYTY_HLX_EARLY_START=1'])
     route(dict(extra, KYTY_BC250_TITLE_ID='PPSA01341', KYTY_DEMONS_SCREAM_ASSERT_RECOVERY='1'),
-          'Recovery after TAA selection (consolidated)', 'kyty_emulator_native',
+          'Recovery after TAA selection (consolidated)', 'kyty_emulator_taa',
           ['KYTY_DEMONS_SCREAM_ASSERT_RECOVERY=1', 'KYTY_HLX_EARLY_START=1'])
     route(dict(extra, KYTY_BC250_TITLE_ID='PPSA01341', KYTY_DEMONS_SCREAM_ASSERT_RECOVERY='0'),
-          'Recovery Off (consolidated)', 'kyty_emulator_native',
+          'Recovery Off (consolidated)', 'kyty_emulator_taa',
           ['KYTY_HLX_EARLY_START=1'], absent=['KYTY_DEMONS_SCREAM_ASSERT_RECOVERY=1'])
     route(dict(extra, KYTY_BC250_TITLE_ID='PPSA01341', KYTYPS5_LEGACY_UPSCALER_BACKEND='1'),
           "Demon's Souls optional 0.1.0 legacy routing fallback", 'kyty_emulator_launcher_taa_fg',
@@ -125,16 +125,16 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
     profile.write_bytes(tested.read_bytes())
     for width, height in [('2560', '1440'), ('3200', '1800')]:
         route(dict(extra, KYTY_BC250_TITLE_ID='PPSA03671', KYTY_UPSCALE_OUTPUT=height),
-              f'Wolverine {height}p display (consolidated core + AMM/APR deadlock fix)', 'kyty_emulator_native',
+              f'Wolverine {height}p display (consolidated core + AMM/APR deadlock fix)', 'kyty_emulator_taa',
               ['KYTY_AMM_APR_ORDER=0', 'KYTY_NATIVE_GPU_POPS_SLEEP=64', 'KYTY_NATIVE_GPU_SPIN_PACER=skip', 'KYTY_HLX_EARLY_START=1',
                f'Argument: --screen-width\nArgument: {width}', f'Argument: --screen-height\nArgument: {height}'],
               ['KYTY_UPSCALE_OUTPUT=', 'Argument: 3840', 'Argument: 2160'],
               args=['--game', str(temp/'eboot.bin'), '--screen-width', '3840', '--screen-height', '2160'])
     route(dict(extra, KYTY_BC250_TITLE_ID='PPSA03671', KYTY_AMM_APR_ORDER='1', KYTY_NATIVE_GPU_POPS_SLEEP='0', KYTY_NATIVE_GPU_SPIN_PACER='keep'),
-          'Wolverine preserves explicit KYTY_AMM_APR_ORDER override', 'kyty_emulator_native',
+          'Wolverine preserves explicit KYTY_AMM_APR_ORDER override', 'kyty_emulator_taa',
           ['KYTY_AMM_APR_ORDER=1', 'KYTY_NATIVE_GPU_POPS_SLEEP=0', 'KYTY_NATIVE_GPU_SPIN_PACER=keep'], ['KYTY_AMM_APR_ORDER=0', 'KYTY_NATIVE_GPU_POPS_SLEEP=64'])
     route(dict(extra, KYTY_VRR='0'),
-          'Consolidated core preserves explicit KYTY_VRR override', 'kyty_emulator_native',
+          'Consolidated core preserves explicit KYTY_VRR override', 'kyty_emulator_taa',
           ['KYTY_VRR=0'])
     route(dict(extra, KYTY_BC250_TITLE_ID='PPSA03671', KYTYPS5_LEGACY_UPSCALER_BACKEND='1'),
           'Wolverine optional 0.1.0 legacy routing fallback', 'kyty_emulator_auto_upscaler',
@@ -148,23 +148,56 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
     hlx_stub_dlls.mkdir(parents=True, exist_ok=True)
     (hlx_stub_dlls/'amd_fidelityfx_upscaler_dx12.dll').write_bytes(b'stub')
     (hlx_stub_dlls/'amd_fidelityfx_upscaler_vk.dll').write_bytes(b'stub')
+    (temp/'data/upscalers/helper').mkdir(exist_ok=True)
+    (temp/'data/upscalers/helper/hlx_server.exe.so').write_bytes(b'stub')
+    (temp/'data/upscalers/dlls/hlx-dlss').mkdir(exist_ok=True)
+    (temp/'data/upscalers/dlls/hlx-dlss/helixsr.dll').write_bytes(b'stub')
+    # The core of each launch: the PSSR route and the game's own upscaler on the main core, HelixSR and frame generation on a
+    # game's TAA / FSR 3 inputs on the TAA core (the main core has no hooks for them).
+    hlx = dict(extra, KYTY_UPSCALER='hlx_fsr4', KYTY_UPSCALE_PRESET='performance')
+    profile.write_text(json.dumps({'capabilities':{'upscaler':{'state':'available'},'frame_generation':{'state':'available'}},'runtime':{'adapter':'taa_paths_v1'}}))
+    route(dict(hlx, KYTY_FRAMEGEN='off'), 'HelixSR without PSSR', 'kyty_emulator_taa', ['KYTY_UPSCALER=hlx_fsr4', 'KYTY_FRAMEGEN=off'])
+    route(dict(hlx, KYTY_FRAMEGEN='mako'), 'MAKO FG without PSSR becomes FSR 3', 'kyty_emulator_taa', ['KYTY_FRAMEGEN=fsr3'], ['KYTY_FRAMEGEN=mako'])
+    route(dict(hlx, KYTY_FRAMEGEN='fsr3', KYTY_FRAMEGEN_BACKEND='native-motion'), 'Native-motion FG without PSSR becomes FSR 3', 'kyty_emulator_taa',
+          ['KYTY_FRAMEGEN=fsr3'], ['KYTY_FRAMEGEN_BACKEND='])
+    route(dict(extra, KYTY_UPSCALER='game', KYTY_FRAMEGEN='auto'), 'Automatic FG with the game\'s own upscaler', 'kyty_emulator_native', ['KYTY_FRAMEGEN=off'])
+    route(dict(extra, KYTY_UPSCALER='game', KYTY_FRAMEGEN='off'), 'The game\'s own upscaler', 'kyty_emulator_native', ['KYTY_UPSCALER=game'])
+    route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA26344'), 'Yotei on PSSR', 'kyty_emulator_native', ['KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_PSSR_UNLOCK=1', 'KYTY_FRAMEGEN_LIVE=1'])
+    route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA26344', KYTY_NATIVE_PSSR='taa'), 'Yotei on its FSR 3 inputs', 'kyty_emulator_taa', absent=['KYTY_PSSR_UNLOCK=', 'KYTY_FRAMEGEN_LIVE='])
+    route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA01341', KYTY_UPSCALE_OUTPUT='1440'), "Demon's Souls with HelixSR", 'kyty_emulator_taa', absent=['KYTY_DIRECT_MEMORY_SHRINK_MB='])
+    route({'KYTY_BC250_TITLE_ID': 'PPSA01341'}, "Demon's Souls keeps its memory", 'kyty_emulator_native', absent=['KYTY_DIRECT_MEMORY_SHRINK_MB='])
+    profile.write_bytes(tested.read_bytes())
+    route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA03671'), 'Wolverine, tested executable: PSSR', 'kyty_emulator_native', ['KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_RENDER_RESOLUTION=fixed:'])
+    route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA03671', KYTY_NATIVE_PSSR='taa'), 'Wolverine on its TAA inputs', 'kyty_emulator_taa',
+          ['KYTY_NATIVE_GPU_SPIN_PACER=skip', 'KYTY_AMM_APR_ORDER=0'], ['KYTY_PSSR_UNLOCK=', 'KYTY_RENDER_RESOLUTION='])
+    board = any((d/'device').read_text().strip() == '0x13fe' and int((d/'mem_info_gtt_total').read_text()) >= 14336 << 20
+                for d in Path('/sys/class/drm').glob('card*/device') if (d/'mem_info_gtt_total').is_file())
+    if board:  # (the route needs a BC-250 with 14 GiB of GTT)
+        for title, name in (('PPSA38500', 'PPSA38500-01.002.001-f32c890c6adf.json'), ('PPSA01547', 'PPSA01547-01.003.001-c6ffaa504ac5.json')):
+            profile.write_text(json.dumps({'game': json.loads((bundle/'upscalers/title-profiles'/name).read_text())['game']}))
+            pssr = dict(hlx, KYTY_BC250_TITLE_ID=title, KYTY_UPSCALER='hlx_dlss_e')
+            route(pssr, title + ' on PSSR', 'kyty_emulator_gta_vi', ['KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_PSSR_LIVE=1', 'KYTY_FRAMEGEN=fsr3'])
+        route(dict(pssr, KYTY_UPSCALER='hlx_fsr4', KYTY_UPSCALE_PRESET='quality', KYTY_UPSCALE_OUTPUT='1440'), 'PPSA01547 with other settings starts on PSSR', 'kyty_emulator_gta_vi',
+              ['KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_UPSCALER=hlx_fsr4', 'KYTY_UPSCALE_PRESET=performance'], ['KYTY_UPSCALE_OUTPUT='])
+    else:
+        print('SKIP PPSA38500 / PPSA01547 PSSR routes (not a BC-250 with 14 GiB of GTT)', flush=True)
     tested_gta = bundle/'upscalers/title-profiles/PPSA38500-01.002.001-4a8b2d1dc72d.json'
     game = json.loads(tested_gta.read_text())['game']
     profile.write_text(json.dumps({'game': game}))
     gta = dict(extra, KYTY_BC250_TITLE_ID='PPSA38500', KYTY_UPSCALER='hlx_fsr4', KYTY_UPSCALE_PRESET='performance')
-    route(gta, 'PPSA38500 Performance', 'kyty_emulator_gta_vi',
+    route(gta, 'PPSA38500 Performance', 'kyty_emulator_taa',
           ['KYTY_UPSCALER=hlx_fsr4', 'KYTY_FRAMEGEN=fsr3', 'KYTY_FRAMEGEN_REQUIRE_HUDLESS=1',
            'PPSA38500-render-performance', 'KYTY_SAVEDATA_TRANSACTIONS=1', 'KYTY_HLX_EARLY_RELEASE=1',
            'KYTY_HLX_EARLY_START=1'])
-    route(dict(gta, KYTY_UPSCALE_OUTPUT='1440'), 'PPSA38500 Performance 1440p HLX output (1280x720 -> 2560x1440)', 'kyty_emulator_gta_vi',
+    route(dict(gta, KYTY_UPSCALE_OUTPUT='1440'), 'PPSA38500 Performance 1440p HLX output (1280x720 -> 2560x1440)', 'kyty_emulator_taa',
           ['KYTY_UPSCALER=hlx_fsr4', 'KYTY_UPSCALE_OUTPUT=1440', 'KYTY_FRAMEGEN_REQUIRE_HUDLESS=1', 'PPSA38500-render-performance-1440p'])
-    route(dict(gta, KYTY_UPSCALE_PRESET='ultra_performance'), 'PPSA38500 4K ultra_performance (1280x720 -> 3840x2160)', 'kyty_emulator_gta_vi',
+    route(dict(gta, KYTY_UPSCALE_PRESET='ultra_performance'), 'PPSA38500 4K ultra_performance (1280x720 -> 3840x2160)', 'kyty_emulator_taa',
           ['KYTY_UPSCALE_PRESET=ultra_performance', 'KYTY_FRAMEGEN_REQUIRE_HUDLESS=1', 'PPSA38500-render-ultra_performance-2160p'])
-    route(dict(gta, KYTY_UPSCALE_PRESET='ultra_quality'), 'PPSA38500 4K ultra_quality capped to Quality', 'kyty_emulator_gta_vi',
+    route(dict(gta, KYTY_UPSCALE_PRESET='ultra_quality'), 'PPSA38500 4K ultra_quality capped to Quality', 'kyty_emulator_taa',
           ['KYTY_UPSCALE_PRESET=quality', 'KYTY_FRAMEGEN_REQUIRE_HUDLESS=1', 'PPSA38500-render-quality-2160p'])
     for preset in ('balanced', 'quality'):
         route(dict(gta, KYTY_UPSCALE_PRESET=preset, KYTY_FRAMEGEN='off'), f'PPSA38500 {preset} without FG',
-              'kyty_emulator_gta_vi', ['KYTY_FRAMEGEN=off', f'PPSA38500-render-{preset}'],
+              'kyty_emulator_taa', ['KYTY_FRAMEGEN=off', f'PPSA38500-render-{preset}'],
               ['KYTY_FRAMEGEN_WORKING_HEIGHT='])
     route(dict(gta, KYTY_UPSCALER='game'), 'PPSA38500 with Game TAA', 'kyty_emulator_gta_vi',
           ['KYTY_UPSCALER=game', 'KYTY_FRAMEGEN=off'], ['KYTY_RENDER_PRESET_PATCH='])
@@ -200,10 +233,10 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
             archive = g['archive'] + '!/' + g['member'].rsplit('/',1)[0]
             route({'KYTY_BC250_TITLE_ID':'PPSA21567','KYTY_NATIVE_UPSCALER_BUILD':'1','KYTY_UPSCALER':'hlx_fsr4','KYTY_UPSCALE_PRESET':'quality','KYTY_UPSCALE_OUTPUT':'1440','KYTY_FRAMEGEN':'auto'},
                   'Astro Quality 4K route clears output mismatch and keeps auto FG off',
-                  'kyty_emulator_native', ['KYTY_ASTRO_DECOUPLE=1','KYTY_FRAMEGEN=off'],
+                  'kyty_emulator_taa', ['KYTY_ASTRO_DECOUPLE=1','KYTY_FRAMEGEN=off'],
                   ['KYTY_LOD_STATS_MODE=banks','KYTY_UPSCALE_OUTPUT=1440'], args=['--game',archive])
             route({'KYTY_BC250_TITLE_ID':'PPSA21567','KYTY_NATIVE_UPSCALER_BUILD':'1','KYTY_UPSCALER':'game','KYTY_FRAMEGEN':'fsr3'},
-                  'Astro exact-SHA relocation', 'kyty_emulator_native',
+                  'Astro exact-SHA relocation', 'kyty_emulator_taa',
                   ['KYTY_ASTRO_DECOUPLE=1','KYTY_FRAMEGEN=fsr3'], ['KYTY_LOD_STATS_MODE=banks'], args=['--game',archive])
         else:
             print('SKIP Astro exact-SHA relocation (archive not visible in this environment)', flush=True)
