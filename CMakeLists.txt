@@ -1087,6 +1087,13 @@ endif()
 # dlopen/dlsym/dladdr for RenderDoc.
 target_link_libraries(kyty_emulator ${CMAKE_DL_LIBS})
 target_include_directories(kyty_emulator PRIVATE ${inc_headers})
+# Release packages: the C++ runtime goes into the program, because the newest libstdc++ symbols (GLIBCXX_3.4.35 with
+# GCC 16) are missing on current Bazzite, Fedora, Ubuntu and SteamOS, as libm's newest are (KYTY_PORTABLE_LIBM). libgcc_s
+# stays shared: guest threads end with pthread_exit, whose unwinder glibc takes from the system's libgcc_s.
+option(KYTY_STATIC_CXX_RUNTIME "Link libstdc++ into kyty_emulator" OFF)
+if(KYTY_STATIC_CXX_RUNTIME AND LINUX)
+    target_link_options(kyty_emulator PRIVATE -static-libstdc++)
+endif()
 option(KYTY_PORTABLE_LIBM "Bind selected libm calls to stable x86-64 glibc symbols" OFF)
 if(KYTY_PORTABLE_LIBM AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     target_sources(kyty_emulator PRIVATE beta/packaging/portable-libm.c)
