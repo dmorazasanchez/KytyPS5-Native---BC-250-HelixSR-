@@ -492,6 +492,14 @@ public:
 		}();
 		return on;
 	}
+	// KYTY_NATIVE_GPU_PRT_NET_UNSYNC: the net without explicit sync (PR 20 by ebowwa, stock Bazzite kernel: a fault about
+	// every 90 s without it, none with it). Every bind over PRT then waits for every submission, but an unmapped read gives
+	// zeros instead of a fault. Unset: when the kernel itself refuses AMDGPU_VM_EXPLICIT_SYNC; 1: also with
+	// KYTY_NATIVE_GPU_VA_EXPLICIT=0; 0: never.
+	[[nodiscard]] bool PrtNetUnsync() const {
+		static const char* v = std::getenv("KYTY_NATIVE_GPU_PRT_NET_UNSYNC");
+		return v != nullptr && v[0] != '\0' ? v[0] == '1' : m_va_refused;
+	}
 	// KYTY_NATIVE_GPU_PRT_NET_AUDIT=1: the forwarder logs the references it sees into the net ("reads the PRT net
 	// (zeros)"), so the net does not hide forwarding bugs (a zero base is a forwarder error to fix). Log only.
 	static bool PrtNetAudit() {
@@ -567,8 +575,8 @@ public:
 	// SetPrtAperture). PRT is a property of each page-table entry on gfx10 (no global mode); the windows are 2 MiB
 	// aligned at the top, so the kernel should write them as 1 GiB and 2 MiB entries (expected a few dozen KiB of page
 	// tables; tools/bc250-native-probe --danger prt-map measures it).
-	// Forced off, with a log line, without explicit sync (each REPLACE over PRT would then wait for every CS job of the
-	// VM) and with KFD userptr external ranges (KFD maps them with MAP, which fails over a mapping).
+	// Without explicit sync each REPLACE over PRT waits for every CS job of the VM: then only as PrtNetUnsync says.
+	// Forced off, with a log line, with KFD userptr external ranges (KFD maps them with MAP, which fails over a mapping).
 	// Known limits: [0, 64 KiB) cannot be covered (GEM_VA refuses VA below AMDGPU_VA_RESERVED_BOTTOM), so a null
 	// pointer still faults there; addresses at or above 1 TiB outside the extended window (garbage or tagged pointers,
 	// bits 47:40) are not covered: Kyty's own buffers and KFD's allocations live there, mapped with MAP, and a tagged
@@ -579,7 +587,8 @@ public:
 		}
 		const char* name = mode >= 2 ? "all" : "ps5";
 		std::lock_guard<std::mutex> lock(m_lock);
-		if (!m_va_explicit || m_kfd_userptr) {
+		const bool unsync = !m_va_explicit && PrtNetUnsync();
+		if ((!m_va_explicit && !unsync) || m_kfd_userptr) {
 			std::fprintf(stderr, "GemBacking: no PRT net (KYTY_NATIVE_GPU_PRT_NET=%s): %s\n", name,
 			             !m_va_explicit ? "page-table updates sync implicitly (KYTY_NATIVE_GPU_VA_EXPLICIT=0, or blocks that are "
 			                              "not always valid), so every bind over PRT would wait for every submission"
@@ -611,6 +620,10 @@ public:
 		if (where.empty()) {
 			std::fprintf(stderr, "GemBacking: no PRT net (KYTY_NATIVE_GPU_PRT_NET=%s): GEM_VA refused the windows\n", name);
 			return false;
+		}
+		if (unsync) {
+			std::fprintf(stderr, "GemBacking: PRT net without explicit sync: unmapped reads do not fault, but every bind over it "
+			                     "waits for every submission (KYTY_NATIVE_GPU_PRT_NET_UNSYNC=0 leaves the net out)\n");
 		}
 		MarkVaStale();
 		const bool      landed = WaitVaUpdates(200);
@@ -879,7 +892,7 @@ public:
 			}
 			return ok;
 		}
-		// Without explicit sync the PRT net is off (InstallPrtNet), so this covers the aperture holes only.
+		// Without explicit sync the CLEAR waits for this VM's jobs; the holes of the apertures and of the net go back to PRT.
 		const bool ok = VaOp(AMDGPU_VA_OP_CLEAR, 0, vaddr, 0, size) == 0;
 		MarkVaStale();
 		MapNetHolesUnlocked(vaddr, size, true);
@@ -1999,6 +2012,7 @@ private:
 		}
 		m_va_explicit = m_va_flag10 || m_va2;
 		if (!m_va_explicit) {
+			m_va_refused = true;
 			std::fprintf(stderr, "GemBacking: this kernel takes no AMDGPU_VM_EXPLICIT_SYNC; page-table updates sync implicitly\n");
 			return;
 		}
@@ -3618,6 +3632,7 @@ private:
 	mutable std::array<VaRecent, 64> m_va_recent {}; // the last VaOps, for the slow-wait log
 	static constexpr uint64_t     kVaProbeAddress = 0x6f0000000000ull; // InitVaTimeline's CLEAR, nothing maps it
 	static constexpr uint32_t     kVmExplicitSync = 1u << 10u;         // AMDGPU_VM_EXPLICIT_SYNC (Linux 6.11)
+	bool                          m_va_refused    = false;             // InitVaExplicit: the kernel refused the flag (PrtNetUnsync)
 	bool                          m_va_explicit   = false;             // InitVaExplicit: unmaps sync explicitly (GEM_VA flag or GEM_VA2)
 	bool                          m_va_flag10     = false;             // InitVaExplicit: GEM_VA takes AMDGPU_VM_EXPLICIT_SYNC
 	bool                          m_va2           = false;             // InitVa2: REPLACE and MAP go out as GEM_VA2
