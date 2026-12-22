@@ -1,8 +1,8 @@
 # Automatic upscaler and frame-generation integration
 
-2026-11-09. Worktree `/home/david/kyty-auto-upscaler-20261109`, branch `experiment/auto-upscaler-20261109`
+2026-11-09. Worktree `~/kyty-auto-upscaler-20261109`, branch `experiment/auto-upscaler-20261109`
 (seed `0631f62` = the native-upscaling tree's working state at 12:04, byte-identical `nativeUpscaler.cpp`).
-Launcher work: `/home/david/kytyps5-auto-upscaler-launcher-20261109`, branch `experiment/auto-upscaler-launcher-20261109`.
+Launcher work: `~/kytyps5-auto-upscaler-launcher-20261109`, branch `experiment/auto-upscaler-launcher-20261109`.
 Nothing installed, no game launched, no production file, game file or launcher file changed.
 
 ## What it does
@@ -128,7 +128,7 @@ dispatcher return `0x16284`, slots −0xb0/−0xb8/−0x9b30, description store 
 
 ## Installing (after a live run)
 
-1. Launcher: `cd /home/david/sharpemu-upscaling-20261108 && git apply /home/david/kyty-auto-upscaler-20261109/integration/kytyps5-launcher-auto-upscaler.patch`,
+1. Launcher: `cd ~/sharpemu-upscaling-20261108 && git apply ~/kyty-auto-upscaler-20261109/integration/kytyps5-launcher-auto-upscaler.patch`,
    then `dotnet publish src/KytyPS5.Launcher/KytyPS5.Launcher.csproj -c Release --self-contained false -o artifacts/kytyps5`
    and `./run-kytyps5.sh --verify`. (Checked to apply cleanly to the tree as of 14:40; Codex was editing other launcher files.)
 2. Profiles then appear in `~/.config/KytyPS5-Native/upscaler-profiles/` as the library loads.

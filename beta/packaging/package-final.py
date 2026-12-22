@@ -16,6 +16,7 @@ name = {
     '0.1.7': 'KytyPS5-Native-BC-250-0.1.7-x86_64',
     '0.1.8': 'KytyPS5-Native-BC-250-0.1.8-x86_64',
     '0.1.9': 'KytyPS5-Native-BC-250-0.1.9-x86_64',
+    '0.2.0': 'KytyPS5-Native-BC-250-0.2.0-x86_64',
     '0.1.4': 'KytyPS5-Native-BC-250-0.1.4-x86_64',
     '0.1.2-test': 'KytyPS5-Native-BC-250-0.1.2-test-x86_64',
     '2026.12.03-beta16': 'KytyPS5-BC250-Beta16-x86_64',

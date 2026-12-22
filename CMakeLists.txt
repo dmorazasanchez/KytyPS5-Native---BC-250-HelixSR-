@@ -209,6 +209,11 @@ if(KYTY_ENABLE_PKG)
 	if(KYTY_CARGO_EXECUTABLE)
 		set(KYTY_KRAKEN_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/kyty_kraken")
 		set(KYTY_KRAKEN_LIB "${KYTY_KRAKEN_TARGET_DIR}/release/libkyty_kraken.a")
+		# Rust writes the source paths into its panic messages: relative ones, not the folders of whoever builds it.
+		set(KYTY_KRAKEN_RUSTFLAGS "'--remap-path-prefix=${CMAKE_CURRENT_SOURCE_DIR}=.'")
+		if(NOT "$ENV{HOME}" STREQUAL "")
+			string(PREPEND KYTY_KRAKEN_RUSTFLAGS "'--remap-path-prefix=$ENV{HOME}=~',")
+		endif()
 		file(GLOB_RECURSE KYTY_KRAKEN_SOURCES CONFIGURE_DEPENDS
 			"${KYTY_KRAKEN_SOURCE_DIR}/oozextract/src/*.rs"
 			"${KYTY_KRAKEN_SOURCE_DIR}/wrapper/src/*.rs"
@@ -216,7 +221,7 @@ if(KYTY_ENABLE_PKG)
 		add_custom_command(
 			OUTPUT "${KYTY_KRAKEN_LIB}"
 			COMMAND "${CMAKE_COMMAND}" -E make_directory "${KYTY_KRAKEN_TARGET_DIR}"
-			COMMAND "${KYTY_CARGO_EXECUTABLE}" build --release
+			COMMAND "${KYTY_CARGO_EXECUTABLE}" build --release --config "build.rustflags=[${KYTY_KRAKEN_RUSTFLAGS}]"
 				--manifest-path "${KYTY_KRAKEN_SOURCE_DIR}/wrapper/Cargo.toml"
 				--target-dir "${KYTY_KRAKEN_TARGET_DIR}"
 			COMMAND "${CMAKE_COMMAND}" -E copy_if_different

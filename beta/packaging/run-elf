@@ -2,4 +2,16 @@
 set -euo pipefail
 r="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export LD_LIBRARY_PATH="$r/runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# The cores kept from earlier releases (Safe launch, the compatible archive reader) want the C++ runtime of GCC 16, which
+# Bazzite, Fedora, Ubuntu and SteamOS do not have yet: there they get the packaged one. The loader itself says whether
+# something is missing. The main core brings its own, and everything else keeps the system's, for the graphics driver.
+case "${1:-}" in
+    */emulator/elf/*)
+        if [[ -e "$r/runtime/libstdcxx/libstdc++.so.6" ]]; then
+            missing="$(LD_TRACE_LOADED_OBJECTS=1 "$1" 2>&1 || true)"
+            if [[ "$missing" == *GLIBCXX_*"not found"* ]]; then
+                LD_LIBRARY_PATH="$r/runtime/libstdcxx:$LD_LIBRARY_PATH"
+            fi
+        fi ;;
+esac
 exec "$@"
