@@ -1252,6 +1252,22 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
     }
     PublishCheats(plan, nullptr, 0);
 	if (plan.writes.empty()) {
+		// Every cheat off: nothing to write, but the menu can still switch them live once the module is known. Matched by
+		// the original bytes of a cheat, as an enabled one is; nothing is changed here.
+		for (auto* program: programs) {
+			if (program == nullptr || program->elf == nullptr) continue;
+			for (const auto& cheat: plan.cheats) {
+				if (cheat.suppressed || cheat.writes.empty()) continue;
+				Plan probe       = plan;
+				probe.writes     = cheat.writes;
+				uint64_t source  = 0;
+				if (!Matches(&probe, *program, &source)) continue;
+				::printf("Game cheat: matched %s with source base 0x%llx (all off)\n", program->file_name.filename().string().c_str(),
+				         static_cast<unsigned long long>(source));
+				PublishCheats(plan, program, source);
+				return true;
+			}
+		}
 		return true;
 	}
 
