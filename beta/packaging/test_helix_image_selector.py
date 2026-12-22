@@ -488,6 +488,16 @@ class HelixImageSelectorTest(unittest.TestCase):
             self.assertFalse([k for k in got if k.startswith("VICE_SUITE_")], "never the 01.002.001 build on 01.003.001")
             self.assertIsNone(preload())
             self.assertIn("Vice Suite not available", self.last.stderr)
+            # The GAMESCOPE entries ask for it by their own switch: this build of the game only, not in a safe launch.
+            # (2026-12-21: it was added to the installed script only, and the next copy of this one removed it.)
+            entry = {"KYTYPS5_LIMINE_GTA_VICE_SUITE": "1", "KYTYPS5_VICE_SUITE_DIR": old, "KYTYPS5_VICE_SUITE_DIR_01547": eu}
+            self.select_gta(entry, profile_name=eu_profile, title="PPSA01547")
+            self.assertEqual(preload(), eu + "/libvs-kyty.so")
+            self.select_gta(dict(entry, KYTYPS5_SAFE_LAUNCH="1"), profile_name=eu_profile, title="PPSA01547")
+            self.assertIsNone(preload())
+            self.select_gta(entry)
+            self.assertIsNone(preload(), "01.002.001 keeps asking for it by itself")
+            self.assertEqual(self.select_gta({"KYTY_CHEAT_SMOKE_TEST": "1"}).get("KYTY_CHEAT_SMOKE_TEST"), "1")
 
 
 if __name__ == "__main__":

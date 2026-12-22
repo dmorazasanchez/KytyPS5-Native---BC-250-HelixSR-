@@ -58,6 +58,7 @@ unset KYTY_FLIP_RATE KYTY_FRAMEPOOL_GROW
 menu_settings="${KYTYPS5_MENU_SETTINGS:-}"
 graphics_settings="${KYTYPS5_GRAPHICS_SETTINGS:-}"
 graphics_smoke="${KYTY_GRAPHICS_SMOKE_TEST:-}"
+cheat_smoke="${KYTY_CHEAT_SMOKE_TEST:-}"
 telemetry_log="${KYTY_TELEMETRY_LOG:-}"
 frame_times="${KYTY_FRAME_TIMES:-}"
 hlx_timing="${KYTY_HLX_TIMING:-}"
@@ -1092,6 +1093,7 @@ case "${selected##*/}" in
         if [[ -n "$menu_settings" ]]; then export KYTY_MENU_SETTINGS="$menu_settings"; fi
         if [[ -n "$graphics_settings" ]]; then export KYTY_GRAPHICS_SETTINGS="$graphics_settings"; fi
         if [[ "$graphics_smoke" == "1" ]]; then export KYTY_GRAPHICS_SMOKE_TEST=1; fi
+        if [[ "$cheat_smoke" == "1" ]]; then export KYTY_CHEAT_SMOKE_TEST=1; fi
         if [[ -n "$telemetry_log" ]]; then export KYTY_TELEMETRY_LOG="$telemetry_log"; fi
         if [[ -n "$frame_times" ]]; then export KYTY_FRAME_TIMES="$frame_times"; fi
         if [[ "$fg_fuse_present" == 0 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then export KYTY_FG_FUSE_PRESENT=0; fi
@@ -1278,7 +1280,10 @@ fi
 vice_preload=
 unset VICE_SUITE_ELF VICE_SUITE_DATA VICE_SUITE_OVERLAY VICE_SUITE_DELAY VICE_SUITE_SHM VICE_SUITE_ALLOW_MAIN_SAVE \
       KYTY_EXTERNAL_OVERLAY_SHM
-if [[ "${KYTYPS5_VICE_SUITE:-0}" == 1 ]]; then
+# KYTYPS5_LIMINE_GTA_VICE_SUITE=1 (the GAMESCOPE entries' start script): on for GTA VI EU 01.003.001, whatever the launcher says.
+if [[ "${KYTYPS5_VICE_SUITE:-0}" == 1 ||
+      ( "${KYTYPS5_LIMINE_GTA_VICE_SUITE:-0}" == 1 && "$content_title" == PPSA01547 &&
+        "${gta_profile##*/}" == PPSA01547-01.003.001-c6ffaa504ac5.tested.json ) ]]; then
     vice_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
     vice_dir="${KYTYPS5_VICE_SUITE_DIR:-${vice_home:-$HOME}/.local/share/vice-suite-kyty}"
     # The exact executable decides: GTA VI EU 01.003.001 needs its own build (make KYTY=1 GTA=01547),
