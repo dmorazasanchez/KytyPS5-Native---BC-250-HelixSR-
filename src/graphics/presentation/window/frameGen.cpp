@@ -371,7 +371,10 @@ struct Generator::Impl {
 		using S = vk::PipelineStageFlagBits2;
 		using A = vk::AccessFlagBits2;
 		using L = vk::ImageLayout;
-		const vk::Extent2D extent {frame.hudless.width, frame.hudless.height};
+		// Without a HUD-less image (Marvel's Wolverine) the shown picture itself is the scene, at the working size: the
+		// shader keeps what does not move on the screen.
+		const bool         shown = !frame.hudless_ok;
+		const vk::Extent2D extent = shown ? OutputExtent(real.extent) : vk::Extent2D {frame.hudless.width, frame.hudless.height};
 		if (!native_pipeline || display != extent || format != real.format || render != max_render) {
 			Destroy(false);
 			sdk.reset();
@@ -421,7 +424,8 @@ struct Generator::Impl {
 		pre[2] = MakeImageBarrier(native_cut.image.image, L::eUndefined, L::eGeneral, S::eComputeShader, A::eShaderRead | A::eShaderWrite,
 		                          S::eComputeShader, A::eShaderWrite);
 		BatchBarriers(command, pre.data(), pre.size(), &bb, 1);
-		CopyGuide(command, Hudless(), frame.hudless);
+		if (shown) Blit(command, real.image, real.extent, Hudless().image.image, extent); // (NeedsRealTransferSrc)
+		else CopyGuide(command, Hudless(), frame.hudless);
 		CopyGuide(command, z, frame.depth);
 		BatchBarriers(command, post.data(), post.size());
 		TsMark(command, 1);
@@ -459,7 +463,7 @@ struct Generator::Impl {
 		const NativeParams pc {{int32_t(display.width), int32_t(display.height)},
 		                       {int32_t(frame.depth.width), int32_t(frame.depth.height)},
 		                       {frame.mv_scale[0] / frame.depth.width, frame.mv_scale[1] / frame.depth.height},
-		                       (real.extent == display ? 0.5f : 2.0f) /
+		                       !frame.hudless_ok ? 8.0f : (real.extent == display ? 0.5f : 2.0f) /
 		                           (format == vk::Format::eA2B10G10R10UnormPack32 ? 1023.0f : 255.0f),
 		                       int32_t(real.linear), {frame.jitter[0], frame.jitter[1]}, {previous_jitter[0], previous_jitter[1]},
 		                       int32_t(frame.motion.pitch), int32_t(NativeUpscaler::FgDepthFlags() & 1u), search && !std::strcmp(search, "1")};
@@ -1252,7 +1256,8 @@ struct Generator::Impl {
 			const auto& limits = g.physical_device_properties.limits;
 			const char* reason = nullptr;
 			if (hdr_wanted) reason = "HDR/PQ unvalidated";
-			else if (!strict || Dynamic()) reason = "requires strict fixed 2x pairs";
+			else if (Dynamic()) reason = "requires fixed 2x pairs";
+			else if (strict && !f.hudless_ok) reason = "requires the HUD-less image";
 			else if (DumpWanted()) reason = "SDK diagnostic dump";
 			else if (real.format != vk::Format::eR8G8B8A8Unorm && real.format != vk::Format::eA2B10G10R10UnormPack32)
 				reason = "unsupported SDR format";
@@ -2183,7 +2188,8 @@ vk::Extent2D Generator::OutputExtent(vk::Extent2D real) const {
 bool Generator::NeedsRealTransferSrc(const Target& real) const {
 	const bool working     = m_impl->UsesWorking(real);
 	const bool direct_work = working && NativeUpscaler::FgRequiresHudless() && !Dynamic() && !m_impl->DumpWanted();
-	return (working && !direct_work) || m_impl->MvCheckWanted();
+	const bool native_shown = Impl::NativeWanted() && !NativeUpscaler::FgRequiresHudless() && !Dynamic(); // NativePrepare's copy
+	return (working && !direct_work) || native_shown || m_impl->MvCheckWanted();
 }
 bool Generator::Begin(vk::CommandBuffer command, const Target& real) {
 	m_impl->TsBegin(command);

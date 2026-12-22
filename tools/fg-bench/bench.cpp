@@ -15,12 +15,14 @@
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 using namespace Libs::Graphics;
 namespace {
-constexpr uint32_t N = 6;
-uint32_t GW = 1920, GH = 1080;     // guide (depth/motion) size
-uint32_t FW = 1920, FH = 1080;     // FG working/output size (HUD-less & generated output)
-uint32_t SW = 3840, SH = 2160;     // real display source size
-uint32_t working_h = 1080;         // FgPresenterWorkingHeight() (0 = full output)
-VkDeviceSize gplane = 0, hplane = 0, bytes = 0;
+constexpr uint32_t W = 1920, H = 1080, N = 6;
+constexpr VkDeviceSize plane = (W * H * 4 + 65535) & ~65535;
+uint32_t fw = W, fh = H;
+VkDeviceSize bytes, colorBytes;
+VkExtent3D full{W,H,1};
+bool cuts, stress, missingPush, faults, paired, street, lag, recordFail, shownOnly;
+bool shadow, shadowhard;
+bool held[N]{};
 constexpr VkImageSubresourceLayers layer = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 constexpr auto dma = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 GraphicContext ctx;
@@ -28,7 +30,7 @@ VkDevice dev;
 VkDeviceMemory guides;
 uint32_t slot;
 VkQueryPool pool;
-bool detail, sdk_history, plain, hdr, of_div4, no_local;
+bool detail, sdk_history, plain, hdr;
 vk::Format format = vk::Format::eR8G8B8A8Unorm;
 struct Job {
     char name[100];
@@ -115,7 +117,7 @@ bool FgHasHudless() {
     return true;
 }
 bool FgRequiresHudless() {
-    return !sdk_history;
+    return !sdk_history && !shownOnly;
 }
 uint32_t FgDepthFlags() {
     return 3;
@@ -130,10 +132,13 @@ bool FgMemoryTick() {
     return true;
 }
 void FgPresenterInUse(bool) {}
-void FgNotePresenterMemory(uint32_t, uint32_t, uint64_t) {}
-void FgPresenterFailed() {}
+void FgNotePresenterMemory(uint32_t w, uint32_t h, uint64_t size) {
+    check(w == fw && h == fh, "interpolation extent");
+    fprintf(stderr, "presenter bytes=%llu\n", (unsigned long long)size);
+}
+void FgPresenterFailed() { check(false, "presenter failure"); }
 uint32_t FgPresenterWorkingHeight() {
-    return working_h;
+    return fh;
 }
 int FgBufferFd(const FgFrame &, uint64_t *size) {
     VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, guides, dma};
@@ -152,14 +157,14 @@ bool FgTake(uint64_t after, FgFrame *f, uint64_t want) {
     f->seq = want;
     f->buffer_generation = 1;
     f->set = slot;
-    f->capacity_w = f->render_w = GW;
-    f->capacity_h = f->render_h = GH;
-    f->output_w = SW;
-    f->output_h = SH;
-    f->depth = {2 * slot * gplane, GW, GH, GW};
-    f->motion = {(2 * slot + 1) * gplane, GW, GH, GW};
-    f->hudless = {2 * N * gplane + slot * hplane, FW, FH, FW};
-    f->hudless_ok = true;
+    f->capacity_w = f->render_w = W;
+    f->capacity_h = f->render_h = H;
+    f->output_w = full.width;
+    f->output_h = full.height;
+    f->depth = {2 * slot * plane, W, H, W};
+    f->motion = {(2 * slot + 1) * plane, W, H, W};
+    f->hudless = {2 * N * plane + slot * colorBytes, fw, fh, fw};
+    f->hudless_ok = !shownOnly;
     if (faults) {
         if (want == 3) f->motion.offset = bytes - 4;
         if (want == 5) f->hudless_ok = false;
@@ -170,7 +175,9 @@ bool FgTake(uint64_t after, FgFrame *f, uint64_t want) {
     }
     f->jitter[0] = (int(slot % 3) - 1) * 0.25f;
     f->jitter[1] = slot % 2 ? 0.25f : -0.25f;
-    f->mv_scale[0] = f->mv_scale[1] = 1;
+    if (faults && want == 17) f->jitter[0] = NAN;
+    f->mv_scale[0] = street ? -float(W) : 1;
+    f->mv_scale[1] = street ? float(H) : 1;
     f->near_plane = .1f;
     f->far_plane = 10000;
     f->fov_y = 1;
@@ -235,6 +242,7 @@ struct Sample {
     uint32_t color;
     float z, dx;
     int region;
+    float dy = 0;
 };
 Sample scene(float x, float y, float t, int speed) {
     float u = x + t * speed;
@@ -243,6 +251,55 @@ Sample scene(float x, float y, float t, int speed) {
     auto rgb = [](int r, int g, int b) {
         return 0xff000000u | (r & 255) | ((g & 255) << 8) | ((b & 255) << 16);
     };
+    if (shadow) {
+        // A camera-followed shadow over independently translating ground.
+        // Ground guides deliberately contain camera motion under the shadow.
+        float sx=(x-950)/240, sy=(y-730)/145;
+        float r2=sx*sx+sy*sy;
+        float shade=0.38f+0.62f*std::clamp((r2-0.70f)/(shadowhard ? 0.045f : 0.42f),0.0f,1.0f);
+        int grain=((a/3+b/5)%17 + (a/7+b/11)%13);
+        int value=105+grain+(a/12%2)*18;
+        return {rgb(int(shade*(value+12)),int(shade*value),int(shade*(value-8))),
+                .015f,float(speed),r2<.70f ? 1 : r2<1.6f ? 2 : 0};
+    }
+    if (street) {
+        // Piecewise camera path with subpixel motion, vertical bob and parallax.
+        // The odd samples lie at half time, including the last-to-first pair.
+        constexpr float pathX[]{0,.5f,1,1.375f,1.75f,1.875f,2,1.5f,1,.625f,.25f,.125f};
+        constexpr float pathY[]{0,1.25f,2.5f,1.5f,.5f,-1,-2.5f,-3,-3.5f,-2.75f,-2,-1};
+        int k = int(2*t), prev = (k+10)%12;
+        float px = speed*pathX[k], py = pathY[k];
+        float vx = px-speed*pathX[prev], vy = py-pathY[prev];
+        auto noise = [](int a, int b) {
+            uint32_t v = uint32_t(a)*0x37591u ^ uint32_t(b)*0x5479u;
+            return int((v^(v>>6))&15);
+        };
+        // A camera-followed subject with unreliable motion on the silhouette.
+        float head = (x-956)/51, chin = (y-560)/69;
+        float shoulder = (x-956)/140, chest = (y-951)/338;
+        if (head*head+chin*chin < 1 || shoulder*shoulder+chest*chest < 1) {
+            int light = noise(int(x/2),int(y/2)) + int((x-816)/6);
+            return {rgb(38+light,26+light,y<608 ? 22+light : 58+light),.2f,vx,1,vy};
+        }
+        // A bicycle fence with a different projected speed and thin rails.
+        float fx = x+2.25f*px, fy = y+2.25f*py;
+        int post = int(fx)%96;
+        if (fy>681 && fy<921 && (post<7 || int(fy-680)%128<6))
+            return {rgb(38+post/3,52+post/3,49+post/3),.06f,2.25f*vx,2,2.25f*vy};
+        int tx = int(x+px), ty = int(y+py);
+        int grain = noise(tx/3,ty/3);
+        int region = fy>670 && fy<936 && (post<27 || post>74 || int(fy-663)%128<38) ? 2 : 0;
+        if (ty>793) {
+            int road = 56+grain+(ty-793)/8;
+            if (std::abs(tx-746+int(1.7f*(ty-793)))<9 && ty%103<62) road=195;
+            return {rgb(road+10,road+6,road),.013f,vx,region,vy};
+        }
+        int building = tx/235;
+        if (ty<150+building*37%230)
+            return {rgb(82+ty/4,134+ty/6,184+ty/9),.0001f,vx,region,vy};
+        int window = (tx%59>12 && ty%88>22) ? ((tx/59+ty/88)%5==0 ? 190 : 46) : 113;
+        return {rgb(window+grain+building*3,window+grain,window+15),.005f,vx,region,vy};
+    }
     float cx = (x - 930) / 108, cy = (y - 786) / 324;
     if (cx * cx + cy * cy < 1)
         return {rgb(60 + int(x) % 80, 31 + b % 100, int(x+y) % 90), .14f, float(speed), 1};
@@ -261,41 +318,49 @@ uint32_t pixel(float x, float y, float time, int speed, bool ui) {
     return encode(scene(x,y,time,speed).color);
 }
 void fill(uint32_t s, uint32_t *data, uint32_t *composite, int speed) {
-    auto *depth = data + 2 * s * gplane / 4;
-    auto *mv = depth + gplane / 4;
-    auto *color = data + (2 * N * gplane + s * hplane) / 4;
-    auto sample = [&](uint32_t x, uint32_t y, uint32_t rw, uint32_t rh, float *out_d, float *out_dx) {
-        const uint32_t sx = x * 1920 / rw, sy = y * 1080 / rh;
-        const bool post = (sx > 820 && sx < 900 && sy > 210);
-        const bool car = !post && sy > 740 && sy < 920 && (sx + s * 4) % 24 < 16;
-        const int dx = post ? 0 : car ? 4 : speed;
-        const uint32_t u = (sx + s * dx) % (car || speed == 4 ? 24 : 72);
-        if (out_d) *out_d = post ? .1f : car ? .04f : .001f + .00001f * (sy + u);
-        if (out_dx) *out_dx = float(dx) * float(rw) / 1920.0f;
-        uint32_t c = post  ? 0xff393939
-                     : car ? 0xff3050ac
-                           : 0xff000000 | ((u * 3 + sy / 4) % 240) | (((u / 9 * 11 + sy / 2) % 230) << 8) |
-                                 (((u * 7 + sy / 5) % 256) << 16);
-        return encode(c);
-    };
-    for (uint32_t y = 0; y < GH; y++)
-        for (uint32_t x = 0; x < GW; x++) {
-            float d = 0, dx = 0;
-            sample(x, y, GW, GH, &d, &dx);
-            const uint32_t i = y * GW + x;
-            depth[i] = std::bit_cast<uint32_t>(d);
-            mv[i] = std::bit_cast<uint16_t>(static_cast<_Float16>(dx));
+    auto *depth = data + 2 * s * plane / 4;
+    auto *mv = depth + plane / 4;
+    auto *color = data + (2 * N * plane + s * colorBytes) / 4;
+    for (uint32_t y = 0; y < H; y++)
+        for (uint32_t x = 0; x < W; x++) {
+            auto p = scene(x+.5f-(int(s%3)-1)*.25f, y+.5f-(s%2 ? .25f : -.25f), s, speed);
+            depth[y*W+x] = std::bit_cast<uint32_t>(p.z);
+            mv[y*W+x] = std::bit_cast<uint16_t>(_Float16(street ? -p.dx/W : p.dx)) |
+                        (uint32_t(std::bit_cast<uint16_t>(_Float16(p.dy/H)))<<16);
         }
-    for (uint32_t y = 0; y < FH; y++)
-        for (uint32_t x = 0; x < FW; x++)
-            color[y * FW + x] = sample(x, y, FW, FH, nullptr, nullptr);
-    for (uint32_t y = 0; y < SH; y++)
-        for (uint32_t x = 0; x < SW; x++) {
-            const uint32_t sx = x * 1920 / SW, sy = y * 1080 / SH;
-            uint32_t c = sample(x, y, SW, SH, nullptr, nullptr);
-            if (sx > 75 && sx < 260 && sy > 75 && sy < 98)
-                c = encode(0xffffffff);
-            composite[y * SW + x] = c;
+    for (uint32_t y = 0; y < fh; y++)
+        for (uint32_t x = 0; x < fw; x++)
+            color[y*fw+x] = pixel((x+.5f)*W/fw,(y+.5f)*H/fh,s,speed,false);
+    for (uint32_t y = 0; y < full.height; y++)
+        for (uint32_t x = 0; x < full.width; x++)
+            composite[y*full.width+x] = pixel((x+.5f)*W/full.width,(y+.5f)*H/full.height,s,speed,true);
+}
+void score(const uint32_t* data, int speed) {
+    double sum[4]{}, squared = 0, real = 0;
+    unsigned count[4]{}, changed = 0;
+    double hudFiltered = 0;
+    const bool cut = cuts && (slot == 0 || slot == 3);
+    for (unsigned y = 0; y < fh; ++y) for (unsigned x = 0; x < fw; ++x) {
+        float u = (x+.5f)*W/fw, v = (y+.5f)*H/fh;
+        float t = cut ? float(slot) : slot ? slot-.5f : 5.5f;
+        auto ref = pixel(u,v,t,speed,true);
+        auto now = pixel(u,v,slot,speed,true);
+        auto got = data[y*fw+x];
+        int region = hud(u,v) ? 3 : scene(u,v,t,speed).region;
+        changed += got != now;
+        if (region==3) {
+            // Expected composite at the working pixel centre (clamp is
+            // unnecessary inside the HUD). Quantisation can cost one LSB.
+            float sx = (x+.5f)*full.width/fw-.5f, sy = (y+.5f)*full.height/fh-.5f;
+            float dx = sx-int(sx), dy = sy-int(sy);
+            for (int c=0; c<24; c+=8) {
+                float filtered = 0;
+                for (int i=0;i<2;++i) for (int j=0;j<2;++j) {
+                    auto p = pixel((int(sx)+i+.5f)*W/full.width,(int(sy)+j+.5f)*H/full.height,slot,speed,true);
+                    filtered += ((p>>c)&255)*(i?dx:1-dx)*(j?dy:1-dy);
+                }
+                hudFiltered += std::abs(int((got>>c)&255) - std::round(filtered));
+            }
         }
         for (int c=0; c<24; c+=8) {
             int target = (ref >> c)&255;
@@ -360,12 +425,11 @@ void run(int frames, int speed, float period, bool verify) {
         submit_ms = ms(start, Clock::now());
         VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000));
     };
-    const VkExtent3D full = {SW, SH, 1};
-    Buffer inputs(bytes, true), staging(std::max<VkDeviceSize>(SW * SH, FW * FH) * 4, false);
+    Buffer inputs(bytes, true), staging(full.width * full.height * 4, false);
     guides = inputs.mem;
-    VulkanImage real[N], out = image(FW, FH);
+    VulkanImage real[N], out = image(fw, fh);
     for (unsigned s = 0; s < N; s++) {
-        real[s] = image(SW, SH);
+        real[s] = image(full.width, full.height);
         fill(s, inputs.data, staging.data, speed);
         begin();
         transit(cmd, real[s].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -392,8 +456,8 @@ void run(int frames, int speed, float period, bool verify) {
             auto& fg = native ? second : first;
             slot = n % N;
             auto &src = real[slot];
-            FrameGen::Target a{src.image, format, {SW, SH}, src.usage, uint64_t(n + 1)};
-            FrameGen::Target b{out.image, a.format, {FW, FH}, out.usage};
+            FrameGen::Target a{src.image, format, {full.width, full.height}, src.usage, uint64_t(n + 1)};
+            FrameGen::Target b{out.image, a.format, {fw, fh}, out.usage};
             begin();
             count = barriers = images = 0;
             vkCmdResetQueryPool(cmd, pool, 0, std::size(jobs));
@@ -411,26 +475,31 @@ void run(int frames, int speed, float period, bool verify) {
             check(!fg.Quiescent(), "pending hold");
             transit(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             transit(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            check(fg.Record(cmd, a, b) == (n != 0 && !(stress && (n == 4 || n == 7 || n == 10)) &&
+            if (recordFail && n == 4) b.usage &= ~vk::ImageUsageFlagBits::eStorage;
+            const bool shown = fg.Record(cmd, a, b);
+            check(shown == (n != 0 && !(recordFail && (n == 4 || n == 5)) && !(stress && (n == 4 || n == 7 || n == 10)) &&
                   !(faults && (n==3 || n==5 || n==7 || n==9 || n==10 || n==12 || n==14 || n==15 || n==17))), "Record/reset");
+            const bool dumping = shown && std::getenv("KYTY_FRAMEGEN_NATIVE_CAPTURE") && fg.DumpRecord(cmd,a,b);
             mark(cmd, "stop");
             double record = ms(start, Clock::now());
             transit(cmd, src.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             if (verify && n >= frames - int(N)) {
                 transit(cmd, out.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                VkBufferImageCopy copy{0, 0, 0, layer, {}, {FW, FH, 1}};
+                VkBufferImageCopy copy{0, 0, 0, layer, {}, {fw, fh, 1}};
                 vkCmdCopyImageToBuffer(cmd, out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, 1,
                                        &copy);
             }
             finish();
             auto end = Clock::now();
             fg.Submitted(job + 1);
+            if(dumping) fg.DumpWrite();
             fg.Retire(timeline);
             check(held[slot] && !fg.Quiescent(), "early retirement");
-            timeline.completed = job + 1;
+            timeline.completed = lag ? (job<3 ? 0 : job-2) : job+1;
             total = 0;
             fg.Retire(timeline);
-            check(!held[slot], "completed hold");
+            check(held[slot]==lag, "completed hold");
+            if (lag && job>=3) check(!held[(slot+N-3)%N], "delayed retirement");
             check(plain || total > 0, "timing");
             uint64_t ticks[std::size(jobs)];
             VK(vkGetQueryPoolResults(dev, pool, 0, count, sizeof(ticks), ticks, sizeof(uint64_t),
@@ -457,11 +526,17 @@ void run(int frames, int speed, float period, bool verify) {
             }
             if (verify && n >= frames - int(N)) {
                 uint64_t h = 14695981039346656037ull;
-                for (unsigned i = 0; i < FW * FH; i++)
+                for (unsigned i = 0; i < fw * fh; i++)
                     h = (h ^ staging.data[i]) * 1099511628211ull;
                 if (!hdr) score(staging.data, speed);
                 fprintf(stderr, "hash %d %016llx\n", n, (unsigned long long)h);
             }
+        }
+        if (lag) {
+            check(!first.Quiescent(), "inflight tail");
+            timeline.completed = frames;
+            first.Retire(timeline);
+            for (bool busy : held) check(!busy, "drained slots");
         }
         check(first.Quiescent() && second.Quiescent(), "retirement");
         first.ReleaseQuiescent();
@@ -489,22 +564,36 @@ int main(int argc, char **argv) {
         else if (!strcmp(f, "plain")) plain = true;
         else if (!strcmp(f, "verify")) verify = true;
         else if (!strcmp(f, "hdr")) hdr = true;
-        else if (!strcmp(f, "fg2160")) { SW = 3840; SH = 2160; FW = 3840; FH = 2160; working_h = 2160; }
-        else if (!strcmp(f, "fg1440")) { SW = 3840; SH = 2160; FW = 2560; FH = 1440; working_h = 1440; }
-        else if (!strcmp(f, "fg1080")) { SW = 1920; SH = 1080; FW = 1920; FH = 1080; working_h = 1080; }
-        else if (!strcmp(f, "guides1440")) { GW = 2560; GH = 1440; }
-        else if (!strcmp(f, "guides1080")) { GW = 1920; GH = 1080; }
-        else if (!strcmp(f, "guides720")) { GW = 1280; GH = 720; }
-        else if (!strcmp(f, "guides540")) { GW = 960; GH = 540; }
-        else if (!strcmp(f, "ofdiv4")) of_div4 = true;
-        else if (!strcmp(f, "nolocal")) no_local = true;
+        else if (!strcmp(f, "cuts")) cuts = verify = true;
+        else if (!strcmp(f, "street")) street = true;
+        else if (!strcmp(f, "shadow")) shadow = true;
+        else if (!strcmp(f, "shadowhard")) shadow = shadowhard = true;
+        else if (!strcmp(f, "lag")) lag = true;
+        else if (!strcmp(f, "paired")) paired = true;
+        else if (!strcmp(f, "shown")) shownOnly = true; // no HUD-less image (Marvel's Wolverine)
+        else if (!strcmp(f, "faults")) faults = true;
+        else if (!strcmp(f, "stress")) stress = true;
+        else if (!strcmp(f, "recordfail")) recordFail = true;
+        else if (!strcmp(f, "nopush")) missingPush = true;
+        else if (!strncmp(f, "out=",4)) full.height = atoi(f+4);
+        else if (!strncmp(f, "fg=",3)) { fh = atoi(f+3); chosen = true; }
         else known = false;
-        check(known, "usage: fg_bench [probe | frames [pan [jobs|verify|sdk|plain|hdr|fg2160|fg1440|fg1080|guides1440|guides1080|guides720|guides540|ofdiv4|nolocal ...]]]");
+        check(known, "usage: fg_bench [probe | frames [pan [jobs|verify|sdk|plain|hdr ...]]]");
     }
-    gplane = (VkDeviceSize(GW) * GH * 4 + 65535) & ~VkDeviceSize(65535);
-    hplane = (VkDeviceSize(FW) * FH * 4 + 65535) & ~VkDeviceSize(65535);
-    bytes = 2 * N * gplane + N * hplane;
-    if (hdr)
+    if (recordFail) {
+        check(!paired && !faults && !stress && !hdr && !missingPush && !verify && !lag, "recordfail runs alone");
+        setenv("KYTY_FRAMEGEN_BACKEND", "native-motion", 1);
+    }
+    check(!(lag && (paired || faults || stress || verify || !plain)), "lag requires plain single arm");
+    check(!(paired && (detail || verify || hdr || stress || faults || sdk_history || missingPush)), "paired SDR timing only");
+    if (!chosen) fh = full.height;
+    check(!(verify && (stress || faults)), "verify separately from lifecycle checks");
+    check(NativeUpscaler::FgQuality::Valid(full.height, fh), "unsupported output/FG");
+    fw = fh*16/9;
+    full.width = full.height*16/9;
+    colorBytes = (fw*fh*4+65535)&~65535;
+    bytes = N*(2*plane+colorBytes);
+    if (hdr || stress)
         format = vk::Format::eA2B10G10R10UnormPack32;
     check(!(detail && plain), "jobs needs timing (not plain)");
     check(frames >= 18 && frames <= 6000 && (speed == 0 || speed == 4 || speed == 12 || speed == 24),
@@ -513,12 +602,12 @@ int main(int argc, char **argv) {
                      "KYTY_FRAMEGEN_DEPTH_INFINITE", "KYTY_FRAMEGEN_DUMP", "KYTY_FRAMEGEN_DEBUG_VIEW"})
         unsetenv(key);
     setenv("KYTY_FRAMEGEN_TIMING", plain ? "0" : "1", 1);
-    setenv("KYTY_FRAMEGEN_LOCAL", no_local ? "0" : "0.5,0.10,0.30", 1);
-    for (auto key : {"KYTY_FRAMEGEN_EDGE", "KYTY_FRAMEGEN_STEADY", "KYTY_FRAMEGEN_RGBA8_HUD_GUARD"})
+    setenv("KYTY_FRAMEGEN_LOCAL", "0.5,0.10,0.30", 0);
+    for (auto key :
+         {"KYTY_FRAMEGEN_EDGE", "KYTY_FRAMEGEN_STEADY", "KYTY_FRAMEGEN_PG", "KYTY_FRAMEGEN_RGBA8_HUD_GUARD"})
         setenv(key, "1", 1);
-    setenv("KYTY_FRAMEGEN_PG", no_local ? "0" : "1", 1);
     setenv("KYTY_FRAMEGEN_MV_CHECK", "0", 1);
-    setenv("KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR", of_div4 ? "4" : "2", 1);
+    setenv("KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR", "2", 1);
     VkApplicationInfo app{
         VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "fg_bench", 1, nullptr, 0, VK_API_VERSION_1_3};
     const char *surface = VK_KHR_SURFACE_EXTENSION_NAME;

@@ -50,7 +50,9 @@ void main() {
     float error = delta(c, textureLod(previousScene, uv, 0).rgb);
     if (valid(mv) && inside(uv + mv))
         error = min(error, delta(c, textureLod(previousScene, uv + mv, 0).rgb));
-    votes[i] = uint(error > 0.18);
+    // Relative to the brightness: at night a cut changes little in absolute terms.
+    vec3 peak = max(c, textureLod(previousScene, uv, 0).rgb);
+    votes[i] = uint(error > min(0.18, 0.02 + 0.3 * max(peak.r, max(peak.g, peak.b))));
     for (uint step = 128; step > 0; step >>= 1) {
         barrier();
         if (i < step) votes[i] += votes[i + step];
@@ -63,81 +65,75 @@ float closeness(float z) { return pc.inverted != 0 ? z : 1.0 - z; }
 bool surface(float a, float b) {
     return abs(a-b) <= max(0.00005, 0.18 * max(a, b));
 }
-// Optional sparse local flow. Only pay for a patch search when the supplied
-// vector misses. Require support on both sides to reject isolated matches.
-float cost(vec2 a, vec2 b, vec2 stepUV) {
-    return delta(textureLod(currentScene, a, 0).rgb, textureLod(previousScene, b, 0).rgb)
-      + 0.5 * (delta(textureLod(currentScene, a+stepUV, 0).rgb, textureLod(previousScene, b+stepUV, 0).rgb)
-             + delta(textureLod(currentScene, a-stepUV, 0).rgb, textureLod(previousScene, b-stepUV, 0).rgb));
-}
-vec2 refine(vec2 uv, vec2 v) {
-    vec2 d = 1.0 / vec2(pc.size);
-    vec2 best = v;
-    float score = cost(uv-v, uv+v, d) * 0.7;
-    for (int i=0; i<4; ++i) {
-        vec2 t = v + d * vec2((i==0 ? 1 : i==1 ? -1 : 0), (i==2 ? 1 : i==3 ? -1 : 0));
-        float e = cost(uv-t, uv+t, d);
-        if (e < score) { best = t; score = e; }
+float luma(vec3 a, vec3 b) { vec3 m = max(a, b); return max(m.r, max(m.g, m.b)); }
+// What counts as the same colour, and as a pixel that did not change: relative to the brightness, for night scenes.
+float same(vec3 a, vec3 b) { return 0.012 + 0.10 * luma(a, b); }
+float still(vec3 a, vec3 b) { return 0.006 + 0.03 * luma(a, b); }
+float depthNow(vec2 uv) { return closeness(texelFetch(currentDepth, cell(uv, pc.jitter), 0).r); }
+float depthThen(vec2 uv) { return closeness(texelFetch(previousDepth, cell(uv, pc.oldJitter), 0).r); }
+
+// One candidate motion through the middle frame's pixel `uv`. The surface it belongs to is at `a` in the current frame
+// if the motion there is the same, and at `b` in the previous one if the depth there is the same. Seen in both: the
+// nearest such surface wins. Seen in one only (the other frame has something in front): that frame's colour.
+// `z`: the depth where the motion was read.
+void consider(vec2 uv, vec2 v, float z, vec3 scene, inout vec3 best, inout float top) {
+    vec2 a = uv - 0.5 * v, b = uv + 0.5 * v;
+    float len = length(v * vec2(pc.size));
+    bool inA = inside(a), inB = inside(b), seenNow = false;
+    float za = z;
+    if (inA) {
+        vec2 m = motionAt(a);
+        seenNow = valid(m) && length((m - v) * vec2(pc.size)) < 1.0 + 0.1 * len;
+        if (seenNow) za = depthNow(a);
     }
-    return best;
+    bool seenThen = inB && surface(za, depthThen(b));
+    float score = seenNow ? (seenThen ? 4.0 : 2.0) + za : seenThen ? 2.0 - z : -1.0;
+    if (score <= top) return;
+    top = score;
+    vec3 now = textureLod(currentScene, a, 0).rgb, then = textureLod(previousScene, b, 0).rgb;
+    // An end that does not move on the screen while its surface should is an overlay (a HUD without a HUD-less image).
+    bool pinA = false, pinB = false;
+    if (len > 1.5) {
+        vec3 x = textureLod(previousScene, a, 0).rgb, y = textureLod(currentScene, b, 0).rgb;
+        pinA = inA && delta(now, x) < still(now, x);
+        pinB = inB && delta(then, y) < still(then, y);
+    }
+    float w = clamp(2.0 - delta(now, then) / same(now, then), 0.0, 1.0);
+    vec3 mean = pc.linearInput != 0 ? 0.5 * (now + then) : sqrt(0.5 * (now * now + then * then));
+    vec3 both = mix(now, mean, w);
+    vec3 any = seenNow ? (seenThen ? both : now) : then;
+    bool useNow = seenNow && !pinA, useThen = seenThen && !pinB;
+    best = useNow && useThen ? both : useNow ? now : useThen ? then : delta(scene, any) > same(scene, any) ? scene : any;
 }
+const ivec2 kRing[12] = ivec2[](ivec2(5,0), ivec2(-5,0), ivec2(0,5), ivec2(0,-5), ivec2(4,4), ivec2(-4,4), ivec2(4,-4), ivec2(-4,-4),
+                                ivec2(14,0), ivec2(-14,0), ivec2(0,14), ivec2(0,-14));
 vec3 interpolate(vec2 uv, vec3 base, vec3 scene) {
     vec2 v = motionAt(uv);
     if (!valid(v)) return base;
-    vec2 src = uv - 0.5 * v;
-    if (!inside(src)) {
-        // Only the older frame can see this border after a pan.
-        vec2 past = uv + 0.5 * v;
-        if (!inside(past) || delta(scene, textureLod(previousScene, uv, 0).rgb) < 0.022) return base;
-        return textureLod(previousScene, past, 0).rgb;
+    vec3 best = base;
+    float top = 0.0;
+    consider(uv, v, depthNow(uv), scene, best, top);
+    // Another surface can cross this pixel at the middle: the one this motion comes from, or one nearby. Only motions
+    // that differ are worth a look, so a plain pan costs one candidate.
+    vec2 seen[4] = vec2[](v, vec2(9), vec2(9), vec2(9));
+    int n = 1;
+    for (int i = -1; i < 12 && n < 4; ++i) {
+        vec2 at = i < 0 ? uv - 0.5 * v : uv + vec2(kRing[i]) / vec2(pc.guide);
+        if (!inside(at)) continue;
+        vec2 m = motionAt(at);
+        if (!valid(m)) continue;
+        bool known = false;
+        for (int k = 0; k < n; ++k) known = known || length((m - seen[k]) * vec2(pc.size)) < 1.0;
+        if (known) continue;
+        seen[n++] = m;
+        consider(uv, m, depthNow(at), scene, best, top);
     }
-    vec2 m = motionAt(src);
-    if (!valid(m)) return base;
-    float here = closeness(texelFetch(currentDepth, cell(uv,pc.jitter), 0).r);
-    float there = closeness(texelFetch(currentDepth, cell(src,pc.jitter), 0).r);
-    if (!(here >= 0 && here <= 1 && there >= 0 && there <= 1)) return base;
-    // At a moving silhouette the object at the output pixel now may
-    // have been elsewhere at the midpoint. Evaluate the depth at both
-    // reprojected endpoints before deciding which surface is visible.
-    vec2 halfStep = 0.5 * m;
-    vec2 a = uv - halfStep, b = uv + halfStep;
-    if (!inside(a)) return base;
-    if (!inside(b)) {
-        if (delta(scene, textureLod(previousScene, uv, 0).rgb) < 0.022) return base;
-        return textureLod(currentScene, a, 0).rgb;
+    // Something fixed on the screen in front of a moving surface, or a followed character with the camera's vectors.
+    if (length(v * vec2(pc.size)) > 1.5) {
+        vec3 old = textureLod(previousScene, uv, 0).rgb;
+        if (delta(scene, old) < 0.5 * still(scene, old) && delta(scene, best) > 0.25 * same(scene, best)) return base;
     }
-    vec3 now = textureLod(currentScene, a, 0).rgb;
-    vec3 old = textureLod(previousScene, b, 0).rgb;
-    float disagreement = delta(now, old);
-    // A followed character can have camera vectors. Prefer the stationary
-    // explanation if the resolved surface stays put despite large motion.
-    float still = delta(scene, textureLod(previousScene, uv, 0).rgb);
-    if (still < 0.022 && still + 0.012 < max(disagreement, delta(scene, now))) {
-        // A flat patch also looks static when a moving edge crosses it.
-        // Check for stationary detail near both ends of the trajectory.
-        float s1 = delta(now, textureLod(previousScene, a, 0).rgb);
-        float s2 = delta(old, textureLod(currentScene, b, 0).rgb);
-        if (min(s1,s2) < 0.022) return base;
-    }
-    if (pc.search != 0 && disagreement > 0.085 && surface(here, there)) {
-        halfStep = refine(uv, halfStep);
-        a = uv - halfStep;
-        b = uv + halfStep;
-        if (!inside(a) || !inside(b)) return base;
-        now = textureLod(currentScene, a, 0).rgb;
-        old = textureLod(previousScene, b, 0).rgb;
-        disagreement = delta(now, old);
-    }
-    float z = closeness(texelFetch(currentDepth, cell(a,pc.jitter), 0).r);
-    float prior = closeness(texelFetch(previousDepth, cell(b,pc.oldJitter), 0).r);
-    if (!(z >= 0 && z <= 1 && prior >= 0 && prior <= 1)) return base;
-    // Uncovered background has no corresponding colour behind the old
-    // foreground. Use the visible endpoint instead of blending through it.
-    if (!surface(z,prior)) return prior > z ? now : old;
-    if (disagreement > 0.16) return base;
-    if (pc.linearInput != 0) return 0.5 * (now + old);
-    // Gamma 2 approximation for already closely matching SDR samples.
-    return sqrt(0.5 * (now*now + old*old));
+    return best;
 }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
