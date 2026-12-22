@@ -130,7 +130,30 @@ HELP
         "$bundle_root/runtime/run-elf" "$bundle_root/dotnet/dotnet" "$bundle_root/launcher/KytyPS5.dll" "$@"
         exit $? ;;
 esac
-if [[ "${1:-}" == --runtime ]]; then shift; exec "$bundle_root/runtime-selector.sh" "$@"; fi
+# A game started with --runtime (scripts, terminal) runs beside an open launcher, which in the standalone Gamescope
+# session is the session itself. Close that launcher first: its AppRun supervisor keeps the session alive, waits on
+# this process with a ~1 MiB tail, and reopens the launcher when the game exits. KYTYPS5_KEEP_GUI_OPEN=1 disables it.
+release_open_launcher() {
+    local game_pid="$1" pid dir i
+    for pid in $(pgrep -u "$(id -u)" -x dotnet || true); do
+        tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -q '/launcher/KytyPS5\.dll$' || continue
+        dir="$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^KYTYPS5_HANDOFF_DIR=//p')" || continue
+        [[ -n "$dir" && -d "$dir" && ! -e "$dir/handoff.json" ]] || continue
+        printf '{"exe":"/usr/bin/tail","args":["--pid=%d","-f","/dev/null"],"env":{},"log_file":""}\n' "$game_pid" \
+            >"$dir/handoff.json.new" && mv -f -- "$dir/handoff.json.new" "$dir/handoff.json" || continue
+        echo "[KytyPS5] Closing the launcher (pid $pid) while the game runs; it reopens afterwards." >&2
+        kill -TERM "$pid" 2>/dev/null || true
+        for ((i = 0; i < 50; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+}
+if [[ "${1:-}" == --runtime ]]; then
+    shift
+    if [[ "${KYTYPS5_KEEP_GUI_OPEN:-0}" != 1 && "${KYTY_EMULATOR_SELECTOR_DRY_RUN:-0}" != 1 && " $* " == *" --game "* ]]; then
+        release_open_launcher "$$" || true
+    fi
+    exec "$bundle_root/runtime-selector.sh" "$@"
+fi
 "$bundle_root/bin/python3" "$bundle_root/prepare-runtime.py" --init
 
 # One-shot CLI queries, UI smoke tests, or explicit opt-out run the launcher directly without handoff.
