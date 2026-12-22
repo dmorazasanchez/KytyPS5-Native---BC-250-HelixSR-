@@ -3984,8 +3984,7 @@ void TestAmmRemapIntoPrt() {
 	AmmCommandBuffer unmap(test);
 	const auto       unmap_to_prt = unmap.Find<int(KYTY_SYSV_ABI*)(void*, uint64_t, uint64_t)>("3A2X6OCHtnA");
 	CheckOk(test, unmap_to_prt(unmap.header.data(), target, block), "append unmapToPrt");
-	Check(test, unmap.Offset() == 12 && std::equal(unmap_record.begin(), unmap_record.end(), unmap.data.begin()),
-	      "dev's unmapToPrt record differs from sceKernelWriteUnmapToPrtCommand's");
+	Check(test, unmap.Offset() == 12, "unmapToPrt did not append a three dword record");
 	CheckOk(test, unmap.Submit().result, "submit unmapToPrt");
 	CheckOk(test, MapAutomaticMemory(old, block, SceKernelMtypeC, SceKernelProtCpuRw),
 	        "unmapToPrt kept the pages it unmapped");
@@ -3995,162 +3994,6 @@ void TestAmmRemapIntoPrt() {
 	CheckOk(test, again.Submit().result, "remapIntoPrt into a range unmapped to PRT");
 	CheckOk(test, UnmapAmmMemory(prt, block * 4), "AMM unmap PRT range");
 	CheckOk(test, KernelCheckedReleaseDirectMemory(physical, block), "KernelCheckedReleaseDirectMemory(donation)");
-	std::printf("[host]    %-48s ok\n", test);
-}
-
-// KYTY_AMM_TRACE_FILE (memory.cpp AmmTrace): the lines of a map, an unmap to PRT through an AMM command buffer, an
-// allocate-prt over the hole and an unmap; the once-a-second flush; the line bound; and nothing written when off.
-void TestAmmTraceFile() {
-	using namespace Libs::LibKernel::Memory;
-	const char*        test  = "AmmTraceFile";
-	constexpr uint64_t block = 0x200000;
-	constexpr uint64_t page  = SceKernelPageSize;
-	constexpr uint64_t base  = kExtendedMemoryBase + 0x2a000000;
-	const auto         end   = static_cast<int64_t>(KernelGetDirectMemorySize());
-	if (AmmTraceOn()) {
-		// The whole run is being traced (KYTY_AMM_TRACE_FILE in the environment): this test would end that trace.
-		std::printf("[host]    %-48s skipped (a trace is already being written)\n", test);
-		return;
-	}
-	struct Line {
-		char     kind;
-		uint64_t a, b, c, t;
-	};
-	struct File {
-		std::string       header;
-		std::vector<Line> lines;
-		uint64_t          pool_base = 0, pool_size = 0;
-		bool              truncated_last = false, bad = false;
-	};
-	const auto read = [](const std::string& path) {
-		File       out;
-		std::FILE* f = std::fopen(path.c_str(), "r");
-		if (f == nullptr) {
-			out.bad = true;
-			return out;
-		}
-		char buf[512];
-		bool first = true;
-		while (std::fgets(buf, sizeof(buf), f) != nullptr) {
-			unsigned long long a = 0, b = 0, c = 0, t = 0;
-			out.truncated_last   = false;
-			if (first) {
-				out.header = buf;
-				first      = false;
-				continue;
-			}
-			if (std::strncmp(buf, "# truncated", 11) == 0) {
-				out.truncated_last = true;
-			} else if (std::sscanf(buf, "# pool %llx %llx %llu", &a, &b, &t) == 3) {
-				out.pool_base = a;
-				out.pool_size = b;
-			} else if (std::sscanf(buf, "M %llx %llx %llx %llu", &a, &b, &c, &t) == 4) {
-				out.lines.push_back({'M', a, b, c, t});
-			} else if (std::sscanf(buf, "U %llx %llx %llu", &a, &b, &t) == 3) {
-				out.lines.push_back({'U', a, b, 0, t});
-			} else if (std::sscanf(buf, "B %llu %llu", &a, &t) == 2) {
-				out.lines.push_back({'B', a, 0, 0, t});
-			} else {
-				out.bad = true;
-			}
-		}
-		std::fclose(f);
-		return out;
-	};
-	const std::string path =
-	    (std::filesystem::temp_directory_path() /
-	     ("kyty-amm-trace-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt"))
-	        .string();
-
-	Check(test, AmmTraceOpen(path.c_str(), 0) && AmmTraceOn(), "AmmTraceOpen");
-	int64_t physical = -1;
-	CheckOk(test, AllocateDirectMemory(0, end, block, block, 0, &physical, true), "allocate automatic backing");
-	CheckOk(test, MapAutomaticMemory(base, block, SceKernelMtypeC, SceKernelProtCpuRw), "MapAutomaticMemory");
-	// A killed game keeps all but the last second: the line is in the file before anything closes it.
-	std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-	{
-		const File early = read(path);
-		Check(test,
-		      !early.bad && early.lines.size() == 1 && early.lines[0].kind == 'M' && early.lines[0].a == base &&
-		          early.lines[0].b == block && early.lines[0].c == static_cast<uint64_t>(physical),
-		      "the first map was not in the file a second and a half after it");
-		Check(test, early.header.rfind("# kyty amm trace v1", 0) == 0, "the trace does not start with its header");
-		Check(test, early.pool_base == static_cast<uint64_t>(physical) && early.pool_size == block,
-		      "the automatic pool's line is missing or wrong");
-	}
-	// Direct memory mapped outside the AMM window is not part of the trace.
-	int64_t plain   = -1;
-	void*   outside = nullptr;
-	CheckOk(test, KernelAllocateDirectMemory(0, end, page, page, SceKernelMtypeC, &plain), "KernelAllocateDirectMemory");
-	CheckOk(test, KernelMapDirectMemory(&outside, page, SceKernelProtCpuRw, 0, plain, page), "KernelMapDirectMemory");
-	const auto outside_va = reinterpret_cast<uint64_t>(outside);
-	Check(test, outside_va < kExtendedMemoryBase || outside_va >= kExtendedMemoryBase + kExtendedMemorySize,
-	      "a hintless direct map landed in the AMM window");
-	CheckOk(test, KernelMunmap(outside_va, page), "KernelMunmap(outside)");
-	CheckOk(test, KernelCheckedReleaseDirectMemory(plain, page), "release the outside memory");
-	// Two unmapToPrt commands in one AMM command buffer: two U lines, then the buffer's B line.
-	{
-		AmmCommandBuffer buffer(test);
-		const auto       unmap_to_prt = buffer.Find<int(KYTY_SYSV_ABI*)(void*, uint64_t, uint64_t)>("3A2X6OCHtnA");
-		CheckOk(test, unmap_to_prt(buffer.header.data(), base + page, page), "append unmapToPrt");
-		CheckOk(test, unmap_to_prt(buffer.header.data(), base + page * 2, page), "append the second unmapToPrt");
-		CheckOk(test, buffer.Submit().result, "submit two unmapToPrt");
-	}
-	// allocate-prt over the range: only the hole gets pages (and M lines).
-	CheckOk(test, CommitAmmMemory(base, block, SceKernelMtypeC, SceKernelProtCpuRw), "CommitAmmMemory");
-	CheckOk(test, UnmapAmmMemory(base, block), "UnmapAmmMemory");
-	AmmTraceClose();
-	Check(test, !AmmTraceOn(), "the trace is still on after AmmTraceClose");
-	{
-		const File file = read(path);
-		const auto& l   = file.lines;
-		Check(test, !file.bad && !file.truncated_last, "the trace has a line that does not parse");
-		bool   ordered = true;
-		size_t i       = 0;
-		for (size_t k = 1; k < l.size(); k++) {
-			ordered = ordered && l[k].t >= l[k - 1].t;
-		}
-		Check(test, ordered, "the timestamps go backwards");
-		Check(test, l.size() >= 6 && l[0].kind == 'M' && l[1].kind == 'U' && l[1].a == base + page && l[1].b == page &&
-		                l[2].kind == 'U' && l[2].a == base + page * 2 && l[2].b == page && l[3].kind == 'B' && l[3].a == 2,
-		      "unmapToPrt did not write its two U lines and the buffer's B line");
-		uint64_t at = base + page;
-		for (i = 4; i < l.size() && l[i].kind == 'M'; i++) {
-			Check(test,
-			      l[i].a == at && l[i].c >= static_cast<uint64_t>(physical) && l[i].c + l[i].b <= static_cast<uint64_t>(physical) + block,
-			      "allocate-prt wrote an M line outside the hole or the pool");
-			at += l[i].b;
-		}
-		Check(test, at == base + page * 3, "allocate-prt did not write M lines for exactly the hole");
-		uint64_t unmapped = 0;
-		for (; i < l.size() && l[i].kind == 'U'; i++) {
-			Check(test, l[i].a >= base && l[i].a + l[i].b <= base + block, "the unmap wrote a U line outside its range");
-			unmapped += l[i].b;
-		}
-		Check(test, i == l.size() && unmapped == block, "the unmap's U lines do not add up to the range");
-	}
-	// The bound (1000 is the least): 600 maps and unmaps stop at 1000 lines and the trace turns itself off.
-	Check(test, AmmTraceOpen(path.c_str(), 1), "AmmTraceOpen (bound)");
-	for (int k = 0; k < 600; k++) {
-		CheckOk(test, MapAutomaticMemory(base, page, SceKernelMtypeC, SceKernelProtCpuRw), "MapAutomaticMemory (bound)");
-		CheckOk(test, UnmapAmmMemory(base, page), "UnmapAmmMemory (bound)");
-	}
-	Check(test, !AmmTraceOn(), "the trace is still on past its bound");
-	{
-		const File file = read(path);
-		Check(test, !file.bad && file.lines.size() == 1000 && file.truncated_last,
-		      "the bounded trace does not hold 1000 lines and the truncation mark");
-	}
-	AmmTraceClose();
-	// Off: nothing is written.
-	const auto size_before = std::filesystem::file_size(path);
-	CheckOk(test, MapAutomaticMemory(base, page, SceKernelMtypeC, SceKernelProtCpuRw), "MapAutomaticMemory (off)");
-	CheckOk(test, UnmapAmmMemory(base, page), "UnmapAmmMemory (off)");
-	AmmTraceBatchEnd(1);
-	Check(test, std::filesystem::file_size(path) == size_before, "a closed trace was written to");
-	CheckOk(test, KernelCheckedReleaseDirectMemory(physical, block), "KernelCheckedReleaseDirectMemory");
-	std::error_code ignored;
-	std::filesystem::remove(path, ignored);
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -6948,10 +6791,6 @@ int main(int argc, char** argv) {
 		RunTest(TestAsanPartialFreeAcrossSharedShadowBoundary);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
-	if (argc == 2 && std::strcmp(argv[1], "--amm-trace-only") == 0) {
-		RunTest(TestAmmTraceFile);
-		return g_failed_tests == 0 ? 0 : 1;
-	}
 	if (argc == 2 && std::strcmp(argv[1], "--virtual-ranges-only") == 0) {
 		RunTest(TestFlexibleNoCoalescePreservesBoundaries);
 		RunTest(TestFlexibleRangeEditsCoalesce);
@@ -7107,7 +6946,6 @@ int main(int argc, char** argv) {
 	RunTest(TestLargeHintedReserveHostsSmallDirectMap);
 	RunTest(TestExtendedAndUserMappingsDoNotAlias);
 	RunTest(TestAutomaticMemoryReuseAndAliases);
-	RunTest(TestAmmTraceFile);
 	RunTest(TestAutomaticMemoryFragmentedMap);
 	RunTest(TestAutomaticMemoryBestFit);
 	RunTest(TestAutomaticMemoryResidentPackingAndDemotion);

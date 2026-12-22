@@ -59,6 +59,7 @@ using callback_func_t = void (*)(uintptr_t addr, size_t size);
 constexpr uint32_t KERNEL_MAXIMUM_NAME_LENGTH = 32;
 constexpr uint64_t kExtendedMemoryBase       = 0x080000000000ull;
 constexpr uint64_t kExtendedMemorySize       = 512ull * 1024 * 1024 * 1024;
+constexpr int      AMM_ERROR_REGION_NOT_FULLY_MAPPED = static_cast<int>(0x81912011);
 
 struct VirtualQueryInfo {
 	uintptr_t start;
@@ -147,6 +148,7 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 int ReserveAmmMemory(uint64_t vaddr, size_t size);
 int CommitAmmMemory(uint64_t vaddr, size_t size, int type, int prot);
+int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
@@ -272,8 +274,6 @@ uint64_t TestFlexibleMappingCount();
 uint64_t TestBackingBytesZeroed();
 bool     TestGuestFreeRangeBounds();
 void     TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(uint64_t));
-// KYTY_AMM_FAST_RESERVE for the process's pool: -1 the switch decides, 0 the legacy walk, 1 the index, 2 both compared.
-void     TestSetAutomaticFastReserve(int mode);
 void     TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms,
                                              size_t keep_spare, size_t max_demote,
                                              std::vector<uint64_t>* out_blocks);

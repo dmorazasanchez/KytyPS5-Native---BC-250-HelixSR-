@@ -3627,12 +3627,6 @@ void TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(uint
 	g_test_automatic_block_resident = is_resident;
 }
 
-void TestSetAutomaticFastReserve(int mode) {
-	std::lock_guard lock(g_memory_operation_mutex);
-	std::lock_guard state(g_memory_state_mutex);
-	g_physical_memory->m_test_fast_reserve = mode;
-}
-
 void TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms, size_t keep_spare,
                                          size_t max_demote, std::vector<uint64_t>* out_blocks) {
 	std::lock_guard lock(g_memory_operation_mutex);
@@ -4174,6 +4168,32 @@ int CommitAmmMemory(uint64_t vaddr, size_t size, int type, int prot) {
 		cursor = range.start + range.size;
 	}
 	return commit(cursor, vaddr + size - cursor);
+}
+
+// Moves a mapped range onto PRT (reserved) addresses; the pages keep their memory type and contents. The new mapping
+// references the pages before the old one releases them, so they do not go back to the pool. (nmzik, upstream 5ad27cdd,
+// through MastaG's ce37d2c4d; the 12-19 merge had left it out.)
+int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	if (!IsAmmMemoryRange(prt_vaddr, size) || !IsAmmMemoryRange(old_vaddr, size)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if (!IsReservedSpan(prt_vaddr, size)) {
+		return KERNEL_ERROR_EACCES;
+	}
+	std::vector<VirtualRanges::Range> ranges;
+	if (!g_virtual_ranges->QuerySpan(old_vaddr, size, &ranges) ||
+	    std::any_of(ranges.begin(), ranges.end(),
+	                [](const auto& range) { return range.type != VirtualRangeType::Direct; })) {
+		return AMM_ERROR_REGION_NOT_FULLY_MAPPED;
+	}
+	for (const auto& range: ranges) {
+		void* address = reinterpret_cast<void*>(prt_vaddr + (range.start - old_vaddr));
+		EXIT_IF(MapDirectMemory(&address, range.size, prot, 0x10, static_cast<int64_t>(range.offset),
+		                        PRT_PAGE_SIZE, "", range.memory_type) != OK);
+	}
+	UnmapMemoryOwners(ranges, [] {});
+	return OK;
 }
 
 int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,

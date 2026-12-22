@@ -612,6 +612,7 @@ constexpr uint64_t AMM_UNMAP_RECORD_SIZE         = 0x20;
 constexpr uint64_t AMM_MAP_PRT_RECORD_SIZE       = 0x0c;
 constexpr uint64_t AMM_ALLOCATE_PRT_RECORD_SIZE  = 0x10;
 constexpr uint64_t AMM_UNMAP_TO_PRT_RECORD_SIZE  = 0x0c;
+constexpr uint64_t AMM_REMAP_INTO_PRT_RECORD_SIZE = 0x10;
 constexpr int      AMM_PRT_PROT_MASK             = 0x3f3;
 constexpr uint64_t AMM_PAGE_SIZE                 = 0x4000;
 constexpr int      AMM_MAP_FIXED                 = 0x10;
@@ -640,6 +641,7 @@ enum class AmmCommandKind : uint32_t {
 	MapPrt,      // addresses without pages
 	AllocatePrt, // pages for a PRT range
 	UnmapToPrt,  // pages released, the addresses stay PRT
+	RemapIntoPrt, // a mapped range's pages moved onto PRT addresses (old_va -> va)
 };
 
 struct CommandBufferState {
@@ -676,6 +678,7 @@ struct CommandBufferState {
 	struct AmmMapCommand {
 		AmmCommandKind kind        = AmmCommandKind::MapAuto;
 		uint64_t       va          = 0;
+		uint64_t       old_va      = 0; // RemapIntoPrt: the range the pages come from
 		uint64_t       dmem_offset = 0;
 		uint64_t       size        = 0;
 		int32_t        type        = 0;
@@ -1296,7 +1299,7 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 	};
 	static Kind   kinds[8];
 	static double since = 0;
-	static const char* const names[8] = {"map", "map-direct", "unmap", "map-prt", "allocate-prt", "unmap-to-prt", "?", "?"};
+	static const char* const names[8] = {"map", "map-direct", "unmap", "map-prt", "allocate-prt", "unmap-to-prt", "remap-into-prt", "?"};
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	const auto host0 = Libs::Graphics::NativeGpu::t_host_calls;
 #endif
@@ -1364,6 +1367,9 @@ static int ExecuteAmmMapCommandTimed(const CommandBufferState::AmmMapCommand& co
 		case AmmCommandKind::AllocatePrt:
 			return LibKernel::Memory::CommitAmmMemory(command.va, command.size, command.type,
 			                                          NormalizeAmmProtection(command.prot));
+		case AmmCommandKind::RemapIntoPrt:
+			return LibKernel::Memory::RemapIntoPrtMemory(command.va, command.old_va, command.size,
+			                                             NormalizeAmmProtection(command.prot));
 		case AmmCommandKind::MapDirect: break;
 	}
 
@@ -1392,6 +1398,12 @@ static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::Com
 		return false;
 	}
 	std::memset(record_addr, 0, static_cast<size_t>(record_size));
+	if (const auto* map = std::get_if<CommandBufferState::AmmMapCommand>(&command);
+	    map != nullptr && map->kind == AmmCommandKind::RemapIntoPrt &&
+	    LibKernel::Memory::KernelWriteRemapIntoPrtCommand(static_cast<uint32_t*>(record_addr), map->va, map->old_va, map->size,
+	                                                      map->prot, 0x3f3, nullptr) != OK) {
+		return false;
+	}
 	state.commands.push_back({state.write_offset, std::move(command)});
 	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
@@ -3580,6 +3592,27 @@ static int KYTY_SYSV_ABI AmmCommandBufferUnmapToPrt(void* command_buffer, uint64
 	                           AMM_UNMAP_TO_PRT_RECORD_SIZE);
 }
 
+static int KYTY_SYSV_ABI AmmCommandBufferRemapIntoPrt(void* command_buffer, uint64_t va, uint64_t old_va,
+                                                      uint64_t size, int32_t prot, int32_t prot_mask) {
+	PRINT_NAME();
+
+	if (command_buffer == nullptr || (prot & PROT_CPU_EXEC) != 0 ||
+	    LibKernel::Memory::KernelWriteRemapIntoPrtCommand(nullptr, va, old_va, size, prot, prot_mask, nullptr) != OK) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+
+	CommandBufferState::AmmMapCommand command {};
+	command.kind   = AmmCommandKind::RemapIntoPrt;
+	command.va     = va;
+	command.old_va = old_va;
+	command.size   = size;
+	command.prot   = prot;
+
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command, AMM_REMAP_INTO_PRT_RECORD_SIZE)
+	           ? OK
+	           : LibKernel::KERNEL_ERROR_EBUSY;
+}
+
 static int KYTY_SYSV_ABI AmmGiveDirectMemory(int64_t search_start, int64_t search_end,
                                              uint64_t size, uint64_t align, int32_t usage,
                                              int64_t* dmem_offset) {
@@ -3715,6 +3748,7 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("vxC58+DRk-U", Ampr::MeasureCommandSizeWriteAddressFromCounterPairOnCompletion);
 	LIB_FUNC("4muPEJ-x5N8", Ampr::MeasureCommandSizeWriteCounterOnCompletion);
 	LIB_FUNC("0BMj1hgG+kE", Ampr::MeasureCommandSizeWaitOnAddress);
+	LIB_FUNC("jIlc4p5dSD0", Ampr::MeasureCommandSizeWaitOnAddress);
 	LIB_FUNC("ClnsFLLLcss", Ampr::MeasureCommandSizeWaitOnCounter);
 	LIB_FUNC("4fgtGfXDrFc", Ampr::MeasureCommandSizeWriteAddress);
 	LIB_FUNC("gAtc79UTt5E", Ampr::MeasureCommandSizeWriteAddressFromTimeCounter);
@@ -3766,6 +3800,7 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("ZJCgt+aPHAU", Ampr::AmmCommandBufferMapAsPrt);
 	LIB_FUNC("d3lKWPM6odc", Ampr::AmmCommandBufferAllocatePaForPrt);
 	LIB_FUNC("3A2X6OCHtnA", Ampr::AmmCommandBufferUnmapToPrt);
+	LIB_FUNC("0Xo9g4goDXU", Ampr::AmmCommandBufferRemapIntoPrt);
 	LIB_FUNC("lwS-7y3jcBI", Ampr::AmmSubmitCommandBuffer);
 	LIB_FUNC("NnKhlMJtIsI", Ampr::AmmSubmitCommandBufferAndGetId);
 	LIB_FUNC("OJf3vCckPAM", Ampr::AmmSubmitCommandBufferAndGetResult);

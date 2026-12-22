@@ -2,6 +2,11 @@
 
 All notable changes to **KytyPS5 Native BC-250** are documented in this file.
 
+## [Unreleased]
+
+- Two PS5 library functions from MastaG's line that the merge for 0.2.0 had left out: `sceAmprAmmCommandBufferRemapIntoPrt` and the second name of the wait-on-address size query (both by nmzik). 0.1.9 did not have them either; no game we tested asks for them.
+- `virtual_memory_allocation_tests` compiles again (it stopped GitHub's build of 0.2.0).
+
 ## [0.2.0] - 2026-12-22
 
 ### New GPU core

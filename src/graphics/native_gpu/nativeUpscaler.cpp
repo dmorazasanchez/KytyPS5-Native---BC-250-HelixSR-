@@ -10330,6 +10330,8 @@ bool        LiveFrameGenSession() { return false; }
 bool        LiveFrameGenAvailable() { return false; }
 bool        RequestLiveFrameGen(FrameGenMode) { return false; }
 bool        RequestLiveFrameGenLines(uint32_t) { return false; }
+bool        RequestLiveFrameGenChoice(bool, uint8_t, uint32_t) { return false; }
+uint8_t     FgLiveBackend() { return static_cast<uint8_t>(PssrLive::FgBackend::Fsr3); }
 uint32_t    FgLiveQualityLines() { return 0; }
 uint32_t    FgLiveOutputHeight() { return 0; }
 void        FgNotePresenterMemory(uint32_t, uint32_t, uint64_t) {}
