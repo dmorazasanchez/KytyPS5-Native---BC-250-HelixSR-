@@ -10,10 +10,10 @@ internal sealed partial class ConsoleWindow
     [
         ("CPU and scheduling", ["KYTY_THREAD_LAYOUT", "KYTY_THREAD_RT", "KYTY_BC250_CPU_AFFINITY", "KYTY_BC250_CPU_NICE", "amd", "user", "userId"]),
         ("GPU memory management", ["zswap_shrinker", "KYTY_AMM_DEMOTE", "KYTY_AMM_RESIDENT_PACK", "KYTY_NATIVE_GPU_KEPT_REMAP"]),
-        ("GPU synchronization", ["KYTY_EVENT_FLAG_WAKE_UNLOCKED", "KYTY_SYNC_FASTPATH"]),
+        ("GPU synchronization", ["KYTY_EVENT_FLAG_WAKE_UNLOCKED"]),
         ("APR and AMM asset streaming", ["KYTY_AMM_VA_BATCH", "KYTY_APR_DIRECT"]),
         ("Archive processing", ["archive_reader", "playgo"]),
-        ("Native rendering", ["gpu", "tessellation", "KYTY_DEMONS_SCREAM_ASSERT_RECOVERY", "KYTY_NATIVE_GPU_SKIP_PS", "KYTY_NATIVE_GPU_ACB_CUS_PER_SH", "KYTY_NATIVE_GPU_TRANSLATE_FAST"]),
+        ("Native rendering", ["gpu", "tessellation", "KYTY_DEMONS_SCREAM_ASSERT_RECOVERY", "KYTY_NATIVE_GPU_SKIP_PS"]),
         ("Temporal reconstruction", []),
         ("Frame generation", []),
         ("Presentation and frame pacing", ["present", "KYTY_VRR", "KYTY_PRESENT_TILED_IMPORT", "KYTY_FRAMEGEN_RECONSTRUCT", "vblank", "KYTY_FLIP_RATE", "KYTY_VBLANK_LEAD_MS", "nosplash"]),
