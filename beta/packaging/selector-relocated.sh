@@ -896,8 +896,8 @@ fi
 # live PS-menu switching as GTA VI (FSR 3 2x, Native-motion 2x, MAKO Flow/Game/Dynamic/Program, LSFG 2x,
 # 1440p/2160p FG resolution, edge reconstruction, ghosting fixes, and memory guard), plus the base-mode PSSR
 # (libScePsml_mfsr2) route for HelixSR (KYTY_NATIVE_PSSR=auto|hlx-hdr, or KYTYPS5_PSSR_UNLOCK=1; "taa" keeps
-# the title's FSR3/TAA route). auto is PSSR on Ghost of Yotei and TAA on Marvel's Wolverine, whose PSSR pass has not
-# been seen running in game yet: hlx-hdr asks for it there.
+# the title's FSR3/TAA route). auto is PSSR on Ghost of Yotei and TAA on Marvel's Wolverine: hlx-hdr asks for PSSR
+# there (played with it 2026-12-22, one version on one board).
 base_pssr=0
 if [[ "$mode" == upstream && ( "$content_title" == PPSA26344 || "$content_title" == PPSA03671 ) &&
       "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then

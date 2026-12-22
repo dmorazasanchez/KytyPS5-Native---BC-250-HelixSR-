@@ -10,6 +10,7 @@ KEPT = {
     'Automatic memory reclaim by view count (Wolverine stutters)': ('src/kernel/memory.cpp', 'm_mapped_refs.upper_bound(start)'),
     'GPU spin pacer left out (Wolverine)': ('src/graphics/native_gpu/nativePm4.cpp', 'KYTY_NATIVE_GPU_SPIN_PACER'),
     'Swappc to null is a jump (Wolverine crash)': ('tests/NativeGpuShaderScanTests.cpp', 'TestSwappcToNull'),
+    'Stream: 61 empty closes in a row must not lock the gfx ring': ('src/graphics/native_gpu/nativeShadow.cpp', 'AppendStreamHeadProgress(batch,'),
     'PRT net on kernels without explicit sync (PR 20, stock Bazzite)': ('src/graphics/native_gpu/gemBacking.h', 'KYTY_NATIVE_GPU_PRT_NET_UNSYNC'),
     'Selector passes the PRT net setting on': ('beta/packaging/selector-relocated.sh', 'KYTY_NATIVE_GPU_PRT_NET_UNSYNC|KYTY_PSSR_TRACKER_GO'),
     'Selector turns the pacer skip on': ('beta/packaging/selector-relocated.sh', 'KYTY_NATIVE_GPU_SPIN_PACER="${user_spin_pacer:-skip}"'),

@@ -5,6 +5,7 @@
 #include "graphics/native_gpu/nativePm4.h"
 #include "graphics/native_gpu/nativeRecord.h"
 #include "graphics/native_gpu/nativeSafeForms.h"
+#include "graphics/native_gpu/nativeStreamFlush.h"
 #include "graphics/native_gpu/nativeSubmit.h" // KYTY_GEM_BACKING_SUPPORTED + NativeSubmitter
 #include "graphics/native_gpu/nativeWatch.h"
 #include "graphics/native_gpu/shaderPatcher.h"
@@ -3500,9 +3501,9 @@ public:
 			if (m_stream_chunks != 0 || m_stream_fallbacks != 0) {
 				std::fprintf(stderr,
 				             "native shadow: streamed DCB chunks so far: %llu, chains ended early for want of a slot: %llu, "
-				             "%.1f ms waited for the CP to free a trampoline, %llu ended for a slot wait\n",
+				             "%.1f ms waited for the CP to free a trampoline, %llu ended for a slot wait, longest run of empty closes %u\n",
 				             static_cast<unsigned long long>(m_stream_chunks), static_cast<unsigned long long>(m_stream_fallbacks),
-				             m_stream_wait_s * 1e3, static_cast<unsigned long long>(m_stream_breaks));
+				             m_stream_wait_s * 1e3, static_cast<unsigned long long>(m_stream_breaks), m_stream_bare_longest);
 			}
 			static const char* const kReason[kHoldReasons] = {"cross-ring unsubmitted", "write does not satisfy", "CPU writer",
 			                                                  "partial cover", "no writer yet", "no native form"};
@@ -6004,6 +6005,8 @@ private:
 			return;
 		}
 		NoteStream('P', n, va, len);
+		m_stream_bare_run     = va == 0 ? m_stream_bare_run + 1 : 0;
+		m_stream_bare_longest = std::max(m_stream_bare_longest, m_stream_bare_run);
 		// KYTY_NATIVE_GPU_SPAN_DUMP: the gfx buffers forwarded so far reach the CP with this chunk.
 		if (m_trace_gpu && va != 0) {
 			const double now = NowSecShadow();
@@ -6053,6 +6056,9 @@ private:
 				return;
 			}
 			const uint32_t n = ++m_stream_counter;
+			// An empty close has no chunk to mark its trampoline as left behind: this head marks it before it waits, or after
+			// 60 empty closes in a row the worker waited for the CP and the CP for the worker (Dec 17, a gfx ring reset).
+			AppendStreamHeadProgress(batch, m_submitter->ScratchVa() + kStreamDoneOffset, n, m_stream_bare_run != 0);
 			{
 				CpShadowBatch* hcs = CpShadowBatchLocked(0);
 				AppendStreamWaitLocked(batch, n, hcs != nullptr && hcs->EndOn(false));
@@ -8046,6 +8052,8 @@ private:
 	bool        m_stream_ready      = false;  // the counter in the scratch page has been zeroed
 	uint32_t    m_stream_counter    = 0;      // the last value the CP has been or will be told to wait for
 	uint32_t    m_stream_pending    = 0;      // the trampoline the CP waits for now
+	uint32_t    m_stream_bare_run     = 0;    // empty closes since the last chunk (AppendStreamHeadProgress)
+	uint32_t    m_stream_bare_longest = 0;
 	uint64_t    m_stream_head_seq   = 0;
 	size_t      m_stream_handles    = 0;
 	uint64_t    m_stream_chunks     = 0;
