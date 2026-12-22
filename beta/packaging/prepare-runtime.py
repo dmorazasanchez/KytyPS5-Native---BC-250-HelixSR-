@@ -580,9 +580,52 @@ def hlx_skip_guard(home, guard=None, now=None, retry=None):
     return bak
 
 
+def hlx_vk_skip_retry(home, now=None, tries=2, window=86400):
+    """HLX FSR 4's Vulkan skip list (HLX_FSR_vk_skip.txt, "tier <n> driver <version>"): the DLL blames a shader set
+    whenever the process ends while that set is built, also when the title crashed or was closed, and from then on every
+    game runs a set for old GPUs (9-10 ms instead of 4 on a BC-250, 2026-12-21). So each line gets `tries` more tries in
+    `window` seconds; a set that really ends the helper is left out for the rest of it. Tries are kept in
+    HLX_FSR_vk_skip.kyty, the last list in HLX_FSR_vk_skip.txt.bak. Nothing changes while a helper runs.
+    Returns the tiers given another try."""
+    skip = Path(home) / 'dlls/hlx/HLX_FSR_vk_skip.txt'
+    note = skip.with_name('HLX_FSR_vk_skip.kyty')
+    now = int(time.time() if now is None else now)
+    def read(path):
+        with path.open(encoding='utf-8', errors='replace') as f: return [l.split() for l in f.read(1 << 16).splitlines() if l.strip()]
+    def listed(p): return len(p) >= 4 and p[0] == 'tier' and p[2] == 'driver' and p[1].isdigit() and p[3].isdigit()
+    def write(path, lines):
+        tmp = path.with_name(path.name + '.new')
+        tmp.write_text(''.join(' '.join(l) + '\n' for l in lines), encoding='utf-8')
+        os.replace(tmp, path)
+    try:
+        if not skip.is_file(): return []
+        lines = read(skip)
+        try: past = [p for p in read(note) if listed(p) and len(p) == 5 and p[4].isdigit() and 0 <= now - int(p[4]) < window]
+        except FileNotFoundError: past = []
+        again = [l for l in lines if listed(l) and len(l) == 4 and sum(p[:4] == l for p in past) < tries]
+        left = [l for l in lines if l not in again]
+        if again and hlx_helper_running():
+            print('[Kyty launcher] HLX FSR 4 (Vulkan) skip list not changed: an HLX helper is running.', file=sys.stderr)
+            return []
+        if again:
+            shutil.copy2(skip, skip.with_name(skip.name + '.bak'))
+            write(note, (past + [l + [str(now)] for l in again])[-64:])  # first: a list left as it is only means no retry
+            if left: write(skip, left)
+            else: skip.unlink()
+            print(f'[Kyty launcher] HLX FSR 4 (Vulkan) skip list: tier {", ".join(sorted({l[1] for l in again}, key=int))} given another try.', file=sys.stderr)
+        if any(map(listed, left)):
+            print(f'[Kyty launcher] HLX FSR 4 (Vulkan) leaves out tier {", ".join(sorted({l[1] for l in left if listed(l)}, key=int))}: '
+                  'it ended the helper again. FSR 4 can take twice as long.', file=sys.stderr)
+        return sorted({int(l[1]) for l in again})
+    except OSError as error:
+        print(f'[Kyty launcher] HLX FSR 4 (Vulkan) skip list {skip} not handled ({error}).', file=sys.stderr)
+        return []
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['--init']: initialize()
     elif len(sys.argv) == 3 and sys.argv[1] == '--hlx-skip-guard': hlx_skip_guard(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == '--hlx-vk-skip-retry': hlx_vk_skip_retry(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == '--astro': astro(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == '--import-helix-zip':
         try: import_hlx_fsr4(Path(sys.argv[2]))
@@ -595,4 +638,4 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['--mako-config']: mako_config()
     elif sys.argv[1:] == ['--lossless']: print(lossless_dll() or '')
     elif len(sys.argv) == 3 and sys.argv[1] == '--setup-lossless': setup_lossless(sys.argv[2])
-    else: raise SystemExit('Usage: prepare-runtime.py --init | --astro GAME | --title GAME | --gta-profile SCAN | --mako-config | --lossless | --setup-lossless DLL | --hlx-skip-guard HLX_HOME')
+    else: raise SystemExit('Usage: prepare-runtime.py --init | --astro GAME | --title GAME | --gta-profile SCAN | --mako-config | --lossless | --setup-lossless DLL | --hlx-skip-guard HLX_HOME | --hlx-vk-skip-retry HLX_HOME')

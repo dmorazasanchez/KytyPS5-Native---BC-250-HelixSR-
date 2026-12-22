@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Marvel's Wolverine (PPSA03671 01.001.005): a render preset's plan, as a game-patch JSON.
 
-usage: wolverine-render-preset.py PRESET OUT_FILE [--framegen]
+usage: wolverine-render-preset.py PRESET OUT_FILE [--framegen | --live]
        PRESET: dlaa | ultra_quality | quality | balanced | performance | ultra_performance
        --framegen: frame generation is on (Fidelity then renders at most FRAMEGEN_FIDELITY_MAX, see below)
+       --live: only a ceiling, for the PSSR route; prints the step to hold and the ceiling (see cap_plan)
 
 The game's dynamic resolution picks render sizes from a table in its executable (0x9b7e7d0: 11 steps of
 {width, height, cost in three mode columns}, 3840x2160 down to 1664x936; a 0 cost leaves a step out of that column).
@@ -72,12 +73,37 @@ def plan(preset, framegen=False):
             'mods': [{'name': name, 'enabled': True, 'memory': mem}]}, fid, perf
 
 
+# The PSSR route (HelixSR on the game's own PSSR inputs) keeps the game's smaller steps, so the emulator can hold one of them
+# and change it live (loader/renderStepTable.cpp). The step each preset holds in Fidelity, one the game has in that mode:
+LIVE_STEPS = {'dlaa': 1872, 'ultra_quality': 1584, 'quality': 1440, 'balanced': 1296, 'performance': 1152,
+              'ultra_performance': 1152}
+LIVE_LARGEST = 1440  # the largest live choice (upscaler/baseLive.h), reachable from every preset
+
+
+def cap_plan(preset):
+    """Every step above the preset's (at least LIVE_LARGEST) cut to it, the smaller ones as the game has them. The hold is
+    what keeps the size; this is the ceiling under it: without one the game climbed to 3328x1872 whenever the hold was
+    not in place, and Fidelity fell from 30 to 18-28 fps (measured 2026-12-22)."""
+    held = LIVE_STEPS[preset]
+    h = max(held, LIVE_LARGEST)
+    w = h * 16 // 9
+    row = lambda rw, rh, c: struct.pack('<IIfff', rw, rh, *c).hex()
+    mem = [{'offset': f'{TABLE + i * 20:x}', 'off': row(rw, rh, c), 'on': row(w, h, c)}
+           for i, (rw, rh, *c) in enumerate(ROWS) if rh > h]
+    return {'id': 'PPSA03671', 'version': '01.001.005', 'process': 'eboot.bin',
+            'mods': [{'name': f'{preset} (live): at most {w}x{h}', 'enabled': True, 'memory': mem}]}, held, (w, h)
+
+
 if __name__ == '__main__':
-    args = [a for a in sys.argv[1:] if a != '--framegen']
+    args = [a for a in sys.argv[1:] if a not in ('--framegen', '--live')]
     if len(args) != 2 or args[0] not in RATIOS:
         raise SystemExit(__doc__)
-    sys.argv[1:3] = args
-    p, fid, perf = plan(args[0], '--framegen' in sys.argv[1:])
-    with open(sys.argv[2], 'w', encoding='utf-8') as f:
+    if '--live' in sys.argv[1:]:
+        p, held, most = cap_plan(args[0])
+        said = f'{held} {most[0]}x{most[1]}'
+    else:
+        p, fid, perf = plan(args[0], '--framegen' in sys.argv[1:])
+        said = f'{fid[0]}x{fid[1]} {perf[0]}x{perf[1]}'
+    with open(args[1], 'w', encoding='utf-8') as f:
         json.dump(p, f, indent=1)
-    print(f'{fid[0]}x{fid[1]} {perf[0]}x{perf[1]}')
+    print(said)

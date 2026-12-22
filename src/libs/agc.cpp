@@ -1779,6 +1779,17 @@ static AgcStateSlot* agc_current_slot() {
 
 static void* agc_state_alloc(uint64_t bytes, const char* name) {
 	const uint64_t addr = LibKernel::Memory::AllocateRuntimeMemory(0, bytes, Common::VirtualMemory::Mode::ReadWrite, name);
+	static const bool resident = [] {
+		const char* v = std::getenv("KYTY_AGC_WORDS_STATE_RESIDENT");
+		return v == nullptr || std::strcmp(v, "0") != 0;
+	}();
+	if (addr != 0 && resident) {
+		const uint32_t blocks = LibKernel::Memory::MakeRuntimeMemoryGpuResident(addr, bytes);
+		if (static std::atomic<uint32_t> told {0}; told.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::fprintf(stderr, "agc: %s at 0x%llx (%llu bytes) made resident for the GPU: %u block(s) new\n", name,
+			             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(bytes), blocks);
+		}
+	}
 	return reinterpret_cast<void*>(addr);
 }
 

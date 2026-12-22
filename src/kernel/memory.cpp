@@ -1294,13 +1294,14 @@ void Initialize() {
 	// 12-19 merge: our KYTY_DIRECT_MEMORY_MB (memoryBudget.h): PPSA38500 plans 12,409 MiB of direct memory, more than a
 	// base console reports, and its PS5 Pro (PSSR) mode more; the override only ever grows the arena.
 	const auto direct_override = ParseDirectMemoryMiB(std::getenv("KYTY_DIRECT_MEMORY_MB"));
+	const auto direct_shrink   = ParseDirectMemoryMiB(std::getenv("KYTY_DIRECT_MEMORY_SHRINK_MB"));
 	const auto plan            = PlanGuestMemory(memory_budget, RESERVED_CACHE_SIZE, table_overhead, g_flexible_memory_size,
-	                                             direct_override);
+	                                             direct_override, direct_shrink);
 	EXIT_IF(!plan.valid);
 	g_guest_memory_size = plan.guest_memory;
-	std::fprintf(stderr, "Guest memory: flexible %llu MiB, direct %llu MiB (override %llu MiB)\n",
+	std::fprintf(stderr, "Guest memory: flexible %llu MiB, direct %llu MiB (override %llu MiB, shrink %llu MiB)\n",
 	             static_cast<unsigned long long>(g_flexible_memory_size >> 20), static_cast<unsigned long long>(plan.direct >> 20),
-	             static_cast<unsigned long long>(direct_override));
+	             static_cast<unsigned long long>(direct_override), static_cast<unsigned long long>(direct_shrink));
 
 	// The GEM backing also holds program and runtime memory, past the physical memory (ProgramBacking).
 	const char* gem_env = std::getenv("KYTY_NATIVE_GPU_GEM");

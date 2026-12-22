@@ -97,6 +97,8 @@ static const std::bitset<1024>& KytyWatchSh() {
 		std::bitset<1024> b;
 		b.set(0x008u);
 		b.set(0x009u);
+		b.set(0x20cu);
+		b.set(0x20du);
 		for (uint32_t off = 0x00cu; off < 0x02cu; off++) b.set(off);
 		for (const uint32_t off: NativeUpscaler::kTouchedSh) b.set(off);
 		return b;
@@ -111,11 +113,17 @@ static const std::bitset<1024>& KytyWatchCtx() {
 	}();
 	return bits;
 }
-// 12-19 merge: the packets our hooks act on (SafeForms::Options::kyty_cut): the PSSR consumer dispatches, and the PSSR
-// scene blit (a 3-vertex, unpredicated DRAW_INDEX_AUTO whose pixel shader PssrSceneBlit knows).
+// 12-19 merge: the packets our hooks act on (SafeForms::Options::kyty_cut): the PSSR consumer dispatches, the PSSR
+// scene blit (a 3-vertex, unpredicated DRAW_INDEX_AUTO whose pixel shader PssrSceneBlit knows), and an opt-in GPU spin
+// pacer dispatch (KYTY_NATIVE_GPU_SPIN_PACER=skip).
 static bool KytyCutRule(uint32_t op, uint32_t h, const uint32_t* b, uint32_t n, const SafeForms::WatchRegs& w) {
 	if (op == 0x15u) {
-		return PssrConsumerCut(op, b, n);
+		if (PssrConsumerCut(op, b, n)) return true;
+		if (SpinPacerSkipOn() && n >= 3 && b[0] == 1u && b[1] == 1u && b[2] == 1u && (h & 1u) == 0) {
+			const uint64_t cs = (static_cast<uint64_t>(w.Sh(0x20cu)) << 8u) | (static_cast<uint64_t>(w.Sh(0x20du) & 0xffu) << 40u);
+			return cs != 0 && SpinPacerShader(cs);
+		}
+		return false;
 	}
 	if (op == 0x2Du && n >= 1 && b[0] == 3u && (h & 1u) == 0) {
 		const uint64_t ps = (static_cast<uint64_t>(w.Sh(0x008u)) << 8u) | (static_cast<uint64_t>(w.Sh(0x009u) & 0xffu) << 40u);
@@ -4710,19 +4718,28 @@ public:
 	void NoteAfterWait(uint32_t slot, const WaitCond& w) {
 		std::lock_guard<std::mutex> lock(m_after_mutex);
 		if (m_after_waits.size() < 4096) {
-			m_after_waits.push_back(AfterWait {slot, w, 0});
+			m_after_waits.push_back(AfterWait {slot, w, 0.0, 0});
 		}
 	}
 	// The after-the-fact check, on each wake of the tracker: a wait whose quiet point the GPU has not passed while its word
-	// already meets it is read again at the next wake; met at two wakes in a row, the GPU may poll a GL2 line that missed
-	// the write, and a job of Kyty's on an amdgpu compute ring writes GL2 back and drops it (InvalidateGl2's global form;
-	// the ranged one is not probed). Counted in the flip stats.
+	// already meets it is read again at the next wakes; met for KYTY_NATIVE_GPU_AFTER_WAIT_FLUSH_MS (30 ms; 0: never) with
+	// its ring's tracker standing still all that time, the GPU may poll a GL2 line that missed the write, and a job of
+	// Kyty's on an amdgpu compute ring writes GL2 back and drops it. Not "met at two wakes in a row": wakes come
+	// microseconds apart and a queue that has simply not reached the wait yet looked stuck (PPSA03671 hung in 9/9 runs).
 	void AfterWaitCheck() {
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (m_stopping.load(std::memory_order_acquire) || m_gem == nullptr || m_submitter == nullptr) {
 			return;
 		}
-		bool flush = false;
+		static const double flush_after = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_AFTER_WAIT_FLUSH_MS");
+			return (v != nullptr && v[0] != 0 ? std::strtod(v, nullptr) : 30.0) * 1e-3;
+		}();
+		if (flush_after <= 0.0) {
+			return;
+		}
+		bool         flush = false;
+		const double now   = NowSecShadow();
 		{
 			std::lock_guard<std::mutex> lock(m_after_mutex);
 			if (m_after_waits.empty()) {
@@ -4730,15 +4747,20 @@ public:
 			}
 			std::erase_if(m_after_waits, [this](const AfterWait& a) { return Reached(a.w.passed, a.slot); });
 			for (AfterWait& a: m_after_waits) {
-				uint64_t cur = 0;
-				if (m_gem->ReadGuest(a.w.addr, &cur, a.w.wide ? 8 : 4) == 0 || !a.w.Met(cur)) {
-					a.met = 0;
+				uint64_t       cur = 0;
+				const uint32_t at  = TrackerValue(a.slot);
+				if (m_gem->ReadGuest(a.w.addr, &cur, a.w.wide ? 8 : 4) == 0 || !a.w.Met(cur) ||
+				    (a.since != 0.0 && at != a.tracker)) {
+					a.since = 0.0;
 					continue;
 				}
-				if (++a.met >= 2) {
+				if (a.since == 0.0) {
+					a.since   = now;
+					a.tracker = at;
+				} else if (now - a.since >= flush_after) {
 					m_after_checks.fetch_add(1, std::memory_order_relaxed);
-					a.met = 0;
-					flush = true;
+					a.since = 0.0;
+					flush   = true;
 				}
 			}
 		}
@@ -7113,7 +7135,7 @@ private:
 			opt.keep_sh  = &PassthroughKeepSh();
 			// 12-19 merge: our PSSR route's hooks (KytyCutRule), with the registers they read followed by the scan itself
 			// (WatchRegs, not the plan's kept copy: keeping them cost 30 -> 26 fps). GTA VI's PSSR route only.
-			if (Loader::GtaPssr::Enabled()) {
+			if (Loader::GtaPssr::Enabled() || SpinPacerSkipOn()) {
 				if (m_kyty_watch.sh == nullptr) {
 					m_kyty_watch.sh  = &KytyWatchSh();
 					m_kyty_watch.ctx = &KytyWatchCtx();
@@ -8298,7 +8320,8 @@ private:
 	struct AfterWait {
 		uint32_t slot = 0;
 		WaitCond w;
-		uint32_t met = 0; // wakes in a row its word met it
+		double   since   = 0.0; // when its word was first seen to meet it (0: not met at the last wake)
+		uint32_t tracker = 0;   // its ring's tracker then
 	};
 	std::mutex             m_after_mutex;
 	std::vector<AfterWait> m_after_waits;

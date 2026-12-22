@@ -43,6 +43,16 @@ internal static class RuntimeTuningVerification
         check(Build(game).Environment.GetValueOrDefault("KYTY_NATIVE_PSSR") == "taa" &&
               !Build(second).Environment.ContainsKey("KYTY_NATIVE_PSSR"), "The TAA input selection survives upstream cleanup only for its saved profile");
         Update(v => v.Remove("KYTY_NATIVE_PSSR"));
+        void Wolverine(string pssr, string fg) => KytyBridge.UpdateProfile("PPSA03671", second.Path,
+            v => { v["KYTY_NATIVE_PSSR"] = pssr; v["framegen"] = fg; v["fg_mode"] = "off"; }, clearMenuPreferences: false);
+        Wolverine("hlx-hdr", "mako_program");
+        var wolverine = KytyBridge.Build(second.Path, "PPSA03671").Environment;
+        check(wolverine.GetValueOrDefault("KYTY_NATIVE_PSSR") == "hlx-hdr" && wolverine.GetValueOrDefault("KYTY_FRAMEGEN") == "mako" &&
+              wolverine.GetValueOrDefault("KYTY_MAKO_FG_VARIANT") == "program", "PPSA03671 asks for PSSR and MAKO Program explicitly");
+        Wolverine("auto", "native_motion");
+        wolverine = KytyBridge.Build(second.Path, "PPSA03671").Environment;
+        check(!wolverine.ContainsKey("KYTY_NATIVE_PSSR") && wolverine.GetValueOrDefault("KYTY_FRAMEGEN") == "fsr3" &&
+              wolverine.GetValueOrDefault("KYTY_FRAMEGEN_BACKEND") == "native-motion", "PPSA03671 Auto passes no PSSR request; native motion maps to its backend");
         Update(v => { v["present"] = "Mailbox"; v["KYTY_VRR"] = "0"; v["KYTY_PRESENT_TILED_IMPORT"] = "0"; v["KYTY_FRAMEGEN_RECONSTRUCT"] = "0"; });
         var alternate = Build(game);
         check(Present(alternate) == "Mailbox" && alternate.Environment.GetValueOrDefault("KYTY_VRR") == "0" &&

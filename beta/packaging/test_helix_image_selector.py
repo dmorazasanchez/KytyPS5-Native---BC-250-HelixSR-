@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -63,7 +64,7 @@ class HelixImageSelectorTest(unittest.TestCase):
                 self.assertEqual(self.select({PSSR: bad}), {})
 
     def select_gta(self, options, cpus=None, profile_name="PPSA38500-01.002.001-f32c890c6adf.tested.json", files=(),
-                   title="PPSA38500"):
+                   title="PPSA38500", without=()):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in files:
@@ -71,9 +72,10 @@ class HelixImageSelectorTest(unittest.TestCase):
                 (root / name).touch()
             script = shutil.copy(Path(__file__).with_name("selector-relocated.sh"), root)
             (root / "emulator").mkdir()
-            gta_bin = root / "emulator/kyty_emulator_gta_vi"
-            gta_bin.write_text("#!/bin/sh\nexit 0\n")
-            gta_bin.chmod(0o700)
+            for name in ("kyty_emulator_gta_vi", "kyty_emulator_native"):
+                binary = root / "emulator" / name
+                binary.write_text("#!/bin/sh\nexit 0\n")
+                binary.chmod(0o700)
             (root / "tools/upscaler-scan").mkdir(parents=True)
             profile = root / profile_name
             profile.write_text('{"capabilities":{"upscaler":{"state":"available"},"frame_generation":{"state":"available"}},"runtime":{"adapter":"taa_static_v1"}}')
@@ -87,7 +89,9 @@ class HelixImageSelectorTest(unittest.TestCase):
             )
             hlx = root / "upscalers"
             (hlx / "title-profiles").mkdir(parents=True)
-            shutil.copy(Path(__file__).resolve().parents[1] / "title-profiles/gta-render-preset.py", hlx / "title-profiles")
+            for name in ("gta-render-preset.py", "wolverine-render-preset.py"):
+                if name not in without:
+                    shutil.copy(Path(__file__).resolve().parents[1] / "title-profiles" / name, hlx / "title-profiles")
             (hlx / "proton/bin").mkdir(parents=True)
             wine = hlx / "proton/bin/wine"
             wine.write_text("#!/bin/sh\nexit 0\n")
@@ -233,6 +237,66 @@ class HelixImageSelectorTest(unittest.TestCase):
         other = self.select_gta(opts, profile_name="PPSA38500-01.002.001-4a8b2d1dc72d.tested.json")
         self.assertNotIn("KYTY_GTA_PSSR_BASE", other)
         self.assertNotIn("KYTY_PSSR_LIVE", other)
+
+    def test_base_pssr_titles(self):
+        # Ghost of Yotei and Marvel's Wolverine: the base-mode PSSR unlock (basePssr.h) and the live FG options.
+        yotei, wolverine = "PPSA26344", "PPSA03671"
+
+        def pick(title, options=(), without=()):
+            return self.select_gta({"KYTY_UPSCALE_PRESET": "", **dict(options)}, title=title,
+                                   profile_name=f"{title}-tested.json", without=without)
+
+        for title, options, unlocked in ((yotei, {}, True), (yotei, {PSSR: "taa"}, False), (wolverine, {}, False),
+                                         (wolverine, {PSSR: "taa"}, False), (wolverine, {PSSR: "hlx-hdr"}, True),
+                                         (wolverine, {"KYTYPS5_PSSR_UNLOCK": "1"}, True),
+                                         (yotei, {"KYTYPS5_SAFE_LAUNCH": "1"}, False),
+                                         (wolverine, {PSSR: "hlx-hdr", "KYTYPS5_SAFE_LAUNCH": "1"}, False)):
+            with self.subTest(title=title, options=options):
+                got = pick(title, options)
+                self.assertEqual(got.get("KYTY_PSSR_UNLOCK"), "1" if unlocked else None)
+                self.assertNotIn("KYTY_GTA_PSSR_BASE", got)
+                if unlocked:
+                    self.assertEqual(got.get(PSSR), "hlx-hdr")
+                    self.assertEqual(got.get("KYTY_PSSR_FRAMEGEN"), "1")
+                    self.assertEqual(got.get("KYTY_HLX_EARLY_START"), "0")
+        for title in (yotei, wolverine):
+            for backend in ("fsr3", "mako", "mako_dynamic", "lsfg"):
+                with self.subTest(title=title, backend=backend):
+                    got = pick(title, {PSSR: "hlx-hdr", "KYTY_FRAMEGEN": backend})
+                    self.assertEqual(got.get("KYTY_FRAMEGEN"), backend)
+                    self.assertEqual(got.get("KYTY_FRAMEGEN_LIVE"), "1")
+        # Any smaller direct memory stops both titles at startup.
+        shrink = "KYTY_DIRECT_MEMORY_SHRINK_MB"
+        self.assertEqual(pick(yotei, {shrink: "0"}).get(shrink), "0")
+        self.assertNotIn(shrink, pick(yotei, {shrink: "512"}))
+        self.assertNotIn(shrink, pick(wolverine, {shrink: "1536"}))
+        # Frame generation "Auto" is native motion for Wolverine only.
+        self.assertEqual(pick(wolverine, {'KYTY_FRAMEGEN': 'auto'}).get('KYTY_FRAMEGEN_BACKEND'), 'native-motion')
+        self.assertNotIn('KYTY_FRAMEGEN_BACKEND', pick(wolverine, {'KYTY_FRAMEGEN': 'fsr3'}))
+        # On the PSSR route Wolverine's preset is held at run time (live in the PS menu) under a ceiling in the game's table;
+        # the TAA route keeps the one-size patch. With neither the game climbs to 1872 lines (18-28 fps, 2026-12-22).
+        held, patch = 'KYTY_RENDER_RESOLUTION', 'KYTY_RENDER_PRESET_PATCH'
+        for preset, lines in (('ultra_quality', 1584), ('quality', 1440), ('balanced', 1296), ('performance', 1152)):
+            got = pick(wolverine, {PSSR: 'hlx-hdr', 'KYTY_UPSCALE_PRESET': preset})
+            self.assertEqual(got.get(held), f'fixed:{lines}')
+            self.assertTrue(got.get(patch, '').endswith(f'/PPSA03671-render-{preset}-live.json'), got.get(patch))
+            rows = [struct.unpack('<II', bytes.fromhex(m['on'])[:8]) for m in self.last_plan['mods'][0]['memory']]
+            most = max(lines, 1440)
+            self.assertEqual(set(rows), {(most * 16 // 9, most)}) # only the larger steps, all cut to the ceiling
+            self.assertEqual(len(rows), {1584: 4, 1440: 5}[most])
+        got = pick(wolverine, {PSSR: 'hlx-hdr', 'KYTY_UPSCALE_PRESET': 'quality'}, without=('wolverine-render-preset.py',))
+        self.assertEqual((got.get(held), patch in got), ('fixed:1440', False)) # no ceiling, still held
+        got = pick(wolverine, {PSSR: 'hlx-hdr', 'KYTY_UPSCALE_PRESET': 'dynamic'})
+        self.assertFalse(held in got or patch in got)
+        got = pick(wolverine, {PSSR: 'taa', 'KYTY_UPSCALE_PRESET': 'quality'})
+        self.assertNotIn(held, got)
+        self.assertNotIn('-live', got.get(patch, ''))
+        self.assertNotIn(held, pick(yotei, {'KYTY_UPSCALE_PRESET': 'quality'}))
+        # The GPU frame pacer is left out on Marvel's Wolverine only, unless kept by hand.
+        pacer = "KYTY_NATIVE_GPU_SPIN_PACER"
+        self.assertEqual(pick(wolverine).get(pacer), "skip")
+        self.assertEqual(pick(wolverine, {pacer: "keep"}).get(pacer), "keep")
+        self.assertNotIn(pacer, pick(yotei))
 
     def test_gta_pssr_inputs_default(self):
         # v0.1.9: the PSSR inputs are the PPSA38500 default where the loader's install gate can accept them. The 12800 MiB

@@ -10,6 +10,10 @@
 #include <map>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 namespace SF = Libs::Graphics::NativeGpu::SafeForms;
 
 // nativePm4.cpp is linked only for Pm4Forwarder::UconfigAllowed (the list the module mirrors).
@@ -1793,9 +1797,37 @@ void TestGpuWrittenBytes() {
 	Check(b.Size() == 0, "an empty write: nothing");
 }
 
+// KYTY_NATIVE_GPU_SPIN_PACER=skip: what counts as a GPU frame pacer, and that a shader that could not be read is asked
+// again (a failed read kept as "not a pacer" left Marvel's Wolverine's in for the whole session).
+void TestSpinPacer() {
+	using Libs::Graphics::NativeGpu::SpinPacerCode;
+	constexpr uint32_t kClock = 0xf4000000u | (0x25u << 18u), kLoad = 0xf4000000u, kBack = 0xbf82fff0u, kOn = 0xbf820004u,
+	                   kEnd = 0xbf810000u;
+	const std::vector<uint32_t> pacer {kLoad, 0u, kClock, 0u, 0xbf800000u, kClock, 0u, kBack, kEnd};
+	Check(SpinPacerCode(pacer.data(), pacer.size()), "two clock reads and a loop: a pacer");
+	const std::vector<uint32_t> once {kClock, 0u, kBack, kEnd}, line {kClock, 0u, kClock, 0u, kOn, kEnd},
+	    after {kClock, 0u, kEnd, kClock, 0u, kBack}, literal {kLoad, kClock, kLoad, kClock, kBack, kEnd};
+	Check(!SpinPacerCode(once.data(), once.size()), "one clock read is no pacer");
+	Check(!SpinPacerCode(line.data(), line.size()), "no loop, no pacer");
+	Check(!SpinPacerCode(after.data(), after.size()), "nothing past s_endpgm counts");
+	Check(!SpinPacerCode(literal.data(), literal.size()), "an SMEM's second dword is not an instruction");
+	Check(!SpinPacerCode(pacer.data(), 0), "no code, no pacer");
+#if defined(__linux__)
+	using Libs::Graphics::NativeGpu::SpinPacerShader;
+	void* const page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	Check(page != MAP_FAILED && munmap(page, 4096) == 0, "a free page");
+	Check(!SpinPacerShader(0) && !SpinPacerShader(reinterpret_cast<uint64_t>(page)), "unreadable: left in");
+	Check(mmap(page, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == page, "mapped now");
+	std::memcpy(page, pacer.data(), pacer.size() * 4u);
+	Check(SpinPacerShader(reinterpret_cast<uint64_t>(page)), "readable now: the failed read was not kept");
+	munmap(page, 4096);
+#endif
+}
+
 } // namespace
 
 int main() {
+	TestSpinPacer();
 	TestInfo();
 	TestUconfigList();
 	TestOpcodes();

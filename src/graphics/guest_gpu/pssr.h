@@ -3,6 +3,7 @@
 
 #include "graphics/guest_gpu/gpu_defs.h"
 
+#include <utility>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -134,6 +135,14 @@ inline bool ParsePacket(const uint32_t* body, uint32_t dwords, Request* request,
 		}
 	}
 	return true;
+}
+
+// The size a dispatch writes: the context's, or a smaller output texture of the same shape (Marvel's Wolverine asks a
+// 3840x2160 context for 2560x1440 while it loads). Any other texture keeps the context's size, for the checks to refuse.
+inline std::pair<uint32_t, uint32_t> OutputSize(uint32_t context_w, uint32_t context_h, uint32_t w, uint32_t h) {
+	const bool smaller = w >= 960 && h >= 540 && w < context_w && h < context_h &&
+	                     static_cast<uint64_t>(w) * context_h == static_cast<uint64_t>(h) * context_w;
+	return smaller ? std::pair {w, h} : std::pair {context_w, context_h};
 }
 
 inline bool IsColorFormat(Prospero::BufferFormat format) {

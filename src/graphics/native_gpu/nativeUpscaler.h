@@ -73,6 +73,8 @@ std::string LiveSwitchStatus();
 // (GTA VI: its render-thread reset); a running Helix helper is drained and retired first and restarted at the new
 // size. The requested size and the size confirmed on the GPU (the title's TAA input descriptors) are separate.
 bool LiveRenderAvailable();
+std::string LiveRenderHeights(); // those titles' choices, for the menu
+uint32_t LiveRenderNextHeight(int step); // the base-console PSSR titles' next live height (0: another route)
 std::vector<Preset> LiveRenderPresets(); // the title's supported live presets, smallest render size first
 bool RequestLiveRender(uint32_t height); // false: not a supported preset height, or a transition is pending
 uint32_t LiveRenderRequested();          // the height being applied (0: none)
@@ -212,6 +214,10 @@ bool         RequestLiveFrameGen(FrameGenMode m); // idempotent; false: refused 
 // the new height behind the real-memory guard and commits only on real/generated pairs at that height, else restores
 // the previous one. False: refused (it does not fit, or something else is in flight); LiveFrameGenStatus says why.
 bool         RequestLiveFrameGenLines(uint32_t lines);
+// Live FG backend + height switch (all 8 states: Off, FSR 3, Native-motion, MAKO Flow/Game/Dynamic/Program, LSFG)
+// on any LiveFrameGenSession (Yotei, Wolverine, GTA VI TAA). Drains & releases old FG memory before starting the next.
+bool         RequestLiveFrameGenChoice(bool fg_on, uint8_t backend, uint32_t lines);
+uint8_t      FgLiveBackend();
 uint32_t     FgLiveQualityLines(); // the live session's chosen interpolation height (0: no live FG)
 uint32_t     FgLiveOutputHeight(); // the output height the options are offered for (0: no live FG)
 std::string  LiveFrameGenStatus();

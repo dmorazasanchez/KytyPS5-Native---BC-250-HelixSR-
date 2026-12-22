@@ -78,12 +78,13 @@ internal static class KytyBridge
         new("upscale_output", "Upscaled output resolution", "Upscaling", "display", ["display","3840x2160","3200x1800","2560x1440","1920x1080"]),
         new("upscale_preset", "Render resolution preset", "Upscaling", "dynamic",
             ["dynamic","dlaa","ultra_quality","quality","balanced","performance","ultra_performance"]),
-        // Kyty's own frame generation (FSR 3.1 interpolation in the presenter, from the game's depth and motion vectors).
-        new("framegen", "Native frame generation", "Upscaling", "auto", ["auto","off","fsr3"]),
-        // PPSA38500 only (v0.1.9): "auto" = HelixSR on the game's own PSSR inputs (HLX DLSS, Performance; the selector keeps
-        // the TAA inputs when those are not met), "taa" = the v0.1.8 route through the TAA pass inputs. "auto" is never
-        // passed on, so other titles see nothing.
-        new("KYTY_NATIVE_PSSR", "HelixSR inputs", "Upscaling", "auto", ["auto","taa"]),
+        // Kyty's own frame generation (all GTA VI / Yotei / Wolverine backends: FSR 3, Native-motion, MAKO Flow/Game/Dynamic/Program, LSFG).
+        new("framegen", "Native frame generation", "Upscaling", "auto",
+            ["auto","off","fsr3","native_motion","mako_flow","mako_game","mako_dynamic","mako_program","lsfg"]),
+        // GTA VI, Ghost of Yotei, Marvel's Wolverine: "auto" = HelixSR on the game's own PSSR (mfsr2) inputs when available,
+        // "taa" = the title's non-PSSR (TAA / FSR 3) inputs. "auto" is never passed on, so other titles see nothing.
+        // "hlx-hdr" asks for PSSR on the base-mode unlock titles: Marvel's Wolverine's "auto" is still its TAA inputs.
+        new("KYTY_NATIVE_PSSR", "HelixSR inputs", "Upscaling", "auto", ["auto","hlx-hdr","taa"]),
 
         new("KYTY_BC250_CPU_AFFINITY", "Host CPU affinity", "CPU / Controller", "auto", ["auto","0-3","4-7","0-7"]),
         new("KYTY_BC250_CPU_NICE", "Host CPU nice", "CPU / Controller", "0", ["0","5","10"]),
@@ -207,7 +208,9 @@ internal static class KytyBridge
                 {
                     var choices = JsonSerializer.Deserialize<Dictionary<string,string>>(File.ReadAllText(menu));
                     if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e") result["upscaler"] = up;
-                    if (choices?.TryGetValue("framegen", out var fg) == true && fg is "off" or "fsr3" or "fsr3_dynamic") result["framegen"] = fg;
+                    if (choices?.TryGetValue("framegen", out var fg) == true &&
+                        fg is "off" or "fsr3" or "fsr3_dynamic" or "native_motion" or "mako" or "mako_flow" or "mako_game" or "mako_dynamic" or "mako_program" or "lsfg")
+                        result["framegen"] = fg;
                 }
                 catch (Exception error) { Console.Error.WriteLine("[KytyBridge] Invalid menu settings: " + error.Message); }
         }
@@ -374,7 +377,8 @@ internal static class KytyBridge
             var choices = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(menu));
             if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e")
                 result["upscaler"] = up;
-            if (choices?.TryGetValue("framegen", out var fg) == true && fg is "off" or "fsr3" or "fsr3_dynamic")
+            if (choices?.TryGetValue("framegen", out var fg) == true &&
+                fg is "off" or "fsr3" or "fsr3_dynamic" or "native_motion" or "mako" or "mako_flow" or "mako_game" or "mako_dynamic" or "mako_program" or "lsfg")
                 result["framegen"] = fg;
         }
         catch (Exception) { /* Malformed sidecar ignored by Load. */ }
@@ -721,8 +725,10 @@ internal static class KytyBridge
         var contextPriority = Value("KYTY_NATIVE_GPU_CTX_PRIORITY");
         if (contextPriority is "normal" or "low" or "very_low") env["KYTY_NATIVE_GPU_CTX_PRIORITY"] = contextPriority;
         // Narrow title defaults survive the upstream environment reset. The selector checks the title again.
-        if (titleId == GameRuntimeTuning.TitleId && Value("KYTY_NATIVE_PSSR") == "taa")
+        if (titleId is GameRuntimeTuning.TitleId or "PPSA01547" or "PPSA26344" or "PPSA03671" && Value("KYTY_NATIVE_PSSR") == "taa")
             env["KYTY_NATIVE_PSSR"] = "taa";
+        else if (titleId is "PPSA26344" or "PPSA03671" && Value("KYTY_NATIVE_PSSR") == "hlx-hdr")
+            env["KYTY_NATIVE_PSSR"] = "hlx-hdr";
         if (titleId is "PPSA12544" or "PPSA36082" && Value("KYTY_NATIVE_GPU_DISPLAY_COPY") is "0" or "1" or "2")
             env["KYTY_NATIVE_GPU_DISPLAY_COPY"] = Value("KYTY_NATIVE_GPU_DISPLAY_COPY");
         if (titleId == "PPSA17599" && Value("KYTY_DIRECT_MEMORY_SHRINK_MB") is "0" or "3072")
@@ -808,12 +814,41 @@ internal static class KytyBridge
         var framegen = Value("framegen");
         // A 720p display has no PPSA38500 FG mode. Keep an explicit supported HLX target independent of window size.
         if (titleId == GameRuntimeTuning.TitleId && effectiveOutput == "1280x720") framegen = "off";
-        if (framegen is "fsr3" or "auto")
+        if (framegen is "fsr3" or "auto" or "native_motion" or "mako" or "mako_flow" or "mako_game" or "mako_dynamic" or "mako_program" or "lsfg")
         {
             env["KYTY_NATIVE_UPSCALER_BUILD"] = "1";
             env.TryAdd("KYTY_UPSCALER", kind);
             env.TryAdd("KYTY_UPSCALE_PRESET", preset.Length > 0 ? preset : "dynamic");
-            env["KYTY_FRAMEGEN"] = framegen;
+            switch (framegen)
+            {
+                case "native_motion":
+                    env["KYTY_FRAMEGEN"] = "fsr3";
+                    env["KYTY_FRAMEGEN_BACKEND"] = "native-motion";
+                    break;
+                case "mako":
+                case "mako_flow":
+                    env["KYTY_FRAMEGEN"] = "mako";
+                    env["KYTY_MAKO_FG_VARIANT"] = "flow";
+                    break;
+                case "mako_game":
+                    env["KYTY_FRAMEGEN"] = "mako";
+                    env["KYTY_MAKO_FG_VARIANT"] = "game";
+                    break;
+                case "mako_dynamic":
+                    env["KYTY_FRAMEGEN"] = "mako_dynamic";
+                    env["KYTY_MAKO_FG_VARIANT"] = "flow";
+                    break;
+                case "mako_program":
+                    env["KYTY_FRAMEGEN"] = "mako";
+                    env["KYTY_MAKO_FG_VARIANT"] = "program";
+                    break;
+                case "lsfg":
+                    env["KYTY_FRAMEGEN"] = "lsfg";
+                    break;
+                default:
+                    env["KYTY_FRAMEGEN"] = framegen;
+                    break;
+            }
         }
         else if (env.ContainsKey("KYTY_NATIVE_UPSCALER_BUILD"))
         {

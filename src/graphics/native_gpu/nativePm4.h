@@ -758,6 +758,11 @@ inline bool GuestIbAt(std::span<const uint32_t> ib, size_t dw, uint64_t* va, uin
 // raises an interrupt, an ATOMIC_MEM in a form MEC has not run, a wait in a form the forwarder would not pass on.
 // `bad_dw`: the packet.
 const char* AcbAsWrittenWhy(std::span<const uint32_t> acb, uint32_t* bad_dw);
+// A GPU frame pacer's compute shader (spins on s_memrealtime), and KYTY_NATIVE_GPU_SPIN_PACER=skip: its dispatch is left out.
+// SpinPacerCode: s_memrealtime read at least twice and a backward s_branch before the first s_endpgm.
+bool SpinPacerCode(const uint32_t* code, size_t dwords);
+bool SpinPacerShader(uint64_t va);
+bool SpinPacerSkipOn();
 
 // Which ring an IB is about to be submitted to. Compute allows the same RELEASE_MEM / WAIT_REG_MEM
 // bodies as the gfx ring, with the shader-type bit set or, for the opcodes MEC runs so (KYTY_NATIVE_GPU_ACB_PLAIN),

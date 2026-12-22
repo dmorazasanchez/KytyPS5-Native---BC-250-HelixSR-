@@ -143,8 +143,56 @@ inline bool MatchProjection(const Pssr::Request& r, const Pssr::Extension& e, co
 	       std::abs(p[9] * (0.5f * r.height) - r.jitter[1]) < 0.0001f;
 }
 
+// Generalized base-mode psml_mfsr2 contract (non-GTA titles: Ghost of Yotei, Marvel's Wolverine).
+// Accepts dynamic render rectangles inside larger render targets, optional 1x1 exposure, and either R11G11B10F
+// or RGBA16F outputs in Standard256B or RenderTarget tiling (RGB in order; DCC allowed only when
+// WRITE_COMPRESS_ENABLE is set so hardware keeps DCC coherent on compute image_store).
+inline bool BaseMfsr2(const Pssr::Request& r, const Pssr::Extension& e) {
+	if (e.source != uint32_t(Pssr::Source::Mfsr2) || !e.dispatch_id || !e.context_generation ||
+	    e.context_width < 960 || e.context_width > 3840 || e.context_height < 540 || e.context_height > 2160 ||
+	    e.encoding != 0 || r.x != 0 || r.y != 0 ||
+	    r.width < 32 || r.height < 18 || r.width > e.context_width || r.height > e.context_height) {
+		return false;
+	}
+	const auto c = Tex(r.input), d = Tex(r.depth), m = Tex(r.motion), o = Tex(r.output);
+	if (!Temporal::SingleView(o, e.context_width, e.context_height) || !Pssr::IsColorFormat(o.Format()) ||
+	    (o.MetaCompress() && !o.WriteCompress()) || !RgbInOrder(o) ||
+	    (o.TileMode() != Gpu::TileMode::kStandard256B && o.TileMode() != Gpu::TileMode::kRenderTarget)) {
+		return false;
+	}
+	if (!Temporal::SingleView(c, r.width, r.height) || !Pssr::IsColorFormat(c.Format()) || !RgbInOrder(c)) return false;
+	if (!Temporal::SingleView(d, r.width, r.height) || d.DstSelX() != 4) return false;
+	if (!Temporal::SingleView(m, r.width, r.height) || m.DstSelX() != 4 || m.DstSelY() != 5) return false;
+	const Texture* views[] = {&c, &d, &m, &o};
+	for (unsigned i = 0; i < 4; ++i) {
+		for (unsigned j = 0; j < i; ++j) {
+			if (views[i]->Base40() == views[j]->Base40()) return false;
+		}
+	}
+	return true;
+}
+
+// A title's output size can change for a moment (Marvel's Wolverine: 2560x1440 on a 3840x2160 context while it loads).
+// The running helper is for one size, so it follows a smaller size only once that lasted kFrames dispatches in a row
+// (loading screens took 295 and 883), and a larger one at once.
+struct OutputSettle {
+	static constexpr uint32_t kFrames = 1800;
+	uint32_t w = 0, h = 0, n = 0;
+	bool Settled(uint32_t ow, uint32_t oh, uint32_t helper_w, uint32_t helper_h) {
+		if (ow >= helper_w && oh >= helper_h) {
+			n = 0;
+			return true;
+		}
+		n = ow == w && oh == h ? n + 1 : 1;
+		w = ow, h = oh;
+		if (n < kFrames) return false;
+		n = 0;
+		return true;
+	}
+};
+
 inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension* ext, bool compute_ring, bool cond_exec,
-                      bool barrier, const Limits& lim = {}, bool base = false) {
+                      bool barrier, const Limits& lim = {}, bool base = false, bool gta = true) {
 	Verdict v;
 	if (!parsed) {
 		v.linear = kShortPacket;
@@ -157,10 +205,10 @@ inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension
 	if (!Is2D(out) || out.BaseLevel() != 0 || out.LastLevel() != 0 || out.BaseArray5() != 0 || out.Depth() != 0) {
 		v.linear |= kOutputNot2D;
 	}
-	const bool captured = base && ext && GtaMfsr2(r, *ext);
+	const bool captured = base && ext && (gta ? GtaMfsr2(r, *ext) : BaseMfsr2(r, *ext));
 	if (base ? !captured : out.Format() != Gpu::BufferFormat::k11_11_10Float) v.linear |= kOutputFormat;
 	if (!captured && out.TileMode() != Gpu::TileMode::kStandard256B) v.linear |= kOutputTiling;
-	if (out.MetaCompress()) v.linear |= kOutputCompressed;
+	if (out.MetaCompress() && !(captured && out.WriteCompress())) v.linear |= kOutputCompressed;
 	if (!RgbInOrder(out)) v.linear |= kOutputSwizzle;
 	// (scale4_a0 normalises by the image's level-0 size: a selected mip is refused)
 	if (!Is2D(color) || color.BaseLevel() != 0) v.linear |= kColorNot2D;
@@ -169,7 +217,9 @@ inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension
 		v.linear |= kRenderRect;
 	}
 	if (!color.IsNull() && color.Base40() == out.Base40()) v.linear |= kAliasing;
-	if (r.width > lim.max_render_w || r.height > lim.max_render_h) v.linear |= kRenderTooLarge;
+	const uint32_t max_rw = (base && !gta) ? std::max(lim.max_render_w, 3840u) : lim.max_render_w;
+	const uint32_t max_rh = (base && !gta) ? std::max(lim.max_render_h, 2160u) : lim.max_render_h;
+	if (r.width > max_rw || r.height > max_rh) v.linear |= kRenderTooLarge;
 	const uint32_t ow = out.Width5() + 1u, oh = out.Height5() + 1u;
 	if (ow > lim.max_output_w || oh > lim.max_output_h) v.linear |= kOutputTooLarge;
 
@@ -189,10 +239,10 @@ inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension
 	}
 	if (ext == nullptr) {
 		v.temporal |= kNoExtension;
-	} else if ((ext->present & (Pssr::kHasPreviousDepth | Pssr::kHasParticleMask)) != 0) {
+	} else if (gta && (ext->present & (Pssr::kHasPreviousDepth | Pssr::kHasParticleMask)) != 0) {
 		v.temporal |= kOptionalUnused;
 	}
-	if (ow != 3840u || oh != 2160u) v.temporal |= kOutputNot4K;
+	if (gta && (ow != 3840u || oh != 2160u)) v.temporal |= kOutputNot4K;
 	return v;
 }
 
@@ -201,18 +251,25 @@ inline Verdict Assess(bool parsed, const Pssr::Request& r, const Pssr::Extension
 // format or the undocumented color_space byte alone cannot establish that.
 // Only the mfsr2 profile with reversed device Z is in scope. Copy through
 // each original T# into the helper's fixed RGBA16F/R32F/RG16F formats.
-inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const Verdict& v) {
+inline bool HlxContract(const Pssr::Request& r, const Pssr::Extension& e, const Verdict& v, bool gta = true) {
 	if (!v.TemporalReady() || !r.context || e.source != static_cast<uint32_t>(Pssr::Source::Mfsr2) ||
-	    e.context_width != 3840 || e.context_height != 2160 || e.issues || r.width < 32 || r.height < 18 ||
+	    e.issues || r.width < 32 || r.height < 18 ||
 	    (r.flags & Pssr::kReverseDepth) == 0 || (r.flags & ~(Pssr::kReverseDepth | Pssr::kAutoExposure | Pssr::kReset)) ||
-	    e.title_flags != (r.flags & (Pssr::kReverseDepth | Pssr::kAutoExposure)) ||
-	    (e.present & ~(Pssr::kHasColorSpace | Pssr::kHasDepthRange)) || e.encoding || e.motion_offset[0] || e.motion_offset[1] ||
-	    e.particle_bits || e.motion_gamma || e.sharpness || !Pssr::Finite2(e.depth_range) ||
-	    !Tex(e.particle_mask).IsNull() || !Tex(e.previous_depth).IsNull() ||
+	    e.encoding || e.motion_offset[0] || e.motion_offset[1] || e.motion_gamma ||
+	    !Pssr::Finite2(e.depth_range) ||
 	    !Temporal::ValidOffsets(r.jitter[0], r.jitter[1], r.motion_scale[0], r.motion_scale[1]) ||
 	    !std::isfinite(r.pre_exposure) || r.pre_exposure <= 0) return false;
+	if (gta) {
+		if (e.context_width != 3840 || e.context_height != 2160 ||
+		    e.title_flags != (r.flags & (Pssr::kReverseDepth | Pssr::kAutoExposure)) ||
+		    (e.present & ~(Pssr::kHasColorSpace | Pssr::kHasDepthRange)) ||
+		    e.particle_bits || e.sharpness ||
+		    !Tex(e.particle_mask).IsNull() || !Tex(e.previous_depth).IsNull()) return false;
+	} else {
+		if (e.context_width < 960 || e.context_width > 3840 || e.context_height < 540 || e.context_height > 2160) return false;
+	}
 	const auto c = Tex(r.input), d = Tex(r.depth), m = Tex(r.motion), o = Tex(r.output);
-	if (!Temporal::SingleView(o, 3840, 2160) || !RgbInOrder(c) || d.DstSelX() != 4 ||
+	if (!Temporal::SingleView(o, e.context_width, e.context_height) || !RgbInOrder(c) || d.DstSelX() != 4 ||
 	    m.DstSelX() != 4 || m.DstSelY() != 5) return false;
 	const Texture* views[] = {&c, &d, &m, &o};
 	for (unsigned i = 0; i < 4; ++i) {

@@ -57,6 +57,32 @@ class HlxSkipGuardTests(unittest.TestCase):
     def backups(self):
         return sorted(p.name for p in self.skip.parent.glob('HLX_FSR_skip.txt.bak-*'))
 
+    def test_vulkan_list_gets_two_more_tries_a_day(self):
+        skip = self.skip.with_name('HLX_FSR_vk_skip.txt')
+        text = 'tier 0 driver 109064194\ntier 8 driver 109064194\n'
+        def go(now):
+            err = io.StringIO()
+            with redirect_stderr(err): return self.pr.hlx_vk_skip_retry(self.home, now=now), err.getvalue()
+        self.assertEqual(go(1000), ([], ''))
+        skip.write_text(text)
+        self.pr.hlx_helper_running = lambda: True
+        self.assertEqual(go(1000)[0], [])
+        self.assertEqual(skip.read_text(), text)
+        self.pr.hlx_helper_running = lambda: False
+        for now in (1000, 2000):
+            self.assertEqual(go(now)[0], [0, 8])
+            self.assertFalse(skip.exists())
+            self.assertEqual(skip.with_name(skip.name + '.bak').read_text(), text)
+            skip.write_text(text)
+        tiers, err = go(3000)
+        self.assertEqual((tiers, skip.read_text()), ([], text))
+        self.assertIn('leaves out tier 0, 8', err)
+        skip.write_text(text + 'tier 0 driver 5\nsomething else\n')  # a new driver starts again; unknown lines stay
+        self.assertEqual(go(3000)[0], [0])
+        self.assertEqual(skip.read_text(), text + 'something else\n')
+        self.assertEqual(go(1000 + 86400)[0], [0, 8])  # the first try is a day old
+        self.assertEqual(skip.read_text(), 'something else\n')
+
     def test_no_list_nothing(self):
         self.assertEqual(self.guard('1'), (None, ''))
         self.assertEqual(self.backups(), [])

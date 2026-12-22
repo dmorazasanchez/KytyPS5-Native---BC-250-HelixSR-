@@ -40,6 +40,7 @@ for name in KYTY_PRESENT_TILED_IMPORT KYTY_PRESENT_DCC_IMPORT KYTY_PRESENT_DCC_C
             KYTY_NATIVE_GPU_CTX_PRIORITY KYTY_NATIVE_GPU_GS_CUS_PER_SH KYTY_NATIVE_GPU_COND_WAITS_NATIVE KYTY_GUEST_MUTEX_FAST KYTY_DIRECT_MEMORY_SHRINK_MB \
             KYTY_FRAMEPOOL_GROW KYTY_VRR_ANCHOR KYTY_PRESENT_DIRECT_DETILE KYTY_FG_VRR_EARLY_REAL KYTY_FLIP_SUBMIT_DEPTH \
             KYTY_GTA_LIVE_INPLACE KYTY_GTA_IMAGE_PROBE KYTY_GTA_TEMPORAL KYTY_HLX_COLOR_TRANSFER KYTY_NATIVE_PSSR \
+            KYTY_PSSR_TRACE KYTY_PSSR_STAGE_DIR KYTY_PSSR_STAGE_IDS \
             KYTY_PAD_TRACKPADS KYTY_PAD_FOLLOW KYTY_PAD_FOLLOW_IDLE_MS KYTY_PAD_HAPTIC_RUMBLE \
             KYTY_STEAM_GRIP_HAPTICS KYTY_STEAM_GRIP_GAIN KYTY_AVPLAYER_CONVERT KYTY_AVPLAYER_TRIM \
             KYTY_AVPLAYER_THREADS KYTY_AVPLAYER_THREAD_PRIO KYTY_AVPLAYER_DROP KYTY_AVPLAYER_STATS \
@@ -204,6 +205,10 @@ fi
 # PPSA38500 01.002.001, which they were made on.
 gta_title=0
 case "$content_title" in PPSA38500|PPSA01547) gta_title=1 ;; esac
+# Marvel's Wolverine: "Auto" is native motion, on whatever the game's PSSR inputs or TAA route gives.
+if [[ "$up_fg" == auto && "$content_title" == PPSA03671 && ! -v candidate_overrides[KYTY_FRAMEGEN_BACKEND] ]]; then
+    up_fg=fsr3; candidate_overrides[KYTY_FRAMEGEN_BACKEND]=native-motion
+fi
 # The native preset uses the same packaged per-title environment as kytyps5-run.
 # Import it after the legacy override strip, before explicit per-game settings.
 # Read only the trusted bundle. Never evaluate values as shell commands.
@@ -755,8 +760,10 @@ PY
             # With frame generation on, Fidelity renders at most 1920x1080: larger sizes leave its 30 fps no room for
             # frame generation and fall to 20-28 (measured; see the script).
             wolverine_drs= wolverine_fg= wolverine_fg_note=
-            case "$up_fg" in fsr3|fsr3_dynamic|auto) wolverine_fg=--framegen ;; esac
+            case "$up_fg" in fsr3|fsr3_dynamic|auto|mako|mako_dynamic|lsfg) wolverine_fg=--framegen ;; esac
             [[ "$fg_mode" != off ]] && wolverine_fg=--framegen
+            # Native motion costs 0.9 ms of GPU instead of FSR 3's 2.6 (4K, 2026-12-22): Fidelity keeps its size.
+            if [[ "$up_fg" == fsr3 && "${candidate_overrides[KYTY_FRAMEGEN_BACKEND]:-}" == native-motion ]]; then wolverine_fg=; fi
             case "$up_preset" in
                 dlaa|ultra_quality|quality|balanced|performance|ultra_performance)
                     wolverine_drs="$(dirname -- "$up_profile")/PPSA03671-render-${up_preset}${wolverine_fg:+-fg}.json"
@@ -884,17 +891,64 @@ if [[ -n "$hlx_unavailable" ]]; then
         export KYTY_FRAMEGEN=off
     fi
 fi
-# PSSR unlock (src/loader/basePssr.h), experimental and opt-in per launch: KYTYPS5_PSSR_UNLOCK=1 for a title with an
-# analysed unlock (Marvel's Wolverine 01.001.005 so far). The title's own PSSR (psml mfsr2) path runs on the base SoC and
-# its inputs reach HelixSR through the native bridge, as GTA VI's do. The loader re-checks the exact executable and
-# every patched byte; without an HLX upscaler or the native path it logs why and the game starts as usual.
-if [[ "${KYTYPS5_PSSR_UNLOCK:-0}" == 1 ]]; then
-    if [[ "$mode" == upstream && "$content_title" == PPSA03671 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
-          ( "${KYTY_UPSCALER:-}" == hlx_dlss_e || "${KYTY_UPSCALER:-}" == hlx_fsr4 ) ]]; then
-        export KYTY_PSSR_UNLOCK=1 KYTY_NATIVE_PSSR=hlx-hdr
-        echo "[Kyty launcher] $content_title: PSSR unlock requested: the title's PSSR inputs go to HelixSR (experimental)." >&2
-    else
-        echo '[Kyty launcher] PSSR unlock not available for this launch (an analysed title, an HLX upscaler, no safe launch).' >&2
+# Ghost of Yotei (PPSA26344) and Marvel's Wolverine (PPSA03671): enable the same frame generation options and
+# live PS-menu switching as GTA VI (FSR 3 2x, Native-motion 2x, MAKO Flow/Game/Dynamic/Program, LSFG 2x,
+# 1440p/2160p FG resolution, edge reconstruction, ghosting fixes, and memory guard), plus the base-mode PSSR
+# (libScePsml_mfsr2) route for HelixSR (KYTY_NATIVE_PSSR=auto|hlx-hdr, or KYTYPS5_PSSR_UNLOCK=1; "taa" keeps
+# the title's FSR3/TAA route). auto is PSSR on Ghost of Yotei and TAA on Marvel's Wolverine, whose PSSR pass has not
+# been seen running in game yet: hlx-hdr asks for it there.
+base_pssr=0
+if [[ "$mode" == upstream && ( "$content_title" == PPSA26344 || "$content_title" == PPSA03671 ) &&
+      "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
+    if [[ "$fg_mode" == off && "$runtime_backend" == dmoraza ]]; then
+        export KYTY_FRAMEGEN_EDGE="$fg_edge" KYTY_FRAMEGEN_LOCAL="$fg_local"
+        export KYTY_FRAMEGEN_PG="$fg_pg" KYTY_FRAMEGEN_STEADY="$fg_steady"
+        export KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
+        export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_FRAMEGEN_MV_DEPTH_BOUNDARY=0 KYTY_FRAMEGEN_MV_NO_ZERO=0
+        export KYTY_FRAMEGEN_TIMING="$fg_timing" KYTY_FRAMEGEN_MEMORY_GUARD=1
+        if [[ "$fg_reconstruct" == 1 ]]; then export KYTY_FRAMEGEN_RECONSTRUCT=1; fi
+        if [[ "${up_output:-2160}" != 1800 ]]; then
+            export KYTY_FRAMEGEN_LIVE=1
+            case "${up_output:-2160}/$gta_fg_lines" in
+                2160/2160|2160/1440|1440/1440|1440/1080|1080/1080) export KYTY_FRAMEGEN_LIVE_LINES="$gta_fg_lines" ;;
+                2160/) export KYTY_FRAMEGEN_LIVE_LINES=1440 ;;
+                1440/|1080/) ;;
+            esac
+        fi
+        if [[ -n "$up_fg" && "$up_fg" != off && -z "$fg_fuse_present" ]]; then fg_fuse_present=0; fi
+        if [[ -z "$upscaler_fit" ]]; then upscaler_fit=1; fi
+    fi
+    title_pssr_req="${candidate_overrides[KYTY_NATIVE_PSSR]:-auto}"
+    if [[ "$title_pssr_req" == auto && "$content_title" == PPSA03671 ]]; then title_pssr_req=taa; fi
+    if [[ "${KYTYPS5_PSSR_UNLOCK:-0}" == 1 ]]; then title_pssr_req=hlx-hdr; fi
+    if [[ ( "$title_pssr_req" == auto || "$title_pssr_req" == hlx-hdr ) && -z "$up_output" && "$fg_mode" == off &&
+          ( "${KYTY_UPSCALER:-}" == hlx_dlss_e || "${KYTY_UPSCALER:-}" == hlx_fsr4 || "${KYTY_UPSCALER:-}" == hlx_fsr4_full || "${KYTY_UPSCALER:-}" == auto ) ]]; then
+        if [[ "${KYTY_UPSCALER:-}" == auto ]]; then export KYTY_UPSCALER=hlx_fsr4; fi
+        export KYTY_PSSR_UNLOCK=1 KYTY_NATIVE_PSSR=hlx-hdr KYTY_PSSR_FRAMEGEN=1
+        export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
+        base_pssr=1
+        # Wolverine: the preset holds one of the game's own resolution steps at run time (RenderStepTable), so the PS menu can
+        # change it live; the one-size table patch would leave nothing to change to. Under it a ceiling in the table: left
+        # alone the game's dynamic resolution climbs to 1872 lines, which it cannot pay for next to the upscaler and frame
+        # generation (18-28 fps instead of 30, 2026-12-22). Dynamic keeps the game's own range.
+        if [[ "$content_title" == PPSA03671 ]]; then
+            unset KYTY_RENDER_PRESET_PATCH KYTY_RENDER_RESOLUTION
+            case "$up_preset" in
+                dlaa|ultra_quality|quality|balanced|performance|ultra_performance)
+                    wolverine_live="$(dirname -- "$up_profile")/PPSA03671-render-${up_preset}-live.json"
+                    if wolverine_sizes="$(python3 -I "$title_profiles/wolverine-render-preset.py" "$up_preset" "$wolverine_live" --live)" && [[ -f "$wolverine_live" ]]; then
+                        export KYTY_RENDER_PRESET_PATCH="$wolverine_live" KYTY_RENDER_RESOLUTION="fixed:${wolverine_sizes%% *}"
+                        echo "[Kyty launcher] Marvel's Wolverine: Fidelity holds ${wolverine_sizes%% *} lines (never above ${wolverine_sizes#* }); the PS menu can change it live." >&2
+                    else
+                        # No ceiling then, but still a hold: the emulator moves it to the preset's own step at the first frame.
+                        export KYTY_RENDER_RESOLUTION=fixed:1440
+                        echo "[Kyty launcher] Marvel's Wolverine: the $up_preset ceiling could not be prepared; the render size is held without it." >&2
+                    fi ;;
+            esac
+        fi
+        echo "[Kyty launcher] $content_title: HelixSR on the game's PSSR (mfsr2) inputs (${KYTY_UPSCALER}, FG=${KYTY_FRAMEGEN:-off}). Set HelixSR inputs = TAA/FSR3 to use the non-PSSR route." >&2
+    elif [[ "${KYTYPS5_PSSR_UNLOCK:-0}" == 1 ]]; then
+        echo "[Kyty launcher] $content_title: PSSR unlock not available for this launch (needs an HLX upscaler, default output, no Lossless Scaling layer, no safe launch)." >&2
     fi
 fi
 # HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt): named in the log before any helper starts, also when the game
@@ -903,6 +957,10 @@ fi
 if [[ -f "$KYTY_HLX_HOME/dlls/hlx/HLX_FSR_skip.txt" || ( "$hlx_skip_retry" == 1 && -f "$KYTY_HLX_HOME/dlls/hlx/HLX_FSR_skip.kyty" ) ]]; then
     if [[ "${KYTYPS5_SAFE_LAUNCH:-0}" == 1 ]]; then hlx_skip_retry=0; fi
     KYTY_HLX_SKIP_RETRY="$hlx_skip_retry" KYTY_HLX_SKIP_GUARD="$hlx_skip_guard" python3 -I "$bundle_root/prepare-runtime.py" --hlx-skip-guard "$KYTY_HLX_HOME" || true
+fi
+# The Vulkan FSR 4 DLL has a list of its own, and adds a line whenever a game ends while the helper starts: another try.
+if [[ "$dry_run" != 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && -f "$KYTY_HLX_HOME/dlls/hlx/HLX_FSR_vk_skip.txt" ]]; then
+    python3 -I "$bundle_root/prepare-runtime.py" --hlx-vk-skip-retry "$KYTY_HLX_HOME" || true
 fi
 # KYL4 is a codec extension, not a title or a filename convention.
 archive_codec=
@@ -1080,6 +1138,9 @@ case "${selected##*/}" in
                     KYTY_DIRECT_MEMORY_SHRINK_MB)
                         if [[ "$content_title" == PPSA17599 ]]; then
                             [[ "${candidate_overrides[$name]}" =~ ^(0|3072)$ ]] || continue
+                        elif [[ "$content_title" == PPSA26344 || "$content_title" == PPSA03671 ]]; then
+                            # These titles need the console's whole direct memory: a smaller arena stops both at startup.
+                            [[ "${candidate_overrides[$name]}" == 0 ]] || continue
                         else
                             [[ "$content_title" == PPSA01341 && "${candidate_overrides[$name]}" =~ ^(0|512|1024|2048)$ ]] || continue
                         fi ;;
@@ -1121,6 +1182,10 @@ case "${selected##*/}" in
                     # upscale into their output on the GPU. hlx-hdr explicitly selects the linear HDR contract.
                     KYTY_NATIVE_PSSR)
                         [[ "${candidate_overrides[$name]}" =~ ^(probe|linear|hlx-hdr)$ ]] || continue ;;
+                    KYTY_PSSR_TRACE)
+                        [[ "${candidate_overrides[$name]}" =~ ^[01]$ ]] || continue ;;
+                    KYTY_PSSR_STAGE_DIR|KYTY_PSSR_STAGE_IDS)
+                        [[ "${candidate_overrides[$name]}" =~ ^[A-Za-z0-9._/,+-]+$ ]] || continue ;;
                     # Diagnostics (explicit only): GemBacking m_lock stats ("[gem-lock]"; unset follows quiet play),
                     # quiet play itself (PPSA38500 defaults it to 1), and the per-vblank VRR CSV trace (a file path).
                     KYTY_GEM_LOCK_STATS|KYTY_QUIET_PLAY)
@@ -1141,7 +1206,7 @@ case "${selected##*/}" in
         # and the helper's job starts on the GPU as soon as the game's work before it ends. Both fall back to the old
         # hand-off by themselves (older helper, compute-ring boundary, a fence already signalled). KYTYPS5_HLX_EARLY=0: off.
         # The PPSA38500 PSSR route was validated with the original hand-off: keep the early start and release off there.
-        if [[ "${gta_pssr:-0}" == 1 ]]; then
+        if [[ "${gta_pssr:-0}" == 1 || "${base_pssr:-0}" == 1 ]]; then
             export KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_START=0
         elif [[ "${KYTYPS5_HLX_EARLY:-1}" != 0 ]]; then
             export KYTY_HLX_EARLY_RELEASE=1 KYTY_HLX_EARLY_START=1
@@ -1152,7 +1217,8 @@ case "${selected##*/}" in
         # The Helix routes that ran on the compatibility backend in 0.1.0 (ASTRO BOT, Demon's Souls, Ghost of Yotei,
         # Marvel's Wolverine) keep its unbatched unmaps: on Ghost of Yotei a batched guest unmap while the Helix helper
         # starts stalls the GPU (the watchdog stops the title, 0.1.0's core included). KYTYPS5_UNMAP_BATCH still decides.
-        if [[ -z "$unmap_explicit" && ( "$scanned_route" == 1 || "$astro_manual" == 1 ) && "$up_kind" != game ]]; then
+        if [[ -z "$unmap_explicit" && ( ( ( "$scanned_route" == 1 || "$astro_manual" == 1 ) && "$up_kind" != game ) ||
+              "$content_title" == PPSA03671 ) ]]; then
             unmap_requested=0
         fi
         case "$unmap_requested" in 0|1) export KYTY_AMM_UNBIND_BATCH="$unmap_requested";; *) export KYTY_AMM_UNBIND_BATCH=1;; esac
@@ -1389,7 +1455,7 @@ if [[ "$launch_game" == 1 && -x "$bundle_root/bin/kyty-zswap-lease" ]]; then
 elif [[ "$launch_game" == 1 && -r /sys/module/zswap/parameters/enabled && -r /sys/module/zswap/parameters/shrinker_enabled ]]; then
     if [[ "$(cat /sys/module/zswap/parameters/enabled 2>/dev/null || true)" == Y ]] &&
        [[ "$(cat /sys/module/zswap/parameters/shrinker_enabled 2>/dev/null || true)" == N ]] &&
-       [[ "$zswap_policy" == enabled || ( "$zswap_policy" == auto && ( "$content_title" == PPSA26344 || "$content_title" == PPSA01341 ) ) ]]; then
+       [[ "$zswap_policy" == enabled || ( "$zswap_policy" == auto && ( "$content_title" == PPSA26344 || "$content_title" == PPSA01341 || "$content_title" == PPSA03671 ) ) ]]; then
         echo '[Kyty launcher] Warning: host zswap.shrinker_enabled=N can OOM-kill Helix/FrameGen on 16 GB BC-250; install opt-in helper via AppRun --install-zswap-helper.' >&2
     fi
 fi

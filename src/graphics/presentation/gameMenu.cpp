@@ -38,7 +38,8 @@ enum class Page : uint8_t { Closed, Main, Graphics, Cheats, Upscaling, Controlle
 enum MainItem : int { ItemResume, ItemMonitoring, ItemGraphics, ItemUpscaling, ItemCheats, ItemControllers, ItemExit, ItemTrainer, MainItemCount };
 enum UpscalingItem : int { UpItemUpscaler, UpItemRender, UpItemFrameGen, UpItemFrameGenRes, UpItemBack, UpItemCount }; // resolution/preset: per-game settings, before launch
 inline bool PssrLiveUpscalingMenu() { return NativeUpscaler::PssrLive::Status().enabled; }
-inline int UpscalingBackItem() { return PssrLiveUpscalingMenu() ? static_cast<int>(UpItemBack) : static_cast<int>(UpItemFrameGenRes); }
+inline bool LiveFgResRowVisible() { return PssrLiveUpscalingMenu() || NativeUpscaler::LiveFrameGenSession(); }
+inline int UpscalingBackItem() { return LiveFgResRowVisible() ? static_cast<int>(UpItemBack) : static_cast<int>(UpItemFrameGenRes); }
 enum ConfirmItem : int { ConfirmExitGame, ConfirmCancel, ConfirmItemCount };
 
 struct MenuState {
@@ -141,7 +142,7 @@ int ItemCount(const MenuState& state) {
     }
     if (state.page == Page::Upscaling) {
         if (!NativeUpscaler::TitleSupported()) return 1; // Back only
-        return PssrLiveUpscalingMenu() ? static_cast<int>(UpItemCount) : static_cast<int>(UpItemFrameGenRes);
+        return LiveFgResRowVisible() ? static_cast<int>(UpItemCount) : static_cast<int>(UpItemFrameGenRes) + 1;
     }
     if (state.page == Page::Cheats) {
         return static_cast<int>(Loader::GamePatch::ListCheats().size()) + 1; // Back
@@ -267,7 +268,7 @@ void StepUpscaling(int item, int step) {
         } else if (item == UpItemUpscaler) {
             next.dlss = !next.dlss;
         } else if (item == UpItemFrameGen) {
-            // Cycle: Off -> FSR 3 -> Native-motion -> MAKO Flow -> MAKO Game -> MAKO Dynamic -> MAKO Program -> LSFG -> Off
+            // Cycle: Off -> Native-motion -> FSR 3 -> MAKO Flow -> MAKO Game -> MAKO Dynamic -> MAKO Program -> LSFG -> Off
             // (skipping backends whose files are not installed on this PC).
             const bool mako_model = MakoModel::Installed();
             const bool mako_host  = !MakoModel::HostPath().empty();
@@ -276,8 +277,8 @@ void StepUpscaling(int item, int step) {
             std::array<Entry, 8> list {};
             int n = 0;
             list[n++] = {false, PssrLive::FgBackend::Fsr3};
+            list[n++] = {true, PssrLive::FgBackend::NativeMotion}; // first: the cheapest
             list[n++] = {true, PssrLive::FgBackend::Fsr3};
-            list[n++] = {true, PssrLive::FgBackend::NativeMotion};
             if (mako_model) {
                 list[n++] = {true, PssrLive::FgBackend::MakoFlow};
                 list[n++] = {true, PssrLive::FgBackend::MakoGame};
@@ -306,6 +307,10 @@ void StepUpscaling(int item, int step) {
     }
     if (item == UpItemRender) {
         // Session-only, like the live upscaler: only the title's supported presets, never persisted.
+        if (const uint32_t next = LiveRenderNextHeight(step); next != 0) {
+            if (RequestLiveRender(next)) g_revision.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
         if (LiveRenderAvailable() && LiveSwitchPending() < 0) {
             const auto presets=LiveRenderPresets();
             const auto now=LevelSize(CurrentSettings().level);
@@ -331,13 +336,49 @@ void StepUpscaling(int item, int step) {
         }
         return;
     }
-    if (item == UpItemFrameGen && !FrameGenOutputSupported()) return;
-    if (item == UpItemFrameGen && LiveFrameGenSession()) {
-        // Session-only Off -> FSR 3 at full output -> FSR 3 at the reduced output-relative height -> Off, never persisted.
-        // Refused while a render / upscaler change is in flight; a refusal's reason shows in LiveFrameGenStatus.
+    if ((item == UpItemFrameGen || item == UpItemFrameGenRes) && !FrameGenOutputSupported()) return;
+    if ((item == UpItemFrameGen || item == UpItemFrameGenRes) && LiveFrameGenSession()) {
+        // Session-only live FG backend (all GTA VI options) + live FG resolution (1440p / 2160p or 1080p / 1440p).
         if (LiveFrameGenAvailable()) {
-            const uint32_t current = FgLiveQualityLines();
-            if (RequestLiveFrameGenLines(FgQuality::Step(FgLiveOutputHeight(), current, step))) g_pending_framegen = -1;
+            const uint32_t out_h   = FgLiveOutputHeight();
+            const uint32_t cur_h   = FgLiveQualityLines();
+            const bool     cur_on  = cur_h != 0;
+            const auto     cur_be  = static_cast<PssrLive::FgBackend>(FgLiveBackend());
+            if (item == UpItemFrameGen) {
+                const bool mako_model = MakoModel::Installed();
+                const bool mako_host  = !MakoModel::HostPath().empty();
+                const bool lsfg_ok    = Libs::Graphics::MakoFrameGen::LsfgMissing()[0] == '\0';
+                struct Entry { bool fg; PssrLive::FgBackend backend; };
+                std::array<Entry, 8> list {};
+                int n = 0;
+                list[n++] = {false, PssrLive::FgBackend::Fsr3};
+                list[n++] = {true, PssrLive::FgBackend::NativeMotion}; // first: the cheapest
+                list[n++] = {true, PssrLive::FgBackend::Fsr3};
+                if (mako_model) {
+                    list[n++] = {true, PssrLive::FgBackend::MakoFlow};
+                    list[n++] = {true, PssrLive::FgBackend::MakoGame};
+                    list[n++] = {true, PssrLive::FgBackend::MakoDynamic};
+                }
+                if (mako_host) list[n++] = {true, PssrLive::FgBackend::MakoProgram};
+                if (lsfg_ok) list[n++] = {true, PssrLive::FgBackend::Lsfg};
+                int cur = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (list[i].fg == cur_on && (!cur_on || list[i].backend == cur_be)) {
+                        cur = i;
+                        break;
+                    }
+                }
+                const auto picked = list[(cur + (step < 0 ? n - 1 : 1)) % n];
+                const uint32_t def_h = FgQuality::Valid(out_h, 1440u) ? 1440u : FgQuality::Full(out_h);
+                const uint32_t want_h = picked.fg ? (cur_h != 0 ? cur_h : def_h) : 0u;
+                if (RequestLiveFrameGenChoice(picked.fg, static_cast<uint8_t>(picked.backend), want_h)) g_pending_framegen = -1;
+            } else if (cur_on) {
+                const auto opts = FgQuality::Allowed(out_h);
+                if (opts.count > 1) {
+                    const uint32_t want_h = cur_h == opts.lines[0] ? opts.lines[1] : opts.lines[0];
+                    if (RequestLiveFrameGenChoice(true, static_cast<uint8_t>(cur_be), want_h)) g_pending_framegen = -1;
+                }
+            }
         }
         g_revision.fetch_add(1, std::memory_order_acq_rel);
         return;
@@ -1038,21 +1079,31 @@ void DrawGameMenu(vk::Extent2D extent) {
             }
             const bool live_fg = LiveFrameGenSession();
             const auto fg_lines = live_fg ? FgLiveQualityLines() : 0u;
-            const auto pending_fg = live_fg ? (fg_lines ? FrameGenMode::Fsr3 : FrameGenMode::Off) :
-                                    g_pending_framegen >= 0 ? static_cast<FrameGenMode>(g_pending_framegen) : FrameGen();
+            const auto fg_out_h = live_fg ? FgLiveOutputHeight() : 0u;
             const bool can_change_fg = live_fg && LiveFrameGenAvailable();
-            std::string fg_name = FrameGenName(pending_fg);
-            if (fg_lines) {
-                char quality[64];
-                std::snprintf(quality, sizeof(quality), "  %up%s", fg_lines,
-                              fg_lines == FgLiveOutputHeight() ? " (full output)" : "");
-                fg_name += quality;
+            if (live_fg) {
+                const auto cur_be = static_cast<PssrLive::FgBackend>(FgLiveBackend());
+                const std::string be_name = fg_lines != 0 ? PssrLive::FgBackendName(cur_be) : "Off";
+                const std::string fg = !FrameGenOutputSupported() ? "Unavailable at this output"
+                    : std::string(can_change_fg ? "< " : "") + be_name + (can_change_fg ? " >" : " (wait)");
+                row(UpItemFrameGen, "Frame generation (live)", fg.c_str());
+                std::string fgr = "Off";
+                if (fg_lines != 0) {
+                    char buf[64];
+                    const uint32_t w = FgQuality::Width(fg_out_h * 16u / 9u, fg_out_h, fg_lines);
+                    std::snprintf(buf, sizeof(buf), "%u x %u%s", w, fg_lines,
+                                  fg_lines == FgQuality::Full(fg_out_h) ? " (full output)" : "");
+                    fgr = std::string(can_change_fg ? "< " : "") + buf + (can_change_fg ? " >" : "");
+                }
+                row(UpItemFrameGenRes, can_change_fg && fg_lines != 0 ? "FG resolution (live)" : "FG resolution", fgr.c_str());
+                row(UpItemBack, "Back", nullptr);
+            } else {
+                const auto pending_fg = g_pending_framegen >= 0 ? static_cast<FrameGenMode>(g_pending_framegen) : FrameGen();
+                const std::string fg = !FrameGenOutputSupported() ? "Unavailable at this output"
+                    : std::string("< ") + FrameGenName(pending_fg) + " >" + (g_pending_framegen >= 0 ? " (restart)" : "");
+                row(UpItemFrameGen, "Frame generation", fg.c_str());
+                row(UpItemFrameGenRes, "Back", nullptr);
             }
-            const std::string fg = !FrameGenOutputSupported() ? "Unavailable at this output" : live_fg
-                ? std::string(can_change_fg ? "< " : "") + fg_name + (can_change_fg ? " >" : " (wait)")
-                : std::string("< ") + FrameGenName(pending_fg) + " >" + (g_pending_framegen >= 0 ? " (restart)" : "");
-            row(UpItemFrameGen, live_fg ? "Frame generation (live)" : "Frame generation", fg.c_str());
-            row(UpItemFrameGenRes, "Back", nullptr);
             ImGui::Separator();
             ImGui::PushFont(nullptr, 16.0f * scale);
             uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
@@ -1108,6 +1159,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             if (live_render) {
                 std::string list;
                 for (const auto p: LiveRenderPresets()) list+=(list.empty()?"":", ")+std::string(PresetName(p));
+                if (LiveRenderNextHeight(1) != 0) list = LiveRenderHeights();
                 ImGui::TextWrapped("Available this session — %s. Resizing can pause the game for several seconds.", list.c_str());
                 if (live_fg) ImGui::TextWrapped("Frame generation pauses during changes and resumes when Helix is ready. Game reconstruction leaves it off.");
                 else if (!live) ImGui::TextWrapped("Upscaler and frame generation changes apply after restart.");

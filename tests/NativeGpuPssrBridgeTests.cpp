@@ -5,6 +5,7 @@
 #include "loader/gtaPssr.h"
 #include "graphics/native_gpu/upscaler/frameGenGuard.h"
 #include "graphics/native_gpu/upscaler/hlxLayout.h"
+#include "graphics/native_gpu/upscaler/baseLive.h"
 #include "graphics/native_gpu/upscaler/pssrBridge.h"
 
 #include <cstdio>
@@ -194,6 +195,58 @@ void TestCapturedViews() {
 	Check(!base().LinearReady(), "exposure aliases motion");
 }
 
+// The base-mode unlocks' contract (BaseMfsr2: Ghost of Yotei, Marvel's Wolverine), beside GTA VI's exact one.
+void TestBaseTitles() {
+	Packet p = Gta1080();
+	p.e.dispatch_id = 1;
+	p.e.context_generation = 1;
+	SetTexture(p.r.output, 3840, 2160, kRgba16f, 0x100000000ull, 27);
+	auto verdict = [&] { return Assess(true, p.r, &p.e, false, false, true, {}, true, false); };
+	auto ready   = [&] { return verdict().TemporalReady() && HlxContract(p.r, p.e, verdict(), false); };
+	Check(ready(), "a render rectangle inside larger targets, RGBA16F output");
+	SetTexture(p.r.input, 3840, 2160, kR11g11b10f, 0x200000000ull, 27);
+	SetTexture(p.r.depth, 3840, 2160, kR32f, 0x300000000ull, 24);
+	SetTexture(p.r.motion, 3840, 2160, kRg16f, 0x400000000ull, 27);
+	p.r.width = 3840, p.r.height = 2160;
+	Check(ready(), "native 4K render, no upscaling (Marvel's Wolverine Fidelity)");
+	const Packet good = p;
+	p.r.width = 3848;
+	Check(!ready(), "render larger than the context");
+	p = good, p.e.context_width = 1920, p.e.context_height = 1080;
+	Check(!ready(), "context smaller than the render");
+	p = good, p.r.output[0] = p.r.input[0], p.r.output[1] = (p.r.output[1] & ~0xffu) | (p.r.input[1] & 0xffu);
+	Check(!ready(), "output aliases the colour input");
+	p = good, p.r.output[6] |= 1u << 21u;
+	Check(!ready(), "a DCC output an image store would not keep coherent");
+	p = good, p.e.dispatch_id = 0;
+	Check(!ready(), "not one of the HLE's dispatches");
+	p = good;
+	Check(!Assess(true, p.r, &p.e, false, false, true, {}, true, true).LinearReady(), "GTA VI's contract stays exact");
+	p = good, p.r.width = 2560, p.r.height = 1440, p.e.context_width = 2560, p.e.context_height = 1440;
+	SetTexture(p.r.output, 2560, 1440, kRgba16f, 0x100000000ull, 27);
+	Check(ready(), "a 1440p output at a 1440p render (Marvel's Wolverine loading)");
+	Check(Libs::Graphics::Pssr::OutputSize(3840, 2160, 2560, 1440) == std::pair(2560u, 1440u), "an output below the context gives the size");
+	Check(Libs::Graphics::Pssr::OutputSize(3840, 2160, 3840, 2176) == std::pair(3840u, 2160u), "padding past the context does not");
+	Check(Libs::Graphics::Pssr::OutputSize(3840, 2160, 2560, 2160) == std::pair(3840u, 2160u), "another shape is no output size");
+	Check(Libs::Graphics::Pssr::OutputSize(3840, 2160, 640, 360) == std::pair(3840u, 2160u), "nor is one below the smallest context");
+	OutputSettle s;
+	Check(s.Settled(3840, 2160, 3840, 2160), "the helper's own size");
+	for (uint32_t i = 1; i < OutputSettle::kFrames; ++i) Check(!s.Settled(2560, 1440, 3840, 2160), "a passing size keeps the helper");
+	Check(s.Settled(3840, 2160, 3840, 2160), "back to the helper's size");
+	for (uint32_t i = 1; i < OutputSettle::kFrames; ++i) Check(!s.Settled(2560, 1440, 3840, 2160), "counted from the start again");
+	Check(s.Settled(2560, 1440, 3840, 2160), "a size that lasts is followed");
+	Check(s.Settled(3840, 2160, 2560, 1440), "a larger size is followed at once");
+}
+
+void TestBaseLive() {
+	using namespace NativeUpscaler::BaseLive;
+	Check(LevelOf(1440) == 10 && LevelOf(1296) == 12 && LevelOf(1080) == 15 && LevelOf(1000) == -1, "heights as levels");
+	Check(Next(1440, 1440, 1) == 1080 && Next(1080, 1440, -1) == 1440 && Next(1296, 1440, 1) == 1440, "three sizes in a ring");
+	Check(Next(1440, 1656, 1) == 1656 && Next(1656, 1656, 1) == 1080, "a larger launch size stays a choice");
+	Check(Next(1296, 1440, -1, kWolverineLowest) == 1152 && Next(1440, 1440, 1, kWolverineLowest) == 1152, "Wolverine's lowest step");
+	Check(Performance(1440) == 960 && Performance(1080) == 720, "Performance keeps the ratio");
+}
+
 void TestReference() {
 	const Packet p = Gta1080();
 	const Verdict v = AssessGpu(p);
@@ -366,6 +419,10 @@ void TestHlxContract() {
 	Check(!views(), "motion swizzle");
 	const T::History h {1, 4, 1920, 1080, 2.0}, next {2, 4, 1920, 1080, 2.033};
 	Check(T::History{}.Reset(h, false) && !h.Reset(next, false) && h.Reset(next, true), "start, track and explicit reset");
+	const T::History resized {2, 4, 1792, 1008, 2.033}, skipped {3, 4, 1792, 1008, 2.033};
+	Check(h.Reset(resized, false), "a new render size starts again");
+	Check(!h.Reset(resized, false, true), "but not for an upscaler that follows it");
+	Check(h.Reset(resized, true, true) && h.Reset(skipped, false, true), "which still resets for the caller and a gap");
 	Check(h.Reset({3,4,1920,1080,2.033}, false) && h.Reset({2,5,1920,1080,2.033}, false), "gap or new owner");
 	Check(h.Reset({2,4,2560,1440,2.033}, false) && h.Reset({2,4,1920,1080,2.5}, false), "resize or pause");
 	Check(std::fabs(h.FrameMs(next.time) - 33.0) < .001, "elapsed milliseconds");
@@ -513,6 +570,8 @@ void TestPssrGuideFusion() {
 int main() {
 	TestExposureLayout();
 	TestCapturedViews();
+	TestBaseTitles();
+	TestBaseLive();
 	TestReference();
 	TestLinearRefusals();
 	TestTemporalReport();

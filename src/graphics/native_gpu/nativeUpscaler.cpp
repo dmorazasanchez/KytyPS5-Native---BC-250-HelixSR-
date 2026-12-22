@@ -1,3 +1,6 @@
+#include "graphics/native_gpu/upscaler/baseLive.h"
+#include "loader/renderResolution.h"
+#include "loader/renderStepTable.h"
 #include "graphics/native_gpu/upscaler/pssrLive.h"
 #include "graphics/native_gpu/upscaler/pssrGo.h"
 #include "common/quietPlay.h"
@@ -81,6 +84,12 @@
 extern char** environ;
 
 namespace NativeUpscaler {
+// Live changes on the base-console PSSR titles (defined with LiveUpscalerTarget).
+bool StepsTitle();
+bool BaseLiveSession();
+bool BaseLiveResolution();
+extern std::atomic<uint32_t> g_base_launch_h;
+
 namespace {
 using Libs::Graphics::ShaderTextureResource;
 namespace Prospero = Libs::Graphics::Prospero;
@@ -511,14 +520,24 @@ bool PssrExposure() {
 		const auto* opt = std::getenv("KYTY_PSSR_EXPOSURE");
 		return opt && std::strcmp(opt, "khl2") == 0;
 	}();
-	return requested && Loader::GtaPssr::Enabled();
+	return requested && Loader::GtaPssr::IsGta();
 }
 bool PssrAutoExposureFallback() {
 	static const bool requested = [] {
 		const auto* opt = std::getenv("KYTY_PSSR_AUTO_EXPOSURE");
 		return opt && std::strcmp(opt, "1") == 0;
 	}();
-	return requested && Loader::GtaPssr::Enabled() && !PssrExposure();
+	return requested && Loader::GtaPssr::IsGta() && !PssrExposure();
+}
+// The base titles' exposure texture does not reach the helper: without a word the upscaler takes 1.0, while Marvel's
+// Wolverine's is 270-1090 (a scene it then sees as nearly black; reported as oversharpened, 2026-12-22). The upscaler
+// measures the exposure itself instead. KYTY_PSSR_AUTO_EXPOSURE=0: as before.
+bool BaseAutoExposure() {
+	static const bool on = [] {
+		const auto* opt = std::getenv("KYTY_PSSR_AUTO_EXPOSURE");
+		return !opt || std::strcmp(opt, "0") != 0;
+	}();
+	return on;
 }
 // Depth-gated Stage 0 checkerboard silhouette repair (targets GTA VI seq=8829 960x1080 sun-shadow dropout).
 // Enabled by default on GTA VI PSSR; opt-out with KYTY_PSSR_CB_SIL=0 for A/B comparison.
@@ -527,7 +546,7 @@ bool PssrCbSilWanted() {
 		const auto* opt = std::getenv("KYTY_PSSR_CB_SIL");
 		return !opt || std::strcmp(opt, "0") != 0;
 	}();
-	return requested && Loader::GtaPssr::Enabled();
+	return requested && Loader::GtaPssr::IsGta();
 }
 // Reversible exposed perceptual Reinhard+sqrt bridge for KHL1 PSSR->DLSS (IsHDR=0, using GTA VI's 1x1 exposure T#).
 // Enabled by default on KHL1 PSSR->DLSS when explicit KHL2 exposure and AutoExposure override are absent; opt-out with =0.
@@ -536,7 +555,7 @@ bool PssrTonemapBridgeWanted() {
 		const auto* opt = std::getenv("KYTY_PSSR_TONEMAP_BRIDGE");
 		return (!opt || std::strcmp(opt, "0") != 0) && !std::getenv("KYTY_NATIVE_UPSCALER_HLX_FLAGS");
 	}();
-	return requested && Loader::GtaPssr::Enabled() && !PssrExposure() && !PssrAutoExposureFallback();
+	return requested && Loader::GtaPssr::IsGta() && !PssrExposure() && !PssrAutoExposureFallback();
 }
 std::array<std::atomic<bool>, kSlots> g_pssr_slot_tm {};
 bool PssrVerify() { return Loader::GtaPssr::Live(); }
@@ -1386,8 +1405,8 @@ bool InitDevice(const Snapshot& s) {
 	};
 	g_fit_out_extent.store(false); // (set below only when this layout's output took the target's extent)
 	for (unsigned i = 0; i < kResCount; i++) {
-		// A TAA title supplies no reactive / composition masks: HLX gets its own, cleared every frame (clear1.s).
-		const bool mask = GetMode() == Mode::Hlx && Prof().taa && (i == kReactive || i == kComposition) && !s.res[i].present;
+		// A TAA or PSSR title supplies no reactive / composition masks: HLX gets its own 1x1 cleared masks.
+		const bool mask = GetMode() == Mode::Hlx && (Prof().taa || s.stage == kPssrStage) && (i == kReactive || i == kComposition) && !s.res[i].present;
 		if (i == kExposure || (!mask && (!s.res[i].present || (s.stage != kPssrStage && !Plain2D(s.res[i].t)))) ||
 		    (GetMode() == Mode::Hlx && (i == kDilatedMotion || i == kDilatedDepth))) {
 			continue;
@@ -1424,8 +1443,36 @@ bool InitDevice(const Snapshot& s) {
 		}
 		const uint32_t base_w = r.w, base_h = r.h; // (before a preset or the output setting sizes it)
 		if (s.stage == kPssrStage) {
-			r.w = i == kOutput ? out_w : s.Field<uint32_t>(0x6f8);
-			r.h = i == kOutput ? out_h : s.Field<uint32_t>(0x6fc);
+			if (i == kOutput) {
+				r.w = out_w;
+				r.h = out_h;
+			} else if (Loader::GtaPssr::Enabled() && !Loader::GtaPssr::IsGta()) {
+				// Non-GTA BasePssr titles (Ghost of Yotei, Marvel's Wolverine) use dynamic resolution:
+				// when a fixed render preset is locked, size HLX input regions to the active preset extent
+				// (saves 21-55 MiB GTT on 16 GiB BC-250); under dynamic resolution, size to the allocated RT extent.
+				const uint32_t rw = s.Field<uint32_t>(0x6f8), rh = s.Field<uint32_t>(0x6fc);
+				if (Prof().drs && g_level.load() >= 0) {
+					r.w = std::min(out_w, rw);
+					r.h = std::min(out_h, rh);
+				} else {
+					r.w = std::min(out_w, std::max(rw, s.res[kColor].t.Width5() + 1u));
+					r.h = std::min(out_h, std::max(rh, s.res[kColor].t.Height5() + 1u));
+					// Marvel's Wolverine's own resolution goes up to 3328x1872 at 4K: that size at once, not a helper
+					// restart at each step on the way (the same memory in the end). A render preset keeps to its own size.
+					static const bool wolverine = [] {
+						std::string id;
+						const char* plan = std::getenv("KYTY_RENDER_PRESET_PATCH");
+						return (plan == nullptr || plan[0] == 0) && g_level.load() < 0 && Loader::SystemContentParamSfoGetString("TITLE_ID", &id) && id == "PPSA03671";
+					}();
+					if (wolverine && out_w == 3840 && out_h == 2160) {
+						r.w = std::max(r.w, 3328u);
+						r.h = std::max(r.h, 1872u);
+					}
+				}
+			} else {
+				r.w = s.Field<uint32_t>(0x6f8);
+				r.h = s.Field<uint32_t>(0x6fc);
+			}
 		}
 		if (fixed && i != kOutput && s.stage != kPssrStage) {
 			r.w = level.first;
@@ -2076,7 +2123,13 @@ bool LiveFrameGenOptIn() {
 	if (Loader::GtaPssr::Live()) return true;
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_FRAMEGEN_LIVE");
-		return v != nullptr && std::strcmp(v, "1") == 0 && VerifiedGtaGuideTitle();
+		if (v == nullptr || std::strcmp(v, "1") != 0) return false;
+		if (VerifiedGtaGuideTitle() || Loader::GtaPssr::Enabled()) return true;
+		std::string id;
+		if (Loader::SystemContentParamSfoGetString("TITLE_ID", &id)) {
+			return id == "PPSA26344" || id == "PPSA03671";
+		}
+		return false;
 	}();
 	return on;
 }
@@ -2193,6 +2246,38 @@ long FgGpuMiB() {
 bool GpuRoomFor(const MemState& m, long need_mib) {
 	return m.gpu < 0 || m.gpu_limit <= 0 || m.gpu + need_mib <= m.gpu_limit - 256;
 }
+// GTA VI runs with ~2.5 GiB free GTT on its 12.8 GiB arena and uses PssrLive's strict MemAvailable/GTT margins.
+// Non-GTA live-FG titles (Ghost of Yotei, Marvel's Wolverine) hold up to ~13.6 GiB of 14.3 GiB GTT on a 16 GiB
+// BC-250 and rely on Linux swapping background desktop processes (headroom = available + swappable).
+bool IsGtaLiveMemoryGuard() {
+	return VerifiedGtaGuideTitle() || (Loader::GtaPssr::Enabled() && Loader::GtaPssr::IsGta());
+}
+bool FgLiveStartSafe(const MemState& ms, long need_mib, long credit_mib = 0) {
+	if (IsGtaLiveMemoryGuard()) {
+		const long avail = ms.available < 0 ? ms.available : ms.available + credit_mib;
+		const long gtt   = ms.gpu < 0 ? ms.gpu : std::max(0L, ms.gpu - credit_mib);
+		return PssrLive::FgStartSafe(avail, gtt, ms.gpu_limit, ms.stall, need_mib);
+	}
+	static const bool guard = [] {
+		const char* v = std::getenv("KYTY_FRAMEGEN_MEMORY_GUARD");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (!guard) return true;
+	if (ms.headroom >= 0 && ms.headroom + credit_mib < 80) return false;
+	if (ms.gpu >= 0 && ms.gpu_limit > 0) {
+		const long gtt = std::max(0L, ms.gpu - credit_mib);
+		const long gtt_need = std::min(need_mib, 96L);
+		if (gtt + gtt_need > ms.gpu_limit - 48) return false;
+	}
+	if (ms.stall >= kFgStallPause) return false;
+	return true;
+}
+bool FgLiveKeepSafe(const MemState& ms) {
+	if (IsGtaLiveMemoryGuard()) return PssrLive::FgKeepSafe(ms.available, ms.gpu, ms.gpu_limit);
+	if (ms.headroom >= 0 && ms.headroom < kFgPauseMiB) return false;
+	if (ms.gpu >= 0 && ms.gpu_limit > 0 && ms.gpu > ms.gpu_limit - 48) return false;
+	return true;
+}
 void SetFgStatus(const std::string& s) {
 	std::lock_guard lock(g_fg_status_mutex);
 	g_fg_status = s;
@@ -2260,9 +2345,9 @@ bool FgInit(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h
 	if (managed) {
 		const long need = FgNeedMiBFor(fg_lines, {rw, rh});
 		if (!plan.Ok() || !FgQuality::MatchesSource(out_w, out_h, fg_lines) ||
-		    !PssrLive::FgStartSafe(before.available, before.gpu, before.gpu_limit, before.stall, need)) {
-			std::fprintf(stderr, "[FG] refused guides output=%ux%u source=%ux%u lines=%u render=%ux%u need=%ld MiB available=%ld GTT=%ld/%ld\n",
-			             out.first, out.second, out_w, out_h, fg_lines, rw, rh, need, before.available, before.gpu, before.gpu_limit);
+		    !FgLiveStartSafe(before, need)) {
+			std::fprintf(stderr, "[FG] refused guides output=%ux%u source=%ux%u lines=%u render=%ux%u need=%ld MiB available=%ld headroom=%ld GTT=%ld/%ld\n",
+			             out.first, out.second, out_w, out_h, fg_lines, rw, rh, need, before.available, before.headroom, before.gpu, before.gpu_limit);
 			return false;
 		}
 		g_fg.cap_w = plan.guide_w;
@@ -2323,13 +2408,22 @@ bool FgReady(const Snapshot& s) {
 
 	if (st == 0 && FgGuidesWanted()) {
 		g_fg.state.store(1, std::memory_order_release);
-		const uint32_t out_w = Prof().taa_hl_hash != 0 ? std::max(3840u, s.Field<uint32_t>(0x700)) : s.Field<uint32_t>(0x700);
-		const uint32_t out_h = Prof().taa_hl_hash != 0 ? std::max(2160u, s.Field<uint32_t>(0x704)) : s.Field<uint32_t>(0x704);
+		uint32_t       out_w = Prof().taa_hl_hash != 0 ? std::max(3840u, s.Field<uint32_t>(0x700)) : s.Field<uint32_t>(0x700);
+		uint32_t       out_h = Prof().taa_hl_hash != 0 ? std::max(2160u, s.Field<uint32_t>(0x704)) : s.Field<uint32_t>(0x704);
 		uint32_t       w = out_w, h = out_h;
 		if ((s.stage == kPssrStage || (GtaFgQuality() && !Calibrating())) && s.Field<uint32_t>(0x6f8) != 0 && s.Field<uint32_t>(0x6fc) != 0) {
 			// Size guide planes from the actual packet's render size (never stale g_level during live resize).
 			w = s.Field<uint32_t>(0x6f8);
 			h = s.Field<uint32_t>(0x6fc);
+			// A base title starts small (Marvel's Wolverine loads at 1664x936 -> 2560x1440) and grows: the planes are made
+			// once, for what the running helper takes. Sized by a loading frame, every later frame would be too large.
+			if (s.stage == kPssrStage && Loader::GtaPssr::Enabled() && !Loader::GtaPssr::IsGta() &&
+			    g_dev.state.load(std::memory_order_acquire) == 2) {
+				const auto &in = g_dev.region[kColor], &to = g_dev.region[kOutput];
+				if (in.w >= w && in.h >= h) w = in.w, h = in.h;
+				if (BaseLiveResolution()) h = std::max(h, BaseLive::kHeights.back()), w = std::max(w, h * 16u / 9u);
+				if (to.w >= out_w && to.h >= out_h) out_w = to.w, out_h = to.h;
+			}
 		} else {
 			const auto level = LevelSize(g_level.load()); // (presets apply to 4K output only: see ApplyLevel)
 			if (w == 3840 && h == 2160 && level.first != 0) {
@@ -2501,10 +2595,13 @@ bool FgEmit(Snapshot& s, uint32_t slot, unsigned& table, bool compute_ring, std:
 	if (compute_ring) g_fg_compute_emits.store(true, std::memory_order_relaxed); // (no live retire: not drained by gfx flips)
 	const auto& d = s.res[kDepth];
 	const auto& m = s.res[kMotion];
-	// (a statically discovered TAA: any plain 2D formats, fg_guides.s reads them through image_load)
-	const bool formats_ok = Prof().taa_calibrate || (static_cast<uint32_t>(d.t.Format()) == 22u &&
+	// (a statically discovered TAA or PSSR packet: fg_guides.s reads depth/motion through image_load)
+	const bool pssr_inputs = s.stage == kPssrStage &&
+	                         Temporal::SingleView(d.t, s.dims[kDepth][0], s.dims[kDepth][1]) &&
+	                         Temporal::SingleView(m.t, s.dims[kMotion][0], s.dims[kMotion][1]);
+	const bool formats_ok = Prof().taa_calibrate || pssr_inputs || (static_cast<uint32_t>(d.t.Format()) == 22u &&
 	                         (static_cast<uint32_t>(m.t.Format()) == 29u || (Prof().taa_raster && static_cast<uint32_t>(m.t.Format()) == 71u)));
-	if (!d.present || !m.present || !Plain2D(d.t) || !Plain2D(m.t) || !formats_ok) {
+	if (!d.present || !m.present || (!pssr_inputs && (!Plain2D(d.t) || !Plain2D(m.t))) || !formats_ok) {
 		static std::atomic<unsigned> told {0};
 		if (told.fetch_add(1) < 3) {
 			LogJson("{\"event\":\"framegen_guides\",\"skipped\":\"inputs\",\"depth_present\":%d,\"motion_present\":%d,\"depth_plain\":%d,"
@@ -4022,7 +4119,8 @@ void LoadSettings() {
 			        "\"effect\":\"composite route off, title TAA\"}", preset, g_level.load());
 		}
 	}
-	if (!Prof().drs && !Prof().taa_startup_presets) { // otherwise the title keeps its own dynamic resolution
+	g_base_launch_h = LevelSize(g_level.load()).second;
+	if (!Prof().drs && !Prof().taa_startup_presets && !StepsTitle()) { // otherwise the title keeps its own dynamic resolution
 		if (g_level.load() >= 0 || g_preset.load() != static_cast<int>(Preset::Dynamic)) {
 			LogJson("{\"event\":\"settings\",\"preset_ignored\":\"%s\",\"why\":\"render-resolution controller not mapped for this executable\"}",
 			        PresetName(static_cast<Preset>(g_preset.load())));
@@ -4117,7 +4215,52 @@ const char* UpscalerName(UpscalerKind u) {
 bool UpscalerAvailable(UpscalerKind u) {
 	return u != UpscalerKind::HlxFull || !HlxFullMissing();
 }
+// ---- Live changes on the base-console PSSR titles (session only) ----
+// The upscaler: the running helper serves one network, so it is retired and the next PSSR packet starts the other one; the
+// plain stand-in covers the seconds between. The resolution: the title's own controller, pinned to another step (Ghost
+// of Yotei: ApplyLevel; Marvel's Wolverine: RenderStepTable, the game's own fixed path).
+std::atomic<int>      g_base_next {-1};     // UpscalerKind to start once the running helper is gone
+std::atomic<int>      g_base_back {-1};     // the one to return to if that start fails
+std::atomic<uint32_t> g_base_want_h {0};    // a requested render height the packets have not shown yet
+std::atomic<double>   g_base_want_until {0};
+std::atomic<uint32_t> g_base_launch_h {0};  // the height the session started at
+bool StepsTitle() { // (status 1: the game's own resolution table, or that table with a ceiling; not a one-size preset patch)
+	return Loader::GtaPssr::Enabled() && !Loader::GtaPssr::IsGta() && Loader::RenderStepTable::State().status == 1;
+}
+bool BaseLiveSession() {
+	return Loader::GtaPssr::Enabled() && !Loader::GtaPssr::IsGta() && LiveFrameGenOptIn() && GetMode() == Mode::Hlx;
+}
+bool BaseLiveResolution() { // (not in Wolverine's Performance mode: its smallest step is already the size for every choice)
+	return BaseLiveSession() && (Prof().drs || (StepsTitle() && Loader::RenderStepTable::State().sel != 1)) && g_level.load() >= 0;
+}
+// Each PSSR packet: Wolverine's step for the chosen level, by its graphics mode.
+void ApplySteps() {
+	static bool known = false;
+	static int  sent  = -1;
+	if (!StepsTitle()) return;
+	if (!known && g_level.load() < 0) { // the launcher's preset: the settings were read before the title was known
+		static constexpr const char* kKeys[] = {"dynamic", "dlaa", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"};
+		const char* key = std::getenv("KYTY_UPSCALE_PRESET");
+		for (int p = 1; key != nullptr && p < static_cast<int>(std::size(kKeys)); p++) {
+			if (std::strcmp(key, kKeys[p]) != 0) continue;
+			g_level.store(PresetLevel(static_cast<Preset>(p)));
+			g_preset.store(p);
+			g_base_launch_h.store(LevelSize(g_level.load()).second);
+		}
+	}
+	known = true;
+	const uint32_t h    = LevelSize(g_level.load(std::memory_order_relaxed)).second;
+	const int      want = static_cast<int>(h != 0 && Loader::RenderStepTable::State().sel == 1 ? BaseLive::Performance(h) : h);
+	if (want == sent || (sent < 0 && want == 0)) {
+		if (want != 0) Loader::RenderStepTable::Refresh();
+		return;
+	}
+	sent = want;
+	using Kind = ::RenderResolution::Kind;
+	Loader::RenderStepTable::Request(static_cast<int>(want != 0 ? Kind::Fixed : Kind::Game), want);
+}
 bool LiveUpscalerTarget(UpscalerKind u) {
+	if (BaseLiveSession()) return u == UpscalerKind::Hlx || u == UpscalerKind::HlxDlss; // (PSSR needs one of the two)
 	return u != UpscalerKind::HlxFull;
 }
 namespace {
@@ -4134,6 +4277,17 @@ int PresetTargetHeight(UpscalerKind u, int output_h) {
 // Ultra Quality 7 (2944x1656, 1.30x), Quality 10 (2560x1440, 1.5x), Balanced 12 (2304x1296, 1.67x), Performance
 // 15 (1920x1080, 2.0x), Ultra Performance 20 (1280x720, 3.0x). At 1440p: 10, 15, 17 (1664x936), 18, 20, 23.
 int PresetLevelFor(Preset p, int target_h) {
+	if (StepsTitle()) { // Wolverine's own steps
+		switch (p) {
+			case Preset::Dlaa: return BaseLive::LevelOf(1872);
+			case Preset::UltraQuality: return BaseLive::LevelOf(1584);
+			case Preset::Quality: return BaseLive::LevelOf(1440);
+			case Preset::Balanced: return BaseLive::LevelOf(1296);
+			case Preset::Performance:
+			case Preset::UltraPerformance: return BaseLive::LevelOf(BaseLive::kWolverineLowest);
+			default: return -1;
+		}
+	}
 	if (!Prof().drs && !Prof().taa_startup_presets) return -1;
 	// Static upstream patches use 2160, but our generated plans can use a smaller
 	// output reference. Keep the actual plan's reference when calculating its level.
@@ -4268,7 +4422,7 @@ void EnsureTaaSettings() {
 	std::call_once(once, [] { LoadSettings(); });
 }
 bool TitleSupported() {
-	if (Prof().taa) {
+	if (Prof().taa || PssrSession()) {
 		EnsureTaaSettings();
 		return true;
 	}
@@ -4668,6 +4822,17 @@ std::string Status() {
 	if (!TitleSupported()) {
 		if (!Prof().why.empty()) return "Not available for this game: " + Prof().why;
 		return "Not available for this game: no verified upscaler contract for this executable.";
+	}
+	if (BaseLiveSession()) { // PssrPacket verifies each packet itself: no title TAA to check first
+		{
+			std::lock_guard lock(g_up_note_mutex);
+			if (!g_up_note.empty()) return g_up_note;
+		}
+		const std::string name = UpscalerName(static_cast<UpscalerKind>(g_base_next.load() >= 0 ? g_base_next.load() : g_upscaler.load()));
+		if (g_dev.state.load() != 2 || g_hlx_retire.load()) return "Starting " + name + " (a few seconds)...";
+		char ms[32] {};
+		if (const float t = g_last_hlx_ms.load(); t > 0) std::snprintf(ms, sizeof(ms), ", %.1f ms", double(t));
+		return name + " on the game's PSSR inputs" + ms + ".";
 	}
 	if (!RuntimeVerified()) {
 		char line[256];
@@ -7020,7 +7185,9 @@ PssrBridge::Mode PssrMode() {
 bool PssrSession() {
 	// Exclusivity is decided before any TAA work can be armed. This flag
 	// never enables Trinity or changes a title preset.
-	return PssrMode() == PssrBridge::Mode::HlxHdr && (Loader::SystemContentIsTrinityMode() || Loader::GtaPssr::Enabled()) &&
+	if (PssrMode() != PssrBridge::Mode::HlxHdr) return false;
+	if (Loader::GtaPssr::Enabled() && !Loader::GtaPssr::IsGta()) return true; // BasePssr unlock (Yotei, Wolverine)
+	return (Loader::SystemContentIsTrinityMode() || Loader::GtaPssr::Enabled()) &&
 	       VerifiedGtaGuideTitle() && GtaProfileBuild() != nullptr &&
 	       (Loader::GtaPssr::g_build == nullptr || Loader::GtaPssr::g_build == GtaProfileBuild()); // installed on this one
 }
@@ -7033,6 +7200,7 @@ struct PssrState {
 	float                   projection[16] {};
 	Temporal::History       history;
 	uint32_t                context_generation = 0;
+	PssrBridge::OutputSettle output;            // when the helper follows a new output size
 	uint64_t                seen = 0, linear = 0, refused = 0, table = 0;
 	uint32_t                w = 0, h = 0;       // the render size the jitter evidence is for
 	LiveGuard::JitterRange  jitter;             // the packets' jitter: range (pixels, per pssr.h)
@@ -7047,34 +7215,67 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	const int fg_mode = g_framegen.load();
 	const bool fg_ok  = fg_mode == static_cast<int>(FrameGenMode::Off) || (PssrFrameGen() && PssrRouteFg(FrameGenMode(fg_mode)));
 	if (GetMode() != Mode::Hlx || !fg_ok || g_output_h.load() != 0) return "settings";
+	if (Loader::GtaPssr::Enabled() && !Loader::GtaPssr::IsGta() && !g_hlx_retire.load()) {
+		const int st = g_dev.state.load();
+		if (const int next = g_base_next.load(); next >= 0 && st == 0) { // the old helper is gone: no frame of its own is left
+			g_base_back.store(g_upscaler.load());
+			g_upscaler.store(next);
+			g_base_next.store(-1);
+			g_hlx_reset.store(true);
+			LogJson("{\"event\":\"live_upscaler\",\"phase\":\"start\",\"to\":\"%s\"}", UpscalerName(static_cast<UpscalerKind>(next)));
+		} else if (const int back = g_base_back.load(); back >= 0 && st == 2 && g_hlx_backend.load() >= 0) {
+			g_base_back.store(-1); // its first frame came back
+		} else if (back >= 0 && (st == -1 || (st == 0 && !g_hlx_healthy.load()))) {
+			g_base_back.store(-1);
+			g_upscaler.store(back);
+			g_hlx_healthy.store(true);
+			int failed = -1;
+			g_dev.state.compare_exchange_strong(failed, 0);
+			std::lock_guard lock(g_up_note_mutex);
+			g_up_note = "The other upscaler did not start: back to the one before.";
+		}
+	}
 	if (!g_hlx_healthy.load() || g_hlx_retire.load() || g_dev.state.load() < 0) return "unavailable";
+	const bool base_non_gta = Loader::GtaPssr::Enabled() && !Loader::GtaPssr::IsGta();
 	if (g_dev.state.load() == 0) {
 		const auto mem = ReadMemState(true);
-		const long need = HlxNeedMiB(0) + 256;
-		if (mem.gpu < 0 || mem.gpu_limit <= 0 || mem.available < need || !GpuRoomFor(mem, need)) return "memory";
+		if (base_non_gta) {
+			static const bool refuse = [] {
+				const char* v = std::getenv("KYTY_HLX_MEMORY_GUARD");
+				return v != nullptr && v[0] == '1';
+			}();
+			if (mem.gpu >= 0 && mem.gpu_limit > 0 && mem.gpu + 320 > mem.gpu_limit - 128) return "memory";
+			if (refuse && mem.headroom >= 0 && mem.headroom < HlxNeedMiB(0)) return "memory";
+		} else {
+			const long need = HlxNeedMiB(0) + 256;
+			if (mem.gpu < 0 || mem.gpu_limit <= 0 || mem.available < need || !GpuRoomFor(mem, need)) return "memory";
+		}
 	}
 	auto s = std::make_shared<Snapshot>();
 	s->id = id;
 	s->source_id = e.dispatch_id ? e.dispatch_id : seq;
 	s->packet = packet;
 	s->stage = kPssrStage;
+	const bool exposure_null = PssrBridge::Tex(r.exposure).IsNull();
 	s->pssr_cb_sil = PssrCbSilWanted();
-	s->pssr_tonemap = PssrTonemapBridgeWanted();
-	s->pssr_flags = PssrBridge::HlxFlags(r, PssrAutoExposureFallback(), s->pssr_tonemap);
+	s->pssr_tonemap = !exposure_null && PssrTonemapBridgeWanted();
+	s->pssr_flags = PssrBridge::HlxFlags(r, PssrAutoExposureFallback() || (base_non_gta && BaseAutoExposure()), s->pssr_tonemap);
 	if (s->pssr_tonemap) s->pssr_exposure = PssrBridge::Tex(r.exposure);
 	g_pssr_slot_tm[id % kSlots].store(s->pssr_tonemap, std::memory_order_relaxed);
 	s->res[kColor] = {0, PssrBridge::Tex(r.input), true};
 	s->res[kDepth] = {0, PssrBridge::Tex(r.depth), true};
 	s->res[kMotion] = {0, PssrBridge::Tex(r.motion), true};
 	s->res[kOutput] = {0, PssrBridge::Tex(r.output), true};
-	if (PssrExposure()) {
+	if (PssrExposure() && !exposure_null) {
 		if (g_dev.control.size <= kControlSize || static_cast<UpscalerKind>(g_upscaler.load()) != UpscalerKind::Hlx) return "exposure_layout";
 		s->res[kExposure] = {0, PssrBridge::Tex(r.exposure), true};
 	}
 	const Temporal::History next {s->source_id, r.context, r.width, r.height, MonoSec()};
 	const bool reset = g_pssr.history.Reset(next, (r.flags & Libs::Graphics::Pssr::kReset) ||
 	                                                 e.context_generation != g_pssr.context_generation ||
-	                                                 (DiagResetId() != 0 && id == DiagResetId()));
+	                                                 (DiagResetId() != 0 && id == DiagResetId()),
+	                                           // (HelixSR's DLSS starts a new feature at every render size)
+	                                           base_non_gta && static_cast<UpscalerKind>(g_upscaler.load()) != UpscalerKind::HlxDlss);
 	SetField<float>(*s, 0x6e8, r.jitter[0]);
 	SetField<float>(*s, 0x6ec, r.jitter[1]);
 	SetField<float>(*s, 0x6f0, r.motion_scale[0]);
@@ -7089,7 +7290,7 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 	// Only the measured GTA scene handoff establishes the meaning of
 	// these two floats. Require matching jitter as well as both planes.
 	float near_plane = Prof().taa_far, far_plane = Prof().taa_near, fov = Prof().taa_fov;
-	if (Loader::GtaPssr::Enabled()) {
+	if (Loader::GtaPssr::IsGta()) {
 		const auto* p = g_pssr.projection;
 		Temporal::CameraPlanes camera;
 		s->live_camera = PssrBridge::MatchProjection(r, e, p, &camera);
@@ -7102,14 +7303,37 @@ const char* TryPssrHlx(uint64_t seq, uint64_t packet, uint64_t id, const Libs::G
 			LogJson(R"({"event":"pssr_projection","source":%u,"matched":%d,"jitter":[%.8g,%.8g],"range":[%.8g,%.8g],"fov":%.8g})",
 			        e.dispatch_id, s->live_camera, -0.5f * r.width * p[8], 0.5f * r.height * p[9], camera.near_plane, camera.far_plane, camera.fov_y);
 		}
+	} else if (base_non_gta) {
+		if ((e.present & Libs::Graphics::Pssr::kHasDepthRange) != 0 &&
+		    e.depth_range[0] > 0.0f && e.depth_range[1] > e.depth_range[0]) {
+			near_plane = e.depth_range[1]; // reversed Z: FFX/HLX expects far in near_plane, near in far_plane
+			far_plane  = e.depth_range[0];
+		} else {
+			if (near_plane <= 0.0f) near_plane = 10000.0f;
+			if (far_plane <= 0.0f) far_plane = 0.1f;
+		}
+		if (fov <= 0.0f) fov = 1.0f;
+		s->live_camera = true;
 	}
 	SetField<float>(*s, 0x71c, near_plane);
 	SetField<float>(*s, 0x720, far_plane);
 	SetField<float>(*s, 0x724, fov);
 	SetField<float>(*s, 0x728, 1.0f);
 	SetField<float>(*s, 0x72c, 1.0f);
+	if (base_non_gta && Prof().drs && g_level.load() >= 0 && g_dev.state.load() == 0 && seq < 4) {
+		const auto level = LevelSize(g_level.load());
+		if (level.first != 0 && (r.width != level.first || r.height != level.second)) {
+			return "preset_wait";
+		}
+	}
+	if (base_non_gta && g_dev.state.load() == 2 && g_hlx.load() >= 0 &&
+	    !g_pssr.output.Settled(e.context_width, e.context_height, g_dev.region[kOutput].w, g_dev.region[kOutput].h)) {
+		return "output_wait"; // a loading screen's smaller output: scaled plainly, the helper stays
+	}
 	if (!DeviceReady(*s)) return "starting";
-	if (g_hlx.load() < 0 || g_layout_flags.load() != s->pssr_flags || g_dev.region[kColor].w != r.width || g_dev.region[kColor].h != r.height ||
+	const bool render_fits = base_non_gta ? (r.width <= g_dev.region[kColor].w && r.height <= g_dev.region[kColor].h)
+	                                      : (g_dev.region[kColor].w == r.width && g_dev.region[kColor].h == r.height);
+	if (g_hlx.load() < 0 || g_layout_flags.load() != s->pssr_flags || !render_fits ||
 	    g_dev.region[kOutput].w != e.context_width || g_dev.region[kOutput].h != e.context_height ||
 	    g_dev.region[kReactive].w != 1 || g_dev.region[kComposition].w != 1 ||
 	    s->res[kExposure].present != bool(g_dev.region[kExposure].bytes)) {
@@ -7140,7 +7364,7 @@ void SamplePssr(Boundary* out, const Libs::Graphics::Pssr::Request& r, bool hlx)
 		WriteTableAt(table, image, plane, g_dev.control.va + base + i * 1024);
 		EmitDispatch(i < 4 ? out->before : out->inspect, kCodePack, table, plane, n, n, false);
 	};
-	sample(3, PssrBridge::Tex(r.exposure), 1);
+	if (!PssrBridge::Tex(r.exposure).IsNull()) sample(3, PssrBridge::Tex(r.exposure), 1);
 	if (!PssrSamples() && !PssrVerifying()) return;
 	// Sample the scene every 32 pixels. A corner alone misses bright content.
 	EmitLumaPlane(PssrBridge::Tex(r.input), base + 6528, g_dev.control.va + base + 8192, kLumaW, kLumaH,
@@ -7220,10 +7444,10 @@ std::string PssrDescribe(const uint32_t (&words)[8]) {
 	const auto t = PssrBridge::Tex(words);
 	if (t.IsNull()) return "null";
 	char b[192];
-	std::snprintf(b, sizeof(b), "{\"fmt\":%u,\"size\":[%u,%u],\"tile\":%u,\"type\":%u,\"levels\":[%u,%u],\"meta\":%u,\"dst\":%u}",
+	std::snprintf(b, sizeof(b), "{\"fmt\":%u,\"size\":[%u,%u],\"tile\":%u,\"type\":%u,\"levels\":[%u,%u],\"meta\":%u,\"wc\":%u,\"dst\":%u}",
 	              static_cast<unsigned>(t.Format()), t.Width5() + 1u, t.Height5() + 1u, static_cast<unsigned>(t.TileMode()),
 	              static_cast<unsigned>(t.Type()), static_cast<unsigned>(t.BaseLevel()), static_cast<unsigned>(t.LastLevel()),
-	              t.MetaCompress() ? 1u : 0u, t.DstSelXYZW());
+	              t.MetaCompress() ? 1u : 0u, t.WriteCompress() ? 1u : 0u, t.DstSelXYZW());
 	return b;
 }
 } // namespace
@@ -7294,7 +7518,8 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 	Pssr::Extension        e {};
 	bool                   has_ext = false;
 	const bool             parsed  = Pssr::ParsePacket(body, count, &r, &e, &has_ext);
-	const PssrBridge::Verdict v    = PssrBridge::Assess(parsed, r, has_ext ? &e : nullptr, compute_ring, cond_exec, barrier, {}, Loader::GtaPssr::Enabled());
+	const bool is_gta = !Loader::GtaPssr::Enabled() || Loader::GtaPssr::IsGta();
+	const PssrBridge::Verdict v    = PssrBridge::Assess(parsed, r, has_ext ? &e : nullptr, compute_ring, cond_exec, barrier, {}, Loader::GtaPssr::Enabled(), is_gta);
 	const bool temporal = mode == PssrBridge::Mode::HlxHdr;
 	std::lock_guard lock(g_pssr.m);
 	const uint64_t  seq = ++g_pssr.seen;
@@ -7322,6 +7547,15 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 		uint64_t t = 0;
 		if (temporal && PssrSession() && g_pssr.ready) {
 			EnsureTaaSettings();
+			if (!is_gta && has_ext && Prof().drs) {
+				g_last_output.store((e.context_width << 16u) | (e.context_height & 0xffffu), std::memory_order_relaxed);
+				if (g_title_state.load(std::memory_order_acquire) == 0) CheckTitle();
+				if (g_title_state.load(std::memory_order_acquire) == 1) ApplyLevel();
+			}
+			if (!is_gta) {
+				ApplySteps();
+				if (const uint32_t want = g_base_want_h.load(); want != 0 && (r.height == want || e.context_height == 1440 || MonoSec() > g_base_want_until.load())) g_base_want_h.store(0);
+			}
 			std::lock_guard g(g_mutex);
 			const uint32_t slot = (g_sequence + 1) % kSlots;
 			if (g_pssr_readers[slot] || g_pssr_spatial[slot]) {
@@ -7329,7 +7563,7 @@ bool PssrPacket(uint64_t packet, const uint32_t* body, uint32_t count, bool comp
 			} else {
 				const uint64_t id = ++g_sequence;
 				if (PssrVerify() && !NativeTick(r.height, id)) reason = "live_transition";
-				else reason = PssrBridge::HlxContract(r, e, v) ? TryPssrHlx(seq, packet, id, r, e, out) : "contract";
+				else reason = PssrBridge::HlxContract(r, e, v, is_gta) ? TryPssrHlx(seq, packet, id, r, e, out) : "contract";
 				hlx = reason == nullptr;
 				if (!hlx) {
 					t = kTables + slot * kTablesPerSlot * 64u;
@@ -7608,10 +7842,36 @@ bool LiveSessionAvailable() {
 // GTA's composite path has its own verified live backend transitions. Yotei's live DRS path
 // currently runs only with the title's own FSR3.
 bool LiveSwitchAvailable() {
+    if (BaseLiveSession()) return g_base_next.load() < 0 && g_base_want_h.load() == 0 && !g_hlx_retire.load() && g_hlx_healthy.load() &&
+                                  g_dev.state.load(std::memory_order_acquire) == 2 && g_hlx.load() >= 0 && !g_fg_switch_pending.load();
     return LiveSessionAvailable() && VerifiedGtaGuideTitle() && (kGtaAdapter.available() || GtaFixedLiveOptIn());
 }
-int LiveSwitchPending() { return LiveBackend(g_live_request.load(std::memory_order_acquire)); }
+int LiveSwitchPending() {
+    if (BaseLiveSession()) {
+        if (const int next = g_base_next.load(); next >= 0) return next;
+        return g_base_back.load() >= 0 ? g_upscaler.load() : -1;
+    }
+    return LiveBackend(g_live_request.load(std::memory_order_acquire));
+}
 bool RequestLiveUpscaler(UpscalerKind target) {
+    if (BaseLiveSession()) {
+        if (!LiveSwitchAvailable() || !LiveUpscalerTarget(target) || !UpscalerAvailable(target) || CurrentSettings().upscaler == target) return false;
+        {
+            std::lock_guard lock(g_up_note_mutex);
+            g_up_note.clear();
+        }
+        // HelixSR's DLSS holds about 100 MiB more than FSR 4 at 4K (2026-12-22): never past the GPU's window.
+        if (const MemState ms = ReadMemState(true); target == UpscalerKind::HlxDlss && ms.gpu >= 0 && ms.gpu_limit > 0 && ms.gpu + 100 > ms.gpu_limit - 64) {
+            std::lock_guard lock(g_up_note_mutex);
+            g_up_note = "Not enough GPU memory for HLX DLSS now. Turn frame generation off or lower the resolution first.";
+            return false;
+        }
+        std::lock_guard g(g_mutex);
+        g_base_next.store(static_cast<int>(target));
+        RequestHlxRetirement();
+        LogJson("{\"event\":\"live_upscaler\",\"phase\":\"retire\",\"to\":\"%s\"}", UpscalerName(target));
+        return true;
+    }
     std::lock_guard lock(g_fg_switch_mutex);
     if (g_fg_switch_pending.load()) return false;
     if (!LiveSwitchAvailable() || target<UpscalerKind::Game || target>=UpscalerKind::Count ||
@@ -7619,7 +7879,22 @@ bool RequestLiveUpscaler(UpscalerKind target) {
     uint32_t expected=kNoLiveRequest;
     return g_live_request.compare_exchange_strong(expected,EncodeLiveRequest(target),std::memory_order_acq_rel);
 }
-bool LiveRenderAvailable() { return LiveAdapter() != nullptr && LiveSessionAvailable(); }
+bool LiveRenderAvailable() {
+    if (BaseLiveSession()) return BaseLiveResolution() && g_base_want_h.load() == 0 && g_base_next.load() < 0 && !g_hlx_retire.load() &&
+                                  g_dev.state.load(std::memory_order_acquire) == 2 && !g_fg_switch_pending.load();
+    return LiveAdapter() != nullptr && LiveSessionAvailable();
+}
+uint32_t LiveRenderNextHeight(int step) {
+    return BaseLiveResolution() ? BaseLive::Next(LevelSize(g_level.load()).second, g_base_launch_h.load(), step,
+                                                    StepsTitle() ? BaseLive::kWolverineLowest : BaseLive::kHeights[0]) : 0;
+}
+std::string LiveRenderHeights() {
+    const uint32_t lowest = StepsTitle() ? BaseLive::kWolverineLowest : BaseLive::kHeights[0], launch = g_base_launch_h.load();
+    std::string out;
+    uint32_t h = lowest;
+    for (int i = 0; i < 4 && (i == 0 || h != lowest); i++, h = BaseLive::Next(h, launch, 1, lowest)) out += (i ? ", " : "") + std::to_string(h) + "p";
+    return out;
+}
 std::vector<Preset> LiveRenderPresets() {
     std::vector<Preset> out;
     const auto* a = LiveAdapter();
@@ -7633,6 +7908,20 @@ std::vector<Preset> LiveRenderPresets() {
 // The API boundary: only a listed preset height, only when nothing else is in flight. An unsupported height (GTA
 // VI's Ultra Quality, any DLAA, a test value) is refused here, before the title is touched.
 bool RequestLiveRender(uint32_t height) {
+    if (BaseLiveSession()) {
+        const int level = BaseLive::LevelOf(height);
+        if (!LiveRenderAvailable() || level < 0 || level == g_level.load()) return false;
+        g_base_want_until.store(MonoSec() + 8.0);
+        g_base_want_h.store(height);
+        int preset = static_cast<int>(Preset::Custom);
+        for (int p = 1; p < static_cast<int>(Preset::Custom); p++) {
+            if (PresetLevel(static_cast<Preset>(p)) == level) preset = p;
+        }
+        g_preset.store(preset);
+        g_level.store(level); // (a helper too small for it restarts by itself: TryPssrHlx's "layout")
+        LogJson("{\"event\":\"live_render\",\"phase\":\"requested\",\"height\":%u,\"level\":%d}", height, level);
+        return true;
+    }
     std::lock_guard lock(g_fg_switch_mutex);
     if (g_fg_switch_pending.load()) return false;
     if (!LiveRenderAvailable() || LiveSwitchPending() >= 0) return false;
@@ -7647,7 +7936,7 @@ bool RequestLiveRender(uint32_t height) {
     return g_live_request.compare_exchange_strong(expected, EncodeLiveRequest(CurrentSettings().upscaler, height),
                                                   std::memory_order_acq_rel);
 }
-uint32_t LiveRenderRequested() { return g_live_request.load(std::memory_order_acquire) >> 8u; }
+uint32_t LiveRenderRequested() { if (BaseLiveSession()) return g_base_want_h.load(); return g_live_request.load(std::memory_order_acquire) >> 8u; }
 std::pair<uint32_t, uint32_t> LiveRenderConfirmed() {
     const uint32_t v = g_live_render_confirmed.load(std::memory_order_acquire);
     return {v >> 16u, v & 0xffffu};
@@ -8339,7 +8628,7 @@ static bool TakeBoundaryLocked(const std::shared_ptr<Snapshot>& s, bool compute_
 	if (mode == Mode::Hlx) {
 		// The title's inputs straight into HLX's textures, HLX's output straight into the title's output.
 		auto synthetic_mask = [&](unsigned i) {
-			return (i == kReactive || i == kComposition) && !s->res[i].present && Prof().taa && g_dev.region[i].bytes != 0;
+			return (i == kReactive || i == kComposition) && !s->res[i].present && (Prof().taa || pssr) && g_dev.region[i].bytes != 0;
 		};
 		// KYTY_UPSCALER_FIT: a region that fails on its extent alone asks for a grow (after a few such invocations).
 		auto extent_misfit = [&](unsigned i, bool output) {
@@ -8915,10 +9204,11 @@ void SetFrameGen(FrameGenMode m) {
 	std::lock_guard lock(g_fg_mode_mutex);
 	g_fg_changes.fetch_add(1);
 	if (m != FrameGenMode::Off) g_fg_presenter_failed = false;
-	// Live FG (both GTA routes): the real MemAvailable / GTT start guard with this quality's measured-model need.
+	// Live FG: real MemAvailable / GTT start guard with this quality's measured-model need.
 	const bool     pssr_mem = GtaFgQuality() && m != FrameGenMode::Off &&
-	                          !PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, FgGpuMiB());
-	const bool     memory = (ms.headroom >= 0 && ms.headroom < kFgResumeMiB) || pssr_mem;
+	                          !FgLiveStartSafe(ms, FgGpuMiB());
+	const long     start_floor = (GtaFgQuality() && !IsGtaLiveMemoryGuard()) ? 80 : kFgResumeMiB;
+	const bool     memory = (ms.headroom >= 0 && ms.headroom < start_floor) || pssr_mem;
 	const bool     paused = m != FrameGenMode::Off && memory;
 	g_fg_paused           = paused;
 	g_framegen            = static_cast<int>(m);
@@ -8945,22 +9235,28 @@ void FgNoteExternalPresenter(uint32_t display_w, uint32_t display_h, uint64_t by
 	if (!LiveFrameGenOptIn()) return;
 	const bool guides = FgGuidesWanted();
 	const uint32_t expected = guides ? g_fg.lines.load(std::memory_order_acquire) : FgLiveLines();
-	if (expected == 0 || display_h != expected || display_w != display_h * 16u / 9u) return;
-	if (g_fg_live_lines.load(std::memory_order_acquire) == display_h) return;
+	const bool fits = expected != 0 && display_w == display_h * 16u / 9u &&
+	                  (display_h == expected || (!VerifiedGtaGuideTitle() && display_h >= 720u && display_h <= expected));
+	if (!fits) return;
+	const uint32_t report = expected;
+	if (g_fg_live_lines.load(std::memory_order_acquire) == report) return;
 	g_fg_presenter_bytes.store(bytes, std::memory_order_relaxed);
-	g_fg_live_lines.store(display_h, std::memory_order_release);
+	g_fg_live_lines.store(report, std::memory_order_release);
 	LogJson("{\"event\":\"framegen_quality\",\"side\":\"presenter_external\",\"display\":[%u,%u],\"lines\":%u,\"bytes\":%llu}",
-	        display_w, display_h, display_h, static_cast<unsigned long long>(bytes));
+	        display_w, display_h, report, static_cast<unsigned long long>(bytes));
 }
 void FgNotePresenterMemory(uint32_t display_w, uint32_t display_h, uint64_t bytes) {
 	if (!LiveFrameGenOptIn()) return;
-	if (display_w != display_h * 16u / 9u || display_h != g_fg.lines.load()) return;
+	const uint32_t expected = g_fg.lines.load(std::memory_order_acquire);
+	const bool fits = expected != 0 && display_w == display_h * 16u / 9u &&
+	                  (display_h == expected || (!VerifiedGtaGuideTitle() && display_h >= 720u && display_h <= expected));
+	if (!fits) return;
 	g_fg_presenter_bytes.store(bytes, std::memory_order_relaxed);
-	g_fg_live_lines.store(display_h, std::memory_order_release);
+	g_fg_live_lines.store(expected, std::memory_order_release);
 	const auto ms = ReadMemState(true);
 	LogJson("{\"event\":\"framegen_quality\",\"side\":\"presenter\",\"display\":[%u,%u],\"bytes\":%llu,\"native_lines\":%u,"
 	        "\"avail_mib\":%ld,\"gtt_mib\":%ld}",
-	        display_w, display_h, static_cast<unsigned long long>(bytes), g_fg.lines.load(std::memory_order_acquire), ms.available, ms.gpu);
+	        display_w, display_h, static_cast<unsigned long long>(bytes), expected, ms.available, ms.gpu);
 }
 uint32_t FgLiveOutputHeight() {
 	return LiveFrameGenOptIn() ? FgOutputExtent().second : 0u;
@@ -8993,9 +9289,11 @@ bool FgPresenterCanStart() {
 	const auto ms = ReadMemState(true);
 	long need = guides ? g_fg_presenter_need.load() : FgGpuMiB();
 	if (need < 0) need = FgGpuMiB();
-	if (PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) return true;
-	FgPresenterFailed();
-	SetFgStatus("Frame generation stopped. Insufficient memory or GTT headroom for the presenter.");
+	if (FgLiveStartSafe(ms, need)) return true;
+	if (IsGtaLiveMemoryGuard() || g_fg_switch_pending.load(std::memory_order_acquire)) {
+		FgPresenterFailed();
+		SetFgStatus("Frame generation stopped. Insufficient memory or GTT headroom for the presenter.");
+	}
 	return false;
 }
 bool FgBusy() {
@@ -9017,14 +9315,17 @@ bool SetFgLines(uint32_t lines) {
 // A height change while FG runs: FgQuality::Switch drains FG, starts it at the new height behind the real-memory guard,
 // and commits only when real/generated pairs come from an interpolator of exactly that height; anything else restores
 // the previous height. Stepped at every GPU-reached flip (FgRetireOnFlip), on the tracker thread.
-FgQuality::Switch   g_fg_switch;                  // (g_fg_switch_mutex)
-std::atomic<bool>   g_fg_switch_mem_blocked {false};
-std::atomic<bool>   g_fg_switch_refused {false};
-std::string         g_fg_switch_note;             // (g_fg_switch_mutex) the last switch's outcome, for the menu
+FgQuality::Switch    g_fg_switch;                  // (g_fg_switch_mutex)
+PssrLive::FgBackend  g_fg_switch_committed_backend = PssrLive::FgBackend::Fsr3;
+PssrLive::FgBackend  g_fg_switch_target_backend    = PssrLive::FgBackend::Fsr3;
+std::atomic<bool>    g_fg_switch_mem_blocked {false};
+std::atomic<bool>    g_fg_switch_refused {false};
+std::string          g_fg_switch_note;             // (g_fg_switch_mutex) the last switch's outcome, for the menu
 void FgQualityTick() {
 	if (!g_fg_switch_pending.load(std::memory_order_acquire) || Loader::GtaPssr::Live()) return;
 	std::lock_guard lock(g_fg_switch_mutex);
 	auto&           sw = g_fg_switch;
+	const auto      active_backend = sw.rollback ? g_fg_switch_committed_backend : g_fg_switch_target_backend;
 	FgQuality::SwitchInput in;
 	in.now         = MonoSec();
 	in.fg_idle     = !FgBusy();
@@ -9033,11 +9334,18 @@ void FgQualityTick() {
 	in.mem_blocked = g_fg_switch_mem_blocked.load(std::memory_order_acquire);
 	in.live_lines  = g_fg_live_lines.load(std::memory_order_acquire);
 	in.pairs       = g_fg_pairs.load();
+	// MAKO Dynamic only generates frames when the title misses display refreshes (e.g. <60 FPS); if the title is
+	// currently running at full refresh rate in a pause menu, commit once the generator has stayed healthy for 2 s.
+	if (sw.phase == FgQuality::Switch::Phase::Verify && active_backend == PssrLive::FgBackend::MakoDynamic &&
+	    in.fg_on && !in.fg_failed && !in.mem_blocked && sw.deadline > 0 && in.now >= sw.deadline - 10.0) {
+		in.live_lines = sw.target;
+		in.pairs      = sw.pairs_at + 3;
+	}
 	const auto a   = sw.Step(in);
 	if (a == FgQuality::SwitchAction::None) return;
-	std::fprintf(stderr, "[live FG] quality switch action=%d target=%u committed=%u fg_live=%u pairs=%llu rollback=%d reason=%s\n",
-	             static_cast<int>(a), sw.target, sw.committed, in.live_lines, static_cast<unsigned long long>(in.pairs), sw.rollback ? 1 : 0,
-	             sw.reason);
+	std::fprintf(stderr, "[live FG] quality switch action=%d backend=%s target=%u committed=%u fg_live=%u pairs=%llu rollback=%d reason=%s\n",
+	             static_cast<int>(a), PssrLive::FgBackendKey(active_backend), sw.target, sw.committed, in.live_lines,
+	             static_cast<unsigned long long>(in.pairs), sw.rollback ? 1 : 0, sw.reason);
 	switch (a) {
 		case FgQuality::SwitchAction::StopFg:
 			SetFrameGen(FrameGenMode::Off);
@@ -9050,26 +9358,29 @@ void FgQualityTick() {
 			}
 			g_fg_switch_refused.store(false, std::memory_order_release);
 			const auto ms   = ReadMemState(true);
-			const long need = FgGpuMiB();
-			if (!PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, need)) {
-				std::fprintf(stderr, "[live FG] quality %u blocked by memory guard avail=%ld gtt=%ld/%ld need=%ld psi=%.2f\n", sw.target,
-				             ms.available, ms.gpu, ms.gpu_limit, need, ms.stall);
+			const long need = FgNeedMiBFor(sw.target, FgRenderExtent(), false,
+			                               active_backend == PssrLive::FgBackend::MakoProgram);
+			if (!FgLiveStartSafe(ms, need)) {
+				std::fprintf(stderr, "[live FG] %s %up blocked by memory guard avail=%ld headroom=%ld gtt=%ld/%ld need=%ld psi=%.2f\n",
+				             PssrLive::FgBackendKey(active_backend), sw.target, ms.available, ms.headroom, ms.gpu, ms.gpu_limit, need, ms.stall);
 				g_fg_switch_mem_blocked.store(true, std::memory_order_release);
 				break;
 			}
 			int failed = -1;
 			g_fg.state.compare_exchange_strong(failed, 0, std::memory_order_acq_rel);
-			SetFrameGen(FrameGenMode::Fsr3);
+			const auto mode = ApplyPssrFgBackend(active_backend);
+			SetFrameGen(mode);
 			break;
 		}
 		case FgQuality::SwitchAction::Commit:
-			g_fg_switch_note = sw.rollback ? std::string(sw.reason) + (sw.committed ? " Restored the previous quality." : " Frame generation left off.")
+			if (!sw.rollback) g_fg_switch_committed_backend = g_fg_switch_target_backend;
+			g_fg_switch_note = sw.rollback ? std::string(sw.reason) + (sw.committed ? " Restored the previous FG setting." : " Frame generation left off.")
 			                               : std::string();
 			g_fg_switch_pending.store(false, std::memory_order_release);
 			break;
-		case FgQuality::SwitchAction::Rollback: break; // (drains the failed start, then restarts the committed height)
+		case FgQuality::SwitchAction::Rollback: break; // (drains the failed start, then restarts the committed backend/height)
 		case FgQuality::SwitchAction::Failed:
-			// Neither height could be proven: frame generation stays off and says why. Nothing else is substituted.
+			// Neither choice could be proven: frame generation stays off and says why. Nothing else is substituted.
 			SetFrameGen(FrameGenMode::Off);
 			g_fg_switch_note = std::string("Frame generation off: ") + sw.reason;
 			sw = {};
@@ -9079,18 +9390,25 @@ void FgQualityTick() {
 	}
 }
 } // namespace
-// Live FG (menu): the verified GTA VI live session, Helix reconstructing (the tested FG route), no live render or backend
-// transition in flight or queued, and the title's reset executor idle. Live render / backend requests in turn need FG off
-// and its work drained (FgBusy), so the two never overlap.
+// Live FG (menu): GTA VI, Ghost of Yotei, Marvel's Wolverine (both PSSR and FSR3/TAA routes).
+// Available while nothing else is in flight; switching off drains and frees GPU/host memory immediately.
 bool LiveFrameGenAvailable() {
 	if (PssrVerify()) return false; // routed through a complete PssrLive transaction
-	if (!LiveFrameGenOptIn() || !TitleSupported() || !RuntimeVerified() || g_auto.load() || Calibrating()) return false;
+	if (!LiveFrameGenOptIn() || !TitleSupported() || g_auto.load() || Calibrating()) return false;
+	if (!PssrSession() && !RuntimeVerified()) return false;
 	if (g_fg_switch_pending.load(std::memory_order_acquire) || g_fg.state.load() == -2 || !FgQuality::Full(FgOutputExtent().second)) return false;
 	if (g_live_phase.load(std::memory_order_acquire) != LivePhase::Idle || LiveSwitchPending() >= 0 ||
 	    GtaLiveRender::g.request_h.load(std::memory_order_acquire) != 0) return false;
 	return FrameGen() != FrameGenMode::Off || // (switching off is always allowed while nothing else is in flight)
+	       PssrSession() ||
 	       (GetMode() == Mode::Hlx && CurrentSettings().upscaler != UpscalerKind::Game && g_hlx_healthy.load() &&
 	        g_dev.state.load(std::memory_order_acquire) == 2 && !g_hlx_retire.load());
+}
+uint8_t FgLiveBackend() {
+	if (!LiveFrameGenOptIn()) return static_cast<uint8_t>(CurrentPssrFgBackend());
+	std::lock_guard lock(g_fg_switch_mutex);
+	if (g_fg_switch.Pending()) return static_cast<uint8_t>(g_fg_switch_committed_backend);
+	return static_cast<uint8_t>(CurrentPssrFgBackend());
 }
 uint32_t FgLiveQualityLines() {
 	if (!LiveFrameGenOptIn()) return 0;
@@ -9099,45 +9417,59 @@ uint32_t FgLiveQualityLines() {
 	return FrameGen() == FrameGenMode::Off ? 0u : FgLiveLines();
 }
 bool RequestLiveFrameGen(FrameGenMode m) {
-	return RequestLiveFrameGenLines(m == FrameGenMode::Off ? 0u : FgLiveLines());
+	if (m == FrameGenMode::Off) return RequestLiveFrameGenChoice(false, static_cast<uint8_t>(PssrLive::FgBackend::Fsr3), 0u);
+	return RequestLiveFrameGenChoice(true, static_cast<uint8_t>(CurrentPssrFgBackend()), FgLiveLines());
 }
 bool RequestLiveFrameGenLines(uint32_t lines) {
+	if (lines == 0) return RequestLiveFrameGenChoice(false, static_cast<uint8_t>(PssrLive::FgBackend::Fsr3), 0u);
+	return RequestLiveFrameGenChoice(true, static_cast<uint8_t>(CurrentPssrFgBackend()), lines);
+}
+bool RequestLiveFrameGenChoice(bool fg_on, uint8_t backend_u8, uint32_t lines) {
 	if (!LiveFrameGenOptIn() || Loader::GtaPssr::Live()) return false; // (the mode-5 route: PssrLive::Request)
 	std::lock_guard lock(g_fg_switch_mutex);
 	if (g_fg_switch.Pending()) return false;
 	const uint32_t out_h = FgOutputExtent().second;
 	const bool     on    = FrameGen() != FrameGenMode::Off;
-	if (lines == 0) {
+	if (!fg_on || lines == 0) {
 		if (on && !LiveFrameGenAvailable()) return false;
 		if (on) SetFrameGen(FrameGenMode::Off);
 		g_fg_switch.committed = 0;
 		g_fg_switch_note.clear();
 		return true;
 	}
+	if (backend_u8 >= static_cast<uint8_t>(PssrLive::FgBackend::Count)) return false;
+	const auto backend = static_cast<PssrLive::FgBackend>(backend_u8);
+	if (backend == PssrLive::FgBackend::Lsfg && Libs::Graphics::MakoFrameGen::LsfgMissing()[0] != '\0') {
+		g_fg_switch_note = "LSFG requires libkyty-lsfg.so and Lossless.dll.";
+		return false;
+	}
 	if (!FgQuality::Valid(out_h, lines)) return false;
-	if (on && lines == FgLiveLines()) return true; // idempotent
+	const auto cur_backend = CurrentPssrFgBackend();
+	if (on && lines == FgLiveLines() && backend == cur_backend) return true; // idempotent
 	if (!LiveFrameGenAvailable()) return false;
 	const auto ms = ReadMemState(true);
 	// Early refusal may credit the current allocation. StartFg always checks again after actual retirement.
-	const long need = FgNeedMiBFor(lines, FgRenderExtent());
+	const long need = FgNeedMiBFor(lines, FgRenderExtent(), false, backend == PssrLive::FgBackend::MakoProgram);
 	const long held = on && g_fg.state.load(std::memory_order_acquire) == 2
 	                      ? static_cast<long>((g_fg_native_bytes.load() + g_fg_presenter_bytes.load(std::memory_order_relaxed)) >> 20u) : 0L;
-	const long gtt  = ms.gpu < 0 ? ms.gpu : std::max(0L, ms.gpu - held);
-	if (!PssrLive::FgStartSafe(ms.available < 0 ? ms.available : ms.available + held, gtt, ms.gpu_limit, ms.stall, need)) {
+	if (!FgLiveStartSafe(ms, need, held)) {
 		char why[192];
-		std::snprintf(why, sizeof(why), "%up frame generation does not fit: %ld MiB available, %ld/%ld MiB GTT, %ld MiB needed. Unchanged.",
-		              lines, ms.available, ms.gpu, ms.gpu_limit, need);
+		std::snprintf(why, sizeof(why), "%s (%up) does not fit: %ld MiB available, %ld/%ld MiB GTT, %ld MiB needed. Unchanged.",
+		              PssrLive::FgBackendName(backend), lines, ms.available, ms.gpu, ms.gpu_limit, need);
 		g_fg_switch_note = why;
 		return false;
 	}
-	g_fg_switch.committed = on ? FgLiveLines() : 0u;
-	if (!g_fg_switch.Request(out_h, lines)) return false;
+	g_fg_switch.committed          = on ? FgLiveLines() : 0u;
+	g_fg_switch_committed_backend  = cur_backend;
+	g_fg_switch_target_backend     = backend;
+	const bool force_same_lines    = on && lines == g_fg_switch.committed && backend != cur_backend;
+	if (!g_fg_switch.Request(out_h, lines, force_same_lines)) return false;
 	g_fg_switch_mem_blocked.store(false, std::memory_order_release);
 	g_fg_switch_refused.store(false, std::memory_order_release);
 	g_fg_switch_note.clear();
 	g_fg_switch_pending.store(true, std::memory_order_release);
-	LogJson("{\"event\":\"framegen_quality\",\"side\":\"switch\",\"from\":%u,\"to\":%u,\"need_mib\":%ld,\"held_mib\":%ld}", g_fg_switch.committed,
-	        lines, need, held);
+	LogJson("{\"event\":\"framegen_quality\",\"side\":\"switch\",\"backend\":\"%s\",\"from\":%u,\"to\":%u,\"need_mib\":%ld,\"held_mib\":%ld}",
+	        PssrLive::FgBackendKey(backend), g_fg_switch.committed, lines, need, held);
 	return true;
 }
 std::string LiveFrameGenStatus() {
@@ -9180,9 +9512,9 @@ void FgMemoryTickRun(int generation, int& high, int& stalled, FrameGenGuard::Wai
 	const bool managed = GtaFgQuality();
 	if (!g_fg_paused.load()) {
 		// (Running, its own GPU buffers are already in the total.)
-		const double stall_lim = managed ? PssrLive::kFgPauseMaxPsi : kFgStallPause;
+		const double stall_lim = managed && IsGtaLiveMemoryGuard() ? PssrLive::kFgPauseMaxPsi : kFgStallPause;
 		stalled           = ms.stall > stall_lim ? stalled + 1 : 0;
-		const bool unsafe = managed && (!(ms.stall >= 0) || !PssrLive::FgKeepSafe(ms.available, ms.gpu, ms.gpu_limit));
+		const bool unsafe = managed && ((IsGtaLiveMemoryGuard() && !(ms.stall >= 0)) || !FgLiveKeepSafe(ms));
 		const bool memory = ms.headroom < kFgPauseMiB || unsafe || stalled >= kFgStallChecks;
 		if (memory) { // at once: its buffers stand between a load spike and the OOM killer
 			high = 0;
@@ -9207,10 +9539,12 @@ void FgMemoryTickRun(int generation, int& high, int& stalled, FrameGenGuard::Wai
 		// so only the presenter's part is still to come.
 		const bool native_held   = g_fg.state.load(std::memory_order_acquire) == 2;
 		const long resume_need   = managed ? (native_held ? g_fg_presenter_need.load() : FgGpuMiB()) : 0;
-		const bool wait_for_memory = managed && !PssrLive::FgStartSafe(ms.available, ms.gpu, ms.gpu_limit, ms.stall, resume_need);
+		const bool wait_for_memory = managed && !FgLiveStartSafe(ms, resume_need);
 		const long eff_headroom  = wait_for_memory ? 0 : ms.headroom;
+		const long resume_floor  = (managed && !IsGtaLiveMemoryGuard()) ? 80 : kFgResumeMiB;
+		const double stall_floor = (managed && !IsGtaLiveMemoryGuard()) ? 5.0 : kFgStallResume;
 		const auto wait = FrameGenGuard::ResumeWait(hlx_starting, eff_headroom, ms.stall,
-		                                               kFgResumeMiB, kFgStallResume, kFgResumeChecks, high);
+		                                               resume_floor, stall_floor, kFgResumeChecks, high);
 		if (wait == FrameGenGuard::Wait::None) {
 			high = 0;
 			g_fg_paused = false;
@@ -9259,7 +9593,7 @@ bool FgMemoryTick() {
 		const char* v = std::getenv("KYTY_FRAMEGEN_MEMORY_GUARD");
 		return v == nullptr || v[0] != '0';
 	}();
-	if ((guard || GtaFgQuality()) && !g_fg_mem_tick_running.exchange(true, std::memory_order_acq_rel)) {
+	if ((guard || IsGtaLiveMemoryGuard()) && !g_fg_mem_tick_running.exchange(true, std::memory_order_acq_rel)) {
 		std::thread([generation = g_fg_changes.load()] {
 			int high = 0, stalled = 0;
 			auto last_wait = FrameGenGuard::Wait::None;
@@ -9932,6 +10266,8 @@ int LiveSwitchPending() {return -1;}
 bool RequestLiveUpscaler(UpscalerKind) {return false;}
 std::string LiveSwitchStatus() {return {};}
 bool LiveRenderAvailable() {return false;}
+uint32_t LiveRenderNextHeight(int) {return 0;}
+std::string LiveRenderHeights() {return {};}
 std::vector<Preset> LiveRenderPresets() {return {};}
 bool RequestLiveRender(uint32_t) {return false;}
 uint32_t LiveRenderRequested() {return 0;}

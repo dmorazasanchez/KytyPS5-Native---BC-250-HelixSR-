@@ -47,6 +47,7 @@ internal static class ZswapShrinker
     ///   Auto:
     ///     PPSA26344 (Ghost of Yotei) -> Enabled (Y)
     ///     PPSA01341 (Demon's Souls, provisional) -> Enabled (Y)
+    ///     PPSA03671 (Marvel's Wolverine, provisional) -> Enabled (Y)
     ///     PPSA38500 (PPSA38500) -> Disabled (N)
     ///     Other titles / global -> Unchanged (keep existing host policy)
     /// </summary>
@@ -61,6 +62,7 @@ internal static class ZswapShrinker
         {
             "PPSA26344" => new(norm, "Y", false, "Auto → Enabled (Y) for Ghost of Yotei"),
             "PPSA01341" => new(norm, "Y", true, "Auto → Enabled (Y, provisional) for Demon's Souls"),
+            "PPSA03671" => new(norm, "Y", true, "Auto → Enabled (Y, provisional) for Marvel's Wolverine"),
             "PPSA38500" => new(norm, "N", false, "Auto → Disabled (N) for PPSA38500"),
             _ => new(norm, "unchanged", false, "Auto → Unchanged (keeps existing host policy)"),
         };

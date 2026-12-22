@@ -27,6 +27,7 @@
 #include <type_traits>
 #include <unordered_map>
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -1077,7 +1078,52 @@ void EmitCpShadowLoad(std::vector<uint32_t>& ib, Pm4ForwardStats& stats, uint32_
 	stats.cp_shadow_load_dw += static_cast<uint32_t>(ib.size() - at);
 }
 
+bool SpinPacerSkip() {
+	static const bool skip = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_SPIN_PACER");
+		return v != nullptr && std::strcmp(v, "skip") == 0;
+	}();
+	return skip;
+}
+
+// Guest code through /proc/self/mem (opened once): resident guest memory is a TTM mapping (VM_PFNMAP), which
+// process_vm_readv cannot read (EFAULT), and an unmapped address must be an error, not a fault. Dwords read.
+size_t ReadGuestCode(uint64_t va, uint32_t* dst, size_t dwords) {
+#if defined(__linux__)
+	static const int fd = ::open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return 0;
+	}
+	const ssize_t got = ::pread(fd, dst, dwords * sizeof(uint32_t), static_cast<off_t>(va));
+	return got > 0 ? static_cast<size_t>(got) / sizeof(uint32_t) : 0;
+#else
+	std::memcpy(dst, reinterpret_cast<const void*>(va), dwords * sizeof(uint32_t));
+	return dwords;
+#endif
+}
+
 } // namespace
+
+bool SpinPacerCode(const uint32_t* code, size_t dwords) {
+	uint32_t clocks = 0;
+	bool     back   = false;
+	for (size_t i = 0; i < dwords; i++) {
+		const uint32_t w = code[i];
+		if (w == 0xbf810000u) { // s_endpgm
+			break;
+		}
+		if ((w & 0xfc000000u) == 0xf4000000u) { // SMEM, 2 dwords
+			clocks += ((w >> 18u) & 0xffu) == 0x25u ? 1u : 0u;
+			i++;
+		} else if ((w & 0xffff0000u) == 0xbf820000u && (w & 0x8000u) != 0) { // s_branch back
+			back = true;
+		}
+	}
+	return clocks >= 2 && back;
+}
+bool SpinPacerSkipOn() {
+	return SpinPacerSkip();
+}
 
 // Registers whose write is a command or that the kernel owns (the gaps of CpShadowStateSh and CpShadowStateContext that
 // are named registers): a direct session's head never LOADs them, not even for a key of the copy.
@@ -1126,6 +1172,29 @@ void NoteOnce(uint32_t id, const char* msg) {
 		return;
 	}
 	std::fprintf(stderr, "native labels: %s\n", msg);
+}
+
+// Whether the shader at `va` is a GPU frame pacer (SpinPacerCode). Marvel's Wolverine's holds each frame up to one
+// flip interval. An address that could not be read is asked again: only an answer from the code itself is kept.
+bool SpinPacerShader(uint64_t va) {
+	static std::mutex                         mutex;
+	static std::unordered_map<uint64_t, bool> known;
+	if (va == 0) {
+		return false;
+	}
+	std::lock_guard lock(mutex);
+	if (const auto it = known.find(va); it != known.end()) {
+		return it->second;
+	}
+	uint32_t     code[256];
+	const size_t n = ReadGuestCode(va, code, std::size(code));
+	if (n == 0) {
+		NoteOnce(50, "spin pacer: a one-group dispatch's shader could not be read, left in");
+		return false;
+	}
+	const bool pacer = SpinPacerCode(code, n);
+	known.emplace(va, pacer);
+	return pacer;
 }
 
 void NoteEvent(uint32_t event_type) {
@@ -7140,10 +7209,22 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
 					r.inspected.push_back(snap);
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+				apply_cut_regs(static_cast<uint32_t>(dw)); // its compute shader and user data
+#endif
+				// KYTY_NATIVE_GPU_SPIN_PACER=skip: a one-group dispatch of a spin pacer (SpinPacerShader) is left
+				// out; the frame goes on at the GPU's own pace and its flips at the vblanks.
+				if (SpinPacerSkip() && !m_compute_ring && conds.empty() && body_count >= 3 && bptr[0] == 1u &&
+				    bptr[1] == 1u && bptr[2] == 1u && !(dcb[dw] & 1u) &&
+				    SpinPacerShader((static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) |
+				                      (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u))) {
+					NoteOnce(44, "spin pacer: a GPU frame pacer's dispatch left out (KYTY_NATIVE_GPU_SPIN_PACER=skip)");
+					stats.dispatches++;
+					break;
+				}
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				// 12-19 merge: our PSSR route's consumer (ported from the v0.1.9 translator; the scan cuts these out of
 				// the direct spans, SafeForms::Options::kyty_cut).
 				uint64_t pssr_consumer = 0;
-				apply_cut_regs(static_cast<uint32_t>(dw)); // its compute shader and user data
 				if (labels && !m_compute_ring && conds.empty() && body_count == 4 && !(dcb[dw] & 1u) &&
 				    ((bptr[0] == 240 && bptr[1] == 135) || (bptr[0] == 60 && bptr[1] == 34) ||
 				     (Loader::GtaPssr::Live() && ((bptr[0] == 288 && bptr[1] == 162) || (bptr[0] == 320 && bptr[1] == 180)))) &&

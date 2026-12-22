@@ -197,6 +197,14 @@ int main() {
 	in.fg_idle = false;
 	s.committed = 2160;
 	Check(!s.Request(2160, 720) && !s.Request(2160, 1080) && !s.Request(2160, 2160), "only another offered height");
+	{ // another FG backend at the same height: the running one drains, then the new one starts
+		Switch b = s;
+		Check(!b.Request(2160, 720, true) && b.Request(2160, 2160, true) && b.Pending(), "a backend change keeps the height");
+		Check(!b.Request(2160, 2160, true), "forced, still one switch at a time");
+		SwitchInput bin = in;
+		bin.fg_on = true;
+		Check(b.Step(bin) == SwitchAction::StopFg, "a backend change drains the running FG first");
+	}
 	Check(s.Request(2160, 1440) && s.Pending() && !s.Request(2160, 2160), "one switch at a time");
 	in.fg_on = true;
 	Check(s.Step(in) == SwitchAction::StopFg, "drain the running FG first");

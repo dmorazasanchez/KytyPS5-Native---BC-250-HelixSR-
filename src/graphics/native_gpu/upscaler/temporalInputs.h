@@ -104,9 +104,11 @@ struct History {
 	uint32_t width = 0, height = 0;
 	double   time = 0;
 
-	bool Reset(const History& next, bool requested) const {
+	// `dynamic`: the upscaler follows a title's changing render size (FSR 4's dynamic-resolution contexts), so that alone
+	// keeps the history. Marvel's Wolverine changes it every 7 frames or so.
+	bool Reset(const History& next, bool requested, bool dynamic = false) const {
 		return requested || !source || next.source != source + 1 || owner != next.owner ||
-		       width != next.width || height != next.height || next.time <= time || next.time - time > 0.1;
+		       (!dynamic && (width != next.width || height != next.height)) || next.time <= time || next.time - time > 0.1;
 	}
 	float FrameMs(double now) const {
 		const double elapsed = now - time;

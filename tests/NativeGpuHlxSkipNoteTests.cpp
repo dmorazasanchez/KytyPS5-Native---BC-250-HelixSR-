@@ -68,6 +68,14 @@ void TestNotYetActive() {
 	Check(f.active_tier == -1, "no running tier yet");
 	Check(f.skipped.size() == 1, "skip line read");
 	Check(Note(f).empty(), "no note before a tier runs");
+	const std::string vk = "HLX FSR 4 (Vulkan): loaded (build Nov 16 2026 23:18:16)\n"
+	                       "HLX FSR 4 (Vulkan): tier 0 skipped: the game ended while it was being built on this driver (delete x)\n"
+	                       "HLX FSR 4 (Vulkan): tier 8 skipped: the game ended while it was being built on this driver (delete x)\n"
+	                       "HLX FSR 4 (Vulkan): active: pascal-m-std-k01 (tier 1), output 3840x2160, max render 3328x1872, flags 0x49\n";
+	const LogFacts v = Parse(vk);
+	Check(v.active_tier == 1 && v.active_set == "pascal-m-std-k01" && v.skipped == std::vector<int> {0, 8}, "the Vulkan DLL's log");
+	Check(Note(v) == "tier 1 (skip list)", "the Vulkan DLL's skip list is named");
+	Check(Parse(std::string(kHead) + kTier0 + vk).active_tier == 1 && Parse(vk + kHead + kTier0).active_tier == 0, "the last load of either DLL");
 	Check(Parse("").active_tier == -1 && Note(Parse("")).empty(), "empty log");
 }
 

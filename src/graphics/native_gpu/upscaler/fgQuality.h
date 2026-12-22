@@ -258,8 +258,9 @@ struct Switch {
 
 	bool Pending() const { return phase == Phase::Drain || phase == Phase::Verify; }
 	// Enabling from Off also needs proof. A failed initial start drains back to Off.
-	bool Request(uint32_t out_h, uint32_t lines) {
-		if (phase != Phase::Idle || !Valid(out_h, lines) || lines == committed) return false;
+	// `force`: allow re-draining at the same height when switching FG backends (e.g. FSR 3 -> MAKO Flow).
+	bool Request(uint32_t out_h, uint32_t lines, bool force = false) {
+		if (phase != Phase::Idle || !Valid(out_h, lines) || (!force && lines == committed)) return false;
 		target   = lines;
 		rollback = false;
 		reason   = "";

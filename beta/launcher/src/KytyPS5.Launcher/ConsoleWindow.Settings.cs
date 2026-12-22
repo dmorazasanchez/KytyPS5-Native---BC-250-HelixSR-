@@ -172,7 +172,8 @@ internal sealed partial class ConsoleWindow
                     Child = Text(pipeText, 16, "#9AD5FF", FontWeight.Medium),
                 });
                 AddOptions(content, UpscalingOptions);
-                if (_settingsGame?.TitleId == GameRuntimeTuning.TitleId) AddOptions(content, ["KYTY_NATIVE_PSSR"]);
+                if (_settingsGame?.TitleId is GameRuntimeTuning.TitleId or "PPSA01547" or "PPSA26344" or "PPSA03671")
+                    AddOptions(content, ["KYTY_NATIVE_PSSR"]);
                 var ode = Setting("The Weaver of Light", "Read tribute", "A tribute to Lonewolf0622, creator of HelixSR.");
                 ode.Name = "HelixTribute";
                 ode.Click += (_, _) => ShowOde("lonewolf0622", () => ReturnToSetting("Upscaling", ode.Name));
@@ -865,11 +866,17 @@ internal sealed partial class ConsoleWindow
         ("upscale_output", "3200x1800") => "3200 × 1800  (1800p)",
         ("upscale_output", "2560x1440") => "2560 × 1440  (1440p)",
         ("upscale_output", "1920x1080") => "1920 × 1080  (1080p)",
-        ("KYTY_NATIVE_PSSR", "auto") => "Auto (PSSR when available)", ("KYTY_NATIVE_PSSR", "taa") => "TAA",
+        ("KYTY_NATIVE_PSSR", "auto") => "Auto (PSSR when available)", ("KYTY_NATIVE_PSSR", "hlx-hdr") => "PSSR", ("KYTY_NATIVE_PSSR", "taa") => "TAA",
         ("KYTY_VRR" or "KYTY_PRESENT_TILED_IMPORT" or "KYTY_FRAMEGEN_RECONSTRUCT", "auto") => "Auto",
         ("KYTY_VRR" or "KYTY_PRESENT_TILED_IMPORT" or "KYTY_FRAMEGEN_RECONSTRUCT", "0") => "Off",
         ("KYTY_VRR" or "KYTY_PRESENT_TILED_IMPORT" or "KYTY_FRAMEGEN_RECONSTRUCT", "1") => "On",
         ("framegen", "off") => "Off", ("framegen", "fsr3") => "FSR 3  ·  2×", ("framegen", "auto") => "Automatic  ·  FSR 3 2× when supported",
+        ("framegen", "native_motion") => "Native-motion  ·  2×",
+        ("framegen", "mako" or "mako_flow") => "MAKO Flow  ·  2×",
+        ("framegen", "mako_game") => "MAKO Game  ·  2×",
+        ("framegen", "mako_dynamic") => "MAKO Dynamic  ·  60 FPS",
+        ("framegen", "mako_program") => "MAKO Program  ·  2×",
+        ("framegen", "lsfg") => "LSFG  ·  2×",
         ("fg_mode", "off") => "Off", ("fg_mode", "fixed") => "Fixed 2×", ("fg_mode", "adaptive") => "Adaptive 60 FPS",
         ("archive_reader", "fast") => "Parallel (Zstd / KYL4)", ("archive_reader", "compatibility") => "Compatibility (serial)",
         ("zswap_shrinker", "auto") => "Auto", ("zswap_shrinker", "enabled") => "Enabled", ("zswap_shrinker", "disabled") => "Disabled",
@@ -892,7 +899,7 @@ internal sealed partial class ConsoleWindow
     private static string Describe(string id) => id switch
     {
         "upscaler" => "Automatic: HLX / FSR 4 replaces the game's upscaler once Kyty has verified its inputs (games whose interface was identified); other games keep theirs. Or force the game's reconstruction or an HLX path. Choose it here: switching upscalers during play can crash the system on the BC-250 when memory is tight.",
-        "KYTY_NATIVE_PSSR" => "Select the game inputs HelixSR uses on the next launch. Auto uses PSSR on compatible DLSS Performance sessions at 4K.",
+        "KYTY_NATIVE_PSSR" => "Select the game inputs HelixSR uses on the next launch. Auto uses PSSR on compatible DLSS Performance sessions at 4K. On Marvel's Wolverine PSSR is experimental: Auto keeps TAA there.",
         "KYTY_FRAMEGEN_RECONSTRUCT" => "Use motion and depth visibility to recover edges on generated 1440p frames at 4K. Auto enables this for the optimized PPSA38500 profile.",
         "KYTY_PRESENT_TILED_IMPORT" => "Import compatible display buffers directly. Auto enables this for the optimized PPSA38500 profile.",
         "framegen" => "FSR 3.1 adds a frame between real frames. On supported PPSA38500 sessions, use PS button > Upscaling to choose full output or a lower FG resolution. 2160p offers 2160p or 1440p, 1440p offers 1440p or 1080p, and 1080p offers 1080p only. Low memory can block or pause FG.",
