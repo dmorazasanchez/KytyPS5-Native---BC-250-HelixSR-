@@ -8,7 +8,18 @@ Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural m
 
 [**Download v0.1.9 release**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9) · [Stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
 
-**Latest public preview:** [v0.1.8](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9) — full cumulative update with bundled native offline trainer and optimised frame generation. The stable channel remains v0.1.5; preview updates require opting into prereleases or downloading the AppImage directly.
+**Latest stable release: [v0.1.9](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9).** Available through the stable updater or direct download.
+
+## What is new in v0.1.9
+
+- **PPSA38500 native PSSR + HelixSR:** uses original linear HDR colour, motion vectors, depth, exposure and 32-phase jitter. Checkerboard silhouette repair improves reconstruction; fused PSSR/FG guides and merged EOP synchronization reduce redundant work. DLSS Model E and FSR 4 are available; the TAA route remains selectable.
+- **PPSA38500 native FSR 3.1 frame generation:** fixed 2x interpolation at 1440p or 2160p for 4K output, coalesced Vulkan barriers, RDNA2 v_msad_u8 optical flow, fused depth clear/scatter, fewer blits and multi-buffer direct detiling. Mailbox/VRR pacing prioritizes real-frame presentation.
+- **PPSA38500 live graphics controls:** switch DLSS/FSR 4, internal 1080p/1296p/1440p rendering and frame generation from the PS menu. Yotei retains its existing FSR3/AGC route; the PPSA38500-specific PSSR work is not yet ported.
+- **Upstream integration:** Superkeka, MastaG (e5246173) and Etisare (84e86e32): GPU memory mapping, WinMap batching, stream rehead/slot reuse, live VM flushing, APR read-ahead, AMPR cross-engine wakeups, CreatedHandles deadlock fix, lock-free ListedHandlesGen, save-data safety, audio/video and KFD cleanup.
+- **BC-250 defaults:** updated memory and synchronization settings, with kernel-dependent WinMap and LiveVmFlush failing closed on unsupported kernels. PR #20 adds optional PRT unsynchronized mapping and diagnostics.
+- **Launcher and Decky:** fixed accidental relaunch on exit, desktop-mode button visibility and scrolling dialogs; updated Decky plugin and installation instructions.
+
+See the [v0.1.9 release notes and validation report](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9). No universal FPS improvement is claimed; broader gameplay validation remains outstanding.
 
 ## Integrated offline trainer update
 
@@ -41,7 +52,7 @@ The AppImage and portable TAR have passed package and launcher checks. Actual is
 - **Community patches:** expanded, version-checked patch support with original author attribution, shared-hook deduplication, conflict checks, and clear resolution ownership between game-native rendering and Helix. Restart to apply reconstruction changes and multi-byte patch hooks.
 - **Archive playback and conversion:** folders, ZAR, fast ZAR and KYL4/LZ4; fast and serial readers, verified archive conversion and per-game profiles.
 - **Recovery and diagnostics:** save backups, Safe Launch, crash diagnostics, Graphics Lab A/B comparisons, AutoTune, rendered/displayed FPS and frametime monitoring, optional per-game memory management and launcher Hardware Centre.
-- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. The stable channel detects v0.1.5; v0.1.8 is available on the preview channel. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
+- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. The stable channel now detects v0.1.9. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
 
 ## Getting started
 
@@ -54,7 +65,7 @@ AppImage and portable TAR packages are available. If FUSE is unavailable, use `-
 
 ## Requirements
 
-AMD BC-250 (x86-64-v3), compatible AMDGPU/KFD kernel, Mesa RADV/Vulkan, and X11 or Xwayland. CachyOS is the tested distribution; other distributions must meet the host driver and library requirements. The full bundle currently requires glibc 2.44, GLIBCXX 3.4.35 and CXXABI 1.3.13 (the new preview native core imports glibc 2.44). Use the built-in system doctor before changing kernel or memory settings.
+AMD BC-250 (x86-64-v3), compatible AMDGPU/KFD kernel, Mesa RADV/Vulkan, and X11 or Xwayland. CachyOS is the tested distribution; other distributions must meet the host driver and library requirements. The full bundle currently requires glibc 2.44, GLIBCXX 3.4.35 and CXXABI 1.3.13 (the current native core imports glibc 2.44). Use the built-in system doctor before changing kernel or memory settings.
 
 ## Tested games
 
