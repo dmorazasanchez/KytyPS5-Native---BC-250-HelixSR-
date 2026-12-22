@@ -40,7 +40,7 @@ Both other systems ran as containers on the test machine, after installing the l
 - **Core tests:** 18 of 18 programs passed: audio (convolution reverb, AudioOut2 ports), controllers, archives, save data (memory, dialog, transactions), PSSR bridge and live switching, HelixSR skip notes, frame generation sizes, flip tracing, VRR, live resize guard, stream and lock-up test, shader scan, render sizes, Vulkan detiling on the BC-250. Three more programs test the old command translator, which the new main core no longer has.
 - **Start script and tools:** 8 test files passed (selector, pacing, WinMap, MastaG defaults, updater, doctor, HelixSR skip guard, protected fixes).
 - **Start settings:** compared with 0.1.9 for 9 titles and 4 routes each on the second core: the same settings, except one memory option in Marvel's Wolverine with the game's own upscaler and frame generation.
-- **Package:** every check in `check-package.py`, the launcher's self-tests, the ELF import audit, all file hashes, and a scan of every file for local paths and private data.
+- **Package:** 237 checks in `check-package.py`, 299 launcher self-tests on each of the three systems, the ELF import audit, all file hashes, and a scan of every new or changed file for local paths and private data. The older cores are kept byte for byte and contain the paths of their original builds.
 
 ## Found and fixed on the way
 

@@ -183,8 +183,15 @@ def main():
         if 'python/' not in cache.relative_to(a.out).as_posix():
             shutil.rmtree(cache)
     # The AppImage is read-only: Python could not keep its compiled files there and would redo them at every start.
-    subprocess.run([str(a.out / 'bin/python3'), '-I', '-m', 'compileall', '-q', '-s', str(a.out), '-p', '/app', '--invalidation-mode',
-                    'unchecked-hash', str(a.out / 'tools/upscaler-scan/kyty_upscaler_scan')], check=True)
+    # The standard library's compiled files are redone as well: they carried the path of the machine that made them.
+    compiled = [c for c in (a.out / 'python/lib').rglob('*.pyc') if c.parent.name == '__pycache__']
+    sources = {c.parent.parent / (c.name.split('.')[0] + '.py') for c in compiled}
+    sources.update((a.out / 'tools/upscaler-scan/kyty_upscaler_scan').glob('*.py'))
+    for c in compiled:
+        c.unlink()
+    subprocess.run([str(a.out / 'bin/python3'), '-I', '-B', '-m', 'compileall', '-q', '-f', '-s', str(a.out), '-p', '/app',
+                    '--invalidation-mode', 'unchecked-hash', '-i', '-'], check=True, text=True,
+                   input='\n'.join(sorted(str(s) for s in sources if s.is_file())) + '\n')
 
     m = json.loads((a.out / 'BUILD-MANIFEST.json').read_text())
     core = sha256(a.out / 'emulator/elf' / MAIN_CORES[0])
@@ -242,6 +249,12 @@ def main():
     (a.out / 'VALIDATION.json').write_text(json.dumps({'version': a.version, 'scope': 'public release', 'source_commit': head,
                                                        **info['validation']}, indent=2, ensure_ascii=False) + '\n')
     (a.out / 'BUILD-MANIFEST.json').write_text(json.dumps(m, indent=2, ensure_ascii=False) + '\n')
+    home = str(Path.home()).encode()
+    before = {rel: digest for digest, rel in (line.split('  ', 1) for line in (a.previous / 'FILES.sha256').read_text().splitlines())}
+    leaks = [rel for f in a.out.rglob('*') if f.is_file() and not f.is_symlink() and home in f.read_bytes()
+             and before.get(rel := f.relative_to(a.out).as_posix()) != sha256(f)]
+    if leaks:
+        raise SystemExit(f'paths of this machine in {leaks[:5]}')
     print(f'main core {build}: glibc {glibc}, sha256 {core}')
     print(f'TAA core {taa_build}: sha256 {m["backends"][TAA_CORE]["sha256"]}')
 

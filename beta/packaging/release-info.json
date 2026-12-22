@@ -22,8 +22,8 @@
   "validation": {
     "core_tests": "18/18 programs passed",
     "packaging_tests": "8/8 selector, pacing, WinMap, MastaG defaults, updater, doctor, skip-guard and protected-fix test files passed",
-    "launcher_verify": "all launcher self-tests passed on CachyOS, Ubuntu 24.04 and Fedora 43",
-    "package_audit": "check-package.py, check-native-abi.py, file hashes and the scan for local paths and private data passed",
+    "launcher_verify": "299 checks passed on each of CachyOS, Ubuntu 24.04 and Fedora 43; 145 settings",
+    "package_audit": "237 checks in check-package.py, check-native-abi.py, file hashes, and the scan of new or changed files for local paths and private data passed",
     "games": "see VALIDATION-0.2.0.md",
     "trainer": "integrated offline trainer unchanged from v0.1.9 (local in-memory guard derivation)",
     "external_weapon_patch": "not bundled"
