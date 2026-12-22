@@ -492,7 +492,8 @@ if [[ "$mode" == upstream && "$gta_title" == 1 && -x "$gta_binary" && -f "$up_pr
                 echo "[Kyty launcher] PPSA01547: HelixSR starts at 1080p -> 4K on the game's PSSR inputs ($up_kind). Other render sizes are in the PS menu, live." >&2
             fi
         fi
-        if [[ "$gta_live_requested" == 1 && "$up_kind" == hlx_* && "$fg_mode" == off && -z "$up_output" &&
+        # (the game's own upscaler: on 0.1.9's core only, which has the hooks for it)
+        if [[ "$gta_live_requested" == 1 && ( "$up_kind" == hlx_* || ( "$up_kind" == game && "$content_title" == PPSA38500 ) ) && "$fg_mode" == off && -z "$up_output" &&
               "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
               "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json ]]; then
             gta_live=1
@@ -1012,12 +1013,18 @@ fi
 # HelixSR and native frame generation on a game's own TAA / FSR 3 inputs (every route but PSSR) run on the TAA core: 0.1.9's,
 # with the fix for its GPU lock-up (branch release/v0.2.0-taa-core). Its PM4 translator has the hooks for those passes; the
 # main core runs the game's command buffers in place and has only the PSSR route's. The settings are 0.1.9's as well.
-taa_core=0
-if [[ "$mode" == upstream && "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && -n "${KYTY_UPSCALER_PROFILE:-}" &&
-      "${gta_pssr:-0}" != 1 && "$base_pssr" != 1 && ( "$selected" == "$upstream" || "$selected" == "$gta_binary" ) ]]; then
+# PPSA38500 stays on it completely, PSSR route and own upscaler included: that version of the game was not at hand to test the
+# main core with. Only the frame generation methods 0.1.9 did not have (native motion, MAKO, LSFG) take the main core there.
+taa_core=0 kept_title=0
+if [[ "$content_title" == PPSA38500 && "${KYTYPS5_VICE_SUITE:-0}" != 1 && "${KYTYPS5_MASTAG_FLAGS:-0}" != 1 && "${gta_fg_backend:-fsr3}" == fsr3 && "${candidate_overrides[KYTY_FRAMEGEN_BACKEND]:-}" != native-motion ]]; then
+    kept_title=1
+fi
+if [[ "$mode" == upstream && "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
+      ( "$selected" == "$upstream" || "$selected" == "$gta_binary" ) &&
+      ( "$kept_title" == 1 || ( -n "${KYTY_UPSCALER_PROFILE:-}" && "${gta_pssr:-0}" != 1 && "$base_pssr" != 1 ) ) ]]; then
     # Automatic frame generation comes with HelixSR: on the game's own upscaler the main core runs, without it.
     if [[ "${KYTY_UPSCALER:-game}" == game && "$fg_asked" == auto ]]; then export KYTY_FRAMEGEN=off; fi
-    if [[ "${KYTY_UPSCALER:-game}" != game || ( -n "${KYTY_FRAMEGEN:-}" && "$KYTY_FRAMEGEN" != off ) ]]; then
+    if [[ "$kept_title" == 1 || "${KYTY_UPSCALER:-game}" != game || ( -n "${KYTY_FRAMEGEN:-}" && "$KYTY_FRAMEGEN" != off ) ]]; then
         taa_core=1 selected="$bundle_root/emulator/kyty_emulator_taa"
         if [[ "${KYTY_FRAMEGEN:-off}" != off ]]; then
             case "$fg_asked" in
@@ -1033,15 +1040,18 @@ if [[ "$mode" == upstream && "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LA
         unset "candidate_overrides[KYTY_FRAMEGEN_BACKEND]"
         upscaler_fit="$fit_asked" fg_fuse_present="$fuse_asked" va_defer=0
         unset KYTY_FRAMEGEN_RECONSTRUCT
-        [[ -n "$fg_lines_asked" ]] || unset KYTY_FRAMEGEN_LIVE_LINES
+        [[ -n "$fg_lines_asked" || "${gta_pssr:-0}" == 1 ]] || unset KYTY_FRAMEGEN_LIVE_LINES
         if [[ -n "$gta_profile" ]]; then
             # (what this version's title defaults and rules add for the main core)
             unset KYTY_PRESENT_TILED_IMPORT KYTY_LIVE_RENDER_SCALE KYTY_FLIP_AHEAD KYTY_FLIP_RATE KYTY_FRAMEPOOL_GROW KYTY_GUEST_MUTEX_FAST \
                   KYTY_NATIVE_GPU_COND_WAITS_NATIVE KYTY_NATIVE_GPU_LABEL_AHEAD KYTY_NATIVE_GPU_VA_BATCH KYTY_NATIVE_GPU_VM_COMPLETION \
                   KYTY_NATIVE_GPU_VM_UNLOCKED_WAIT KYTY_STEAM_GRIP_SPEAKER KYTY_STEAM_GRIP_SPEAKER_GAIN
             [[ "$KYTY_FRAMEGEN" == auto ]] && export KYTY_FRAMEGEN=fsr3
-            amm_winmap="${winmap_asked:-1}" amm_winmap_batch="${winmap_batch_asked:-1}"
-            export KYTY_APR_FADVISE="${requested_advice:-random}" KYTY_DUALSENSE_BT_HAPTICS=0 KYTY_AMM_U1=1 KYTY_AMM_U1_MAX=32
+            if [[ "$runtime_preset" == dmoraza ]]; then
+                amm_winmap="${winmap_asked:-1}" amm_winmap_batch="${winmap_batch_asked:-1}"
+                export KYTY_AMM_U1=1 KYTY_AMM_U1_MAX=32
+            fi
+            export KYTY_APR_FADVISE="${requested_advice:-random}" KYTY_DUALSENSE_BT_HAPTICS=0
             if [[ -z "$layout_asked" ]] && (( $(nproc 2>/dev/null || echo 0) >= 16 )); then thread_layout=host; export KYTY_THREAD_LAYOUT=host; fi
         else
             for name in "${title_env_names[@]}"; do
@@ -1057,7 +1067,11 @@ if [[ "$mode" == upstream && "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LA
               ! -v candidate_overrides[KYTY_NATIVE_GPU_PRT_NET_UNSYNC] ]]; then
             candidate_overrides[KYTY_NATIVE_GPU_PRT_NET_UNSYNC]=1
         fi
-        echo '[Kyty launcher] This game has no PSSR route for these settings: HelixSR and frame generation run on the TAA core.' >&2
+        if [[ "$kept_title" == 1 ]]; then
+            echo "[Kyty launcher] PPSA38500 runs on v0.1.9's core (the TAA core). Native-motion, MAKO and LSFG frame generation use the new one." >&2
+        else
+            echo '[Kyty launcher] This game has no PSSR route for these settings: HelixSR and frame generation run on the TAA core.' >&2
+        fi
     fi
 fi
 # Reference implementations have isolated writable data.

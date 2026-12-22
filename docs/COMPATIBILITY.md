@@ -30,9 +30,13 @@ A KYL4 archive needs a writer that explicitly emits the KYL4 format. The file ex
 
 ### Updates, DLC and patches
 
-There is no verified one-click PKG update installation or separate update-archive overlay in 0.1.2. Use a supported, legally obtained game directory or archive with applicable update contents already merged; delta updates can require a dedicated tool. Back up the base game and saves first. Add the resulting game to the library again if its path changes. DLC recognition and version-checked patches depend on the title and backend; a different executable hash can disable previously applicable patches or reconstruction profiles.
+There is no verified one-click PKG update installation or separate update-archive overlay. Use a supported, legally obtained game directory or archive with applicable update contents already merged; delta updates can require a dedicated tool. Back up the base game and saves first. Add the resulting game to the library again if its path changes. DLC recognition and version-checked patches depend on the title and backend; a different executable hash can disable previously applicable patches or reconstruction profiles.
 
 Use a game's settings to inspect the available patches and cheats or import a compatible JSON/XML patch. Only use version-matched patches; an option appearing in the launcher does not prove that the patch is compatible with every build. Keep game modifications independent of performance experiments.
+
+## Tested for 0.2.0
+
+The README lists [what was played or started with this version](../README.md#tested-games); the [validation report](../VALIDATION-0.2.0.md) has the details. The rest of this page describes earlier versions.
 
 ## Tested games and compatibility
 

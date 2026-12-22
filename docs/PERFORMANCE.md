@@ -8,7 +8,7 @@ Open **Settings → Performance Profiles** for the global selection. To try a ch
 
 | Profile | What it changes |
 |---|---|
-| **Dmorazasanchez** | Recommended starting point. Uses the consolidated 0.1.1 defaults: block-aware AMM allocation, AMM GTT reclamation, deferred VA sync batching (`KYTY_AMM_VA_BATCH=1`), PS5 CPU thread layout with opt-in RT off (`KYTY_THREAD_LAYOUT=1`, `KYTY_THREAD_RT=0`), and automatic kernel `bc250_prt_remainder_huge` detection. |
+| **Dmorazasanchez** | Recommended starting point. Uses the consolidated defaults: block-aware AMM allocation, AMM GTT reclamation, deferred VA sync batching (`KYTY_AMM_VA_BATCH=1`), PS5 CPU thread layout with opt-in RT off (`KYTY_THREAD_LAYOUT=1`, `KYTY_THREAD_RT=0`), and automatic kernel `bc250_prt_remainder_huge` detection. |
 | **MastaG** | Uses the smallest suitable contiguous AMM range and requests renderer unbind batching, presentation drain isolation, stream renewal after mapping changes, explicit synchronization and deferred VA completion. The core probes the driver before activating optional paths. Settings supported only by the MastaG reference engine are shown in Developer Settings. |
 | **Superkeka Main** | Uses first-fit AMM allocation. Choose **Main** on the Superkeka card and apply it. |
 | **Superkeka Dev** | Uses block-aware best-fit AMM allocation. Choose **Dev** on the same card and apply it. |
@@ -21,7 +21,7 @@ A per-game profile can inherit the global configuration. **Restore profile defau
 
 ### How the native backend works
 
-The fork is designed around the BC-250's AMD GPU architecture. Guest PS5 command buffers are translated and submitted through the native GPU path, using AMDGPU/KFD queues, GEM-backed memory mappings and GPU synchronization. Rendering work and asynchronous compute can use separate hardware queues; guest memory ownership, submission ordering and fence completion still have to be preserved. Native ray tracing, resource mappings and PS5 register handling remain title- and driver-dependent.
+The fork is designed around the BC-250's AMD GPU architecture. The main core runs the guest PS5 command buffers in place (Superkeka's direct backend) and submits them through the native GPU path, using AMDGPU/KFD queues, GEM-backed memory mappings and GPU synchronization. Rendering work and asynchronous compute can use separate hardware queues; guest memory ownership, submission ordering and fence completion still have to be preserved. Native ray tracing, resource mappings and PS5 register handling remain title- and driver-dependent.
 
 The consolidated build integrates selected Superkeka, MastaG and local development changes, not a wholesale replacement with either upstream binary. Major areas include:
 
@@ -47,7 +47,7 @@ The **Dmorazasanchez profile is a strategy preset**, not an assertion that every
 
 These controls are for testing and troubleshooting, not a list of mandatory environment variables. The runtime selector owns many effective values; a variable set manually can be ignored or replaced by the selected profile. Use **Developer Settings**, **Inspect configuration** and the startup log. An option supported by a reference executable is not necessarily implemented by the consolidated core.
 
-The release records **129 launcher setting IDs**. In addition to library/profile settings, the UI covers screen resolution, HDR policy, fullscreen, FIFO/Mailbox/Immediate presentation, 30/60/120 virtual vblank, GPU choice, overlay, supported native GPU residency/mapping and queue controls, CPU thread layout (`KYTY_THREAD_LAYOUT`) and opt-in real-time priorities (`KYTY_THREAD_RT`), AMM deferred VA sync batching (`KYTY_AMM_VA_BATCH`, `KYTY_AMM_U1`), AMM GTT demotion/resident packing (`KYTY_AMM_DEMOTE`, `KYTY_AMM_RESIDENT_PACK`), split 2 MiB kept-part remap (`KYTY_NATIVE_GPU_KEPT_REMAP`), per-game zswap shrinker (`Auto`/`Enabled`/`Disabled`), per-title PlayGo (`playgo`), reconstruction, frame generation, CPU affinity/nice, console language and user, keyboard/controller mapping, volume, vibration, microphone, patches and DLC paths. Unsupported options may be hidden or ignored for a selected title/backend.
+The release records **145 launcher settings**. In addition to library/profile settings, the UI covers screen resolution, HDR policy, fullscreen, FIFO/Mailbox/Immediate presentation, 30/60/120 virtual vblank, GPU choice, overlay, supported native GPU residency/mapping and queue controls, CPU thread layout (`KYTY_THREAD_LAYOUT`) and opt-in real-time priorities (`KYTY_THREAD_RT`), AMM deferred VA sync batching (`KYTY_AMM_VA_BATCH`, `KYTY_AMM_U1`), AMM GTT demotion/resident packing (`KYTY_AMM_DEMOTE`, `KYTY_AMM_RESIDENT_PACK`), split 2 MiB kept-part remap (`KYTY_NATIVE_GPU_KEPT_REMAP`), per-game zswap shrinker (`Auto`/`Enabled`/`Disabled`), per-title PlayGo (`playgo`), reconstruction, frame generation, CPU affinity/nice, console language and user, keyboard/controller mapping, volume, vibration, microphone, patches and DLC paths. Unsupported options may be hidden or ignored for a selected title/backend.
 
 <details>
 <summary><strong>Advanced runtime strategy registry — all 42 entries</strong></summary>

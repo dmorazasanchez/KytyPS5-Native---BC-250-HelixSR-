@@ -1,0 +1,31 @@
+{
+  "version": "0.2.0",
+  "validation_status": "18 core test programs, 8 start-script and tool test files, launcher self-tests on CachyOS, Ubuntu 24.04 and Fedora 43, package, ABI, hash and privacy checks passed; games as listed in VALIDATION-0.2.0.md",
+  "changes": [
+    "Main core: Superkeka's direct GPU backend, merged with MastaG bc250 b902c6b7c, Etisare dev 9a73f127a, Superkeka dev bb7f645c3 and Cralant's LSFG backend (PR 68)",
+    "Second core (kyty_emulator_taa): v0.1.9 with its GPU lock-up fixed, for HelixSR and FSR 3 frame generation on a game's own TAA / FSR 3 inputs, and for PPSA38500",
+    "HelixSR on the game's own PSSR inputs in PPSA01547 01.003.001, Ghost of Yotei 02.002.000 and Marvel's Wolverine 01.001.005, with upscaler, render size, frame generation, cheats and graphics settings live in the PS menu",
+    "Frame generation methods on the PSSR route: Native-motion, MAKO, LSFG and FSR 3",
+    "Default routes need glibc 2.38 and no particular libstdc++; tested on Ubuntu 24.04 and Fedora 43",
+    "Net for unmapped sparse pages on by itself on kernels without the BC-250 page-table patches (PR 20)",
+    "GPU lock-up after 61 empty stream closes fixed; Marvel's Wolverine frame pacing restored; Demon's Souls keeps the console's full memory",
+    "Zswap shrinker Auto on only for Ghost of Yotei, Demon's Souls and Marvel's Wolverine",
+    "Games isolated from the network by default (PR 69)"
+  ],
+  "limitations": [
+    "PPSA38500 01.002.001 was not tested with this version; it stays on v0.1.9's core and settings.",
+    "HelixSR and frame generation on TAA / FSR 3 inputs run on the second core; Native-motion, MAKO and LSFG need the PSSR route.",
+    "The 0.1.0 fallback routes and the MastaG reference engine need glibc 2.44.",
+    "HelixSR, DLSS, MAKO and Lossless Scaling files are not included.",
+    "The per-game zswap shrinker needs the optional helper (--install-zswap-helper)."
+  ],
+  "validation": {
+    "core_tests": "18/18 programs passed",
+    "packaging_tests": "8/8 selector, pacing, WinMap, MastaG defaults, updater, doctor, skip-guard and protected-fix test files passed",
+    "launcher_verify": "all launcher self-tests passed on CachyOS, Ubuntu 24.04 and Fedora 43",
+    "package_audit": "check-package.py, check-native-abi.py, file hashes and the scan for local paths and private data passed",
+    "games": "see VALIDATION-0.2.0.md",
+    "trainer": "integrated offline trainer unchanged from v0.1.9 (local in-memory guard derivation)",
+    "external_weapon_patch": "not bundled"
+  }
+}

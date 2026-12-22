@@ -8,10 +8,10 @@ import unittest
 
 
 class MergedSelectorTest(unittest.TestCase):
-    def select(self, title="PPSA38500", **overrides):
+    def select(self, title="PPSA01547", **overrides):
         return self.run_selector(title, **overrides)[0]
 
-    def run_selector(self, title="PPSA38500", **overrides):
+    def run_selector(self, title="PPSA01547", **overrides):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             packaging = Path(__file__).resolve().parent
@@ -29,7 +29,7 @@ class MergedSelectorTest(unittest.TestCase):
             return got, reported
 
     def test_title_performance_defaults(self):
-        for title in ("PPSA38500", "PPSA01547", "PPSA29660"):
+        for title in ("PPSA01547", "PPSA29660"): # (PPSA38500 keeps 0.1.9 core and settings)
             with self.subTest(title=title):
                 got = self.select(title)
                 self.assertEqual(got["KYTY_FRAMEPOOL_GROW"], "1")

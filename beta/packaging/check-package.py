@@ -176,7 +176,7 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
         for title, name in (('PPSA38500', 'PPSA38500-01.002.001-f32c890c6adf.json'), ('PPSA01547', 'PPSA01547-01.003.001-c6ffaa504ac5.json')):
             profile.write_text(json.dumps({'game': json.loads((bundle/'upscalers/title-profiles'/name).read_text())['game']}))
             pssr = dict(hlx, KYTY_BC250_TITLE_ID=title, KYTY_UPSCALER='hlx_dlss_e')
-            route(pssr, title + ' on PSSR', 'kyty_emulator_gta_vi', ['KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_PSSR_LIVE=1', 'KYTY_FRAMEGEN=fsr3'])
+            route(pssr, title + ' on PSSR', 'kyty_emulator_taa' if title == 'PPSA38500' else 'kyty_emulator_gta_vi', ['KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_PSSR_LIVE=1', 'KYTY_FRAMEGEN=fsr3'])
         route(dict(pssr, KYTY_UPSCALER='hlx_fsr4', KYTY_UPSCALE_PRESET='quality', KYTY_UPSCALE_OUTPUT='1440'), 'PPSA01547 with other settings starts on PSSR', 'kyty_emulator_gta_vi',
               ['KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_UPSCALER=hlx_fsr4', 'KYTY_UPSCALE_PRESET=performance'], ['KYTY_UPSCALE_OUTPUT='])
     else:
@@ -199,7 +199,7 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
         route(dict(gta, KYTY_UPSCALE_PRESET=preset, KYTY_FRAMEGEN='off'), f'PPSA38500 {preset} without FG',
               'kyty_emulator_taa', ['KYTY_FRAMEGEN=off', f'PPSA38500-render-{preset}'],
               ['KYTY_FRAMEGEN_WORKING_HEIGHT='])
-    route(dict(gta, KYTY_UPSCALER='game'), 'PPSA38500 with Game TAA', 'kyty_emulator_gta_vi',
+    route(dict(gta, KYTY_UPSCALER='game'), 'PPSA38500 with Game TAA', 'kyty_emulator_taa',
           ['KYTY_UPSCALER=game', 'KYTY_FRAMEGEN=off'], ['KYTY_RENDER_PRESET_PATCH='])
     game['sha256'] = '0' * 64
     profile.write_text(json.dumps({'game': game}))

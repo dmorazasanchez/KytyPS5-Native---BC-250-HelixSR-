@@ -2,13 +2,26 @@
 
 [← Project README](../README.md) · [Documentation index](../README.md#documentation)
 
+## Which route a game takes
+
+| Game | HelixSR inputs | Frame generation | Changes in the PS menu |
+| --- | --- | --- | --- |
+| PPSA01547 01.003.001 | the game's PSSR call | Native-motion, FSR 3, MAKO, LSFG | live |
+| Ghost of Yōtei 02.002.000, Marvel's Wolverine 01.001.005 | PSSR on **Auto**; `HelixSR inputs = TAA` for the older route | same; FSR 3 on the older route | live; next launch on the older route |
+| PPSA38500 01.002.001 | PSSR with DLSS, Performance, 4K; otherwise TAA | FSR 3; the other methods use the new core (not tested) | live |
+| ASTRO BOT, Demon's Souls and other games with a verified profile | the game's TAA or FSR 3 inputs | FSR 3 | next launch |
+
+The main core runs the game's GPU command buffers in place and supports HelixSR and frame generation on PSSR inputs. For the TAA and FSR 3 inputs the package includes v0.1.9's core as a second one. The start script picks it and says so in the log. With the game's own upscaler every game except PPSA38500 uses the main core.
+
+**Automatic** frame generation turns on together with HelixSR. LSFG needs your own `Lossless.dll` and a library built from `tools/kyty-lsfg`. The MAKO model is downloaded only after you accept its license (CC BY-NC 4.0).
+
 ## Graphics, reconstruction and frame generation
 
 Three settings describe different parts of the graphics pipeline.
 
 1. **Render resolution** controls the internal rendered image where the title allows it. With an HLX ratio preset, internal rendering is relative to the selected reconstruction output.
 2. **Reconstruction output** is the image size produced by the selected upscaler. **Use screen resolution** follows the screen setting. A supported preset can reconstruct at an intermediate size such as 1440p or 1800p before output scaling.
-3. **Display resolution and refresh rate** describe the presentation target. The compositor and display decide which output modes, HDR and VRR capabilities are available. Note that Kyty's VRR (`KYTY_VRR`, auto-following Gamescope's `GAMESCOPE_VRR_FEEDBACK`) is host-side flip pacing rather than a guest-reported PS5 VRR mode (so games' in-game VRR toggles remain greyed out). When native FSR 3.1 frame generation is active, `0.1.2` automatically pauses VRR pacing so fixed-rate interpolation ticks run without double-present bursts or dynamic-FG stalls. Opt-in display vblank lead (`KYTY_VBLANK_LEAD_MS`, default `0` ms / Off) is available under **Developer → Presentation and frame pacing** for fixed-rate runs.
+3. **Display resolution and refresh rate** describe the presentation target. The compositor and display decide which output modes, HDR and VRR capabilities are available. Note that Kyty's VRR (`KYTY_VRR`, auto-following Gamescope's `GAMESCOPE_VRR_FEEDBACK`) is host-side flip pacing rather than a guest-reported PS5 VRR mode (so games' in-game VRR toggles remain greyed out). When native FSR 3.1 frame generation is active, Kyty automatically pauses VRR pacing so fixed-rate interpolation ticks run without double-present bursts or dynamic-FG stalls. Opt-in display vblank lead (`KYTY_VBLANK_LEAD_MS`, default `0` ms / Off) is available under **Developer → Presentation and frame pacing** for fixed-rate runs.
 
 For a new title, start with **Game default** reconstruction. This lets the title use its native TAA or reconstruction path. After setup, **Automatic** can select HLX FSR 4 for a compatible title. **HLX / FSR 4** and **HLX / DLSS (Model E)** request specific methods. The launcher keeps the saved selection and reports the effective game-native fallback when a requested component is unavailable. Some resolution and reconstruction changes apply on the next launch.
 
@@ -69,7 +82,7 @@ In **Upscaling & Frame Generation**, use **Frame Generation → FSR 3 · 2×** o
 **Fixed 2×** doubles presentation frames. **Adaptive 60 FPS** aims for a 60 FPS presentation target. The two Lossless Scaling modes use the MAKO presentation layer and need a compatible `Lossless.dll` from your own Lossless Scaling installation. Kyty can detect it in a Steam library or import it explicitly:
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --setup-lossless "/path/to/Lossless.dll"
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --setup-lossless "/path/to/Lossless.dll"
 ```
 
 Choose one frame generator for troubleshooting. Active Lossless Scaling takes precedence over native FSR 3.1. If its DLL is unavailable, the launcher reports that the requested frame generation is off. Try the game with frame generation **Off** first if you see ghosting, uneven pacing, black screens or memory pressure.
@@ -84,7 +97,7 @@ You can play with game-native graphics before setting up anything here.
 2. Register Proton and import the ZIP. Keep the Proton directory in place because Kyty registers it by path.
 
    ```bash
-   ./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --import-upscalers \
+   ./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --import-upscalers \
      --proton "/path/to/Proton/files" \
      --helix-zip "/path/to/HelixSR-3.4.1.zip"
    ```
@@ -98,7 +111,7 @@ The official ZIP SHA-256 is `31ab3fcee0aa385712c123c6717dc579c60aeaeff40f705dbe9
 Register Proton and have the same official HelixSR ZIP available. Run this explicit setup from a terminal:
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage \
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage \
   --setup-helix-dlss "/path/to/HelixSR-3.4.1.zip"
 ```
 

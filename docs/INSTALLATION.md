@@ -4,12 +4,12 @@
 
 ## Start here
 
-1. Download the AppImage and `SHA256SUMS` from the published 0.1.1 release.
+1. Download the AppImage and `SHA256SUMS` from the [latest release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest).
 2. In the download directory, make the AppImage executable and start it.
 
    ```bash
-   chmod +x KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage
-   ./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage
+   chmod +x KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage
+   ./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage
    ```
 
 3. In the launcher, choose **Add Game Folder**. Pick a directory containing `eboot.bin`, a supported archive, or the parent directory of your library. Then select a game and choose **Play**.
@@ -23,16 +23,16 @@ If you downloaded both containers and the companion files, run the full checksum
 
 ```bash
 sha256sum -c SHA256SUMS
-grep -F '  KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage' SHA256SUMS | sha256sum -c -
+grep -F '  KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage' SHA256SUMS | sha256sum -c -
 ```
 
 If mounting the AppImage fails, use its extract-and-run mode. The TAR offers an extracted directory you can keep.
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --appimage-extract-and-run
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --appimage-extract-and-run
 
-tar -xzf KytyPS5-Native-BC-250-0.1.1-x86_64.tar.gz
-./KytyPS5-Native-BC-250-0.1.1-x86_64/AppRun
+tar -xzf KytyPS5-Native-BC-250-0.2.0-x86_64.tar.gz
+./KytyPS5-Native-BC-250-0.2.0-x86_64/AppRun
 ```
 
 Use the same options shown below with `AppRun` in the extracted directory.
@@ -41,10 +41,10 @@ Use the same options shown below with `AppRun` in the extracted directory.
 
 - **Hardware** is an AMD BC-250 with an x86-64-v3 CPU. Available cores, compute units, VRAM and GTT vary by board and host configuration.
 - **Driver stack** is a BC-250-capable AMDGPU/KFD kernel, Mesa RADV, the Vulkan loader, and read/write access to the matching `/dev/dri/renderD*` and `/dev/kfd`. The host supplies GPU queues, memory mappings and synchronization. Newer kernels exposing `amdgpu.bc250_prt_remainder_huge=Y` (`7.3.7-2.481+` / patch `0040`/`0039`) are detected automatically; older kernels remain supported via automatic kept-part remap fallback.
-- **Userspace** for the complete package imports glibc **2.44**, GLIBCXX **3.4.35**, and CXXABI **1.3.13**. The consolidated fast and serial cores (and `kyty-zswap-helper` / `kyty-zswap-lease`) themselves import at most glibc **2.38**. Compatibility graphics and reference routes contribute to the higher package floor. The bundle includes .NET and Python.
+- **Userspace**: glibc **2.38** or newer for the launcher and all default routes. The C++ runtime is linked into the current cores; for the older ones the package carries its own copy and uses it only where the system has no GLIBCXX_3.4.35. The 0.1.0 fallback routes (`KYTYPS5_LEGACY_UPSCALER_BACKEND=1`) and the MastaG reference engine need glibc 2.44. .NET and Python are included.
 - **Desktop and input** use the host display, audio and input services. Use X11 or an Xwayland-enabled session for the launcher. DualSense discovery depends on the system exposing the controller to SDL.
 
-Validation used CachyOS BC-250 kernel `7.3.7-2.481-cachyos-bc250` (`bc250-fixes 1-5`), glibc 2.44 and Mesa RADV for GFX1013. The tested board has 40 active compute units, 512 MiB VRAM, 14 GiB GTT, 16 GB swapfile, `zswap.enabled=Y`, and `zswap.shrinker_enabled=N`. The validation report covers package/ABI audits, clean-XDG portability for both AppImage and TAR, launcher self-tests (`201/201`), ACM audio tests (`7/7` async & sync), zswap helper concurrency/recovery tests (`48/48`), and live multi-game regressions run directly from the built `0.1.1` AppImage. [Validation report](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/download/v0.1.1/VALIDATION-0.1.1.md)
+Games are tested on CachyOS with a BC-250 kernel and Mesa RADV, on a board with 40 active compute units, 512 MiB VRAM, 14 GiB GTT, swap and zswap. What was tested for this release is in the [validation report](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/blob/v0.2.0/VALIDATION-0.2.0.md).
 
 ## Host preparation and memory
 
@@ -57,7 +57,7 @@ The BC-250 is a shared-memory CPU/GPU system. The board normally has 16 GB of ph
 | GTT | `ttm.pages_limit=3670016` corresponds to 14 GiB with 4 KiB host pages. Insufficient addressable memory can prevent large titles from loading. |
 | Compute units | The validation board has 40 active CUs. Other boards can differ; a setting cannot unlock physically unavailable units. |
 | GPU clock governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor) can manage the board's GPU clocks. Use frequencies, voltages and cooling suitable for your own board; no overclock is applied automatically. |
-| Swap and zswap | Keep a sensible host memory policy. Dedicated Gaming Mode permits swap by default. On 16 GB boards, Ghost of Yōtei and Demon's Souls with HelixSR and frame generation benefit from enabling the zswap shrinker during play, while heavy streaming titles prefer it off. Version 0.1.1 adds per-game **Auto / Enabled / Disabled** zswap shrinker control backed by an optional, opt-in lease helper (`--install-zswap-helper` / `--uninstall-zswap-helper`) that restores the exact host value on exit, crash, or restart without changing boot parameters. |
+| Swap and zswap | Keep swap and zswap on: large games fill the shared memory. **Auto** turns the zswap shrinker on only for the games that need it (Ghost of Yōtei, Demon's Souls, Marvel's Wolverine), off for PPSA38500, and does not touch it for any other game. **Enabled** and **Disabled** set it per game. This needs the optional helper (`--install-zswap-helper` / `--uninstall-zswap-helper`), which puts the host's value back on exit, crash or restart and changes no boot parameters. |
 | Compositor | A lightweight dedicated session leaves more memory than a full desktop with background applications. Actual savings vary; no guaranteed idle-RAM or FPS figure is claimed. |
 
 ### Configure a supported host
@@ -65,19 +65,19 @@ The BC-250 is a shared-memory CPU/GPU system. The board normally has 16 GB of ph
 First inspect your machine from a terminal in Desktop Mode:
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --doctor
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --prepare-system --status
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --prepare-system --dry-run
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --install-zswap-helper --dry-run
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --doctor
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --prepare-system --status
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --prepare-system --dry-run
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --install-zswap-helper --dry-run
 ```
 
-If the driver is appropriate and required settings are missing, review the proposed changes, then run `--prepare-system` with administrator access and reboot. The tool detects known Limine, GRUB, SteamOS and rpm-ostree configuration styles, records its changes, and installs the `kyty-lodhw` helper. Installer detection is not a claim that the 0.1.1 binaries have been validated on every distribution. It does not install a new kernel, flash firmware or set an overclock.
+If the driver is appropriate and required settings are missing, review the proposed changes, then run `--prepare-system` with administrator access and reboot. The tool detects known Limine, GRUB, SteamOS and rpm-ostree configuration styles, records its changes, and installs the `kyty-lodhw` helper. That a system is detected does not mean games were tested on it. It does not install a new kernel, flash firmware or set an overclock.
 
 To enable automatic per-game zswap shrinker switching without changing boot parameters or granting broad passwordless root, optionally install the narrowly scoped lease helper:
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --install-zswap-helper
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --uninstall-zswap-helper
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --install-zswap-helper
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --uninstall-zswap-helper
 ```
 
 | Managed setting | Purpose |
@@ -90,21 +90,30 @@ To enable automatic per-game zswap shrinker switching without changing boot para
 | `kyty-lodhw.service` | Optional privileged GPU-register helper, installed separately from ordinary game processes. |
 | `kyty-zswap-helper.service` | Optional opt-in per-game zswap shrinker lease service (`--install-zswap-helper` / `--uninstall-zswap-helper`). |
 
-Existing conflicting values are reported for review; do not blindly copy module arguments from another kernel. After reboot, inspect `--prepare-system --status` and `--doctor` again. `--prepare-system --revert` reverses managed changes; reboot afterwards. For manual upstream driver information see [BC-250 AMDGPU notes](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/blob/v0.1.1/tools/bc250-amdgpu/README.md).
+Existing conflicting values are reported for review; do not blindly copy module arguments from another kernel. After reboot, inspect `--prepare-system --status` and `--doctor` again. `--prepare-system --revert` reverses managed changes; reboot afterwards. For manual upstream driver information see [BC-250 AMDGPU notes](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/blob/v0.2.0/tools/bc250-amdgpu/README.md).
 
-**Other distributions:** older betas were tested on SteamOS, but the complete 0.1.1 package has newer library requirements. The AppImage is not a statically linked universal Linux binary. SteamOS, Bazzite, Fedora and other Arch variants must satisfy the ABI and host-driver requirements; they are not claimed as validated 0.1.1 targets.
+### Other distributions
+
+The package starts on Ubuntu 24.04 and Fedora 43: all launcher self-tests pass there and every default core loads. Games were not run on them. Besides a BC-250 kernel, Mesa RADV, X11 or Xwayland and PipeWire or PulseAudio, a minimal system may lack these libraries:
+
+```bash
+sudo dnf install libicu libsamplerate mesa-libgbm libdecor      # Fedora
+sudo apt install libicu74 libsamplerate0 libgbm1                # Ubuntu 24.04
+```
+
+On a kernel without the BC-250 page-table patches the emulator turns on a safety net for unmapped sparse pages by itself (`KYTY_NATIVE_GPU_PRT_NET_UNSYNC=0` turns it off). SteamOS and Bazzite have not been tested with this version.
 
 ## Dedicated PS5 Gaming Mode
 
-The **0.1.1** optional session uses the host's **Gamescope DRM backend**, Xwayland, a private session bus and PipeWire audio instead of the previous standalone Labwc-based Minimal Mode installer. It is separate from Steam Game Mode and from the developer's personal Limine boot entries. The supported installation is through the release itself; no personal paths or existing developer boot configuration are required.
+The optional session uses the host's **Gamescope DRM backend**, Xwayland, a private session bus and PipeWire audio instead of the previous standalone Labwc-based Minimal Mode installer. It is separate from Steam Game Mode and from the developer's personal Limine boot entries. The supported installation is through the release itself; no personal paths or existing developer boot configuration are required.
 
 Save all desktop work first: entering the dedicated session closes desktop applications and switches the system session. A compatible host needs Gamescope with DRM, `--expose-wayland`, and `--xwayland-count` support, Xwayland, D-Bus, PipeWire, pipewire-pulse, WirePlumber, polkit and systemd 256 or later with a supported PAM login policy. The installer performs host preflight checks. If these are missing, use ordinary desktop or Steam Game Mode instead.
 
-In **0.1.2**, Dedicated PS5 Gaming Mode defaults to fixed-refresh DRM output (without forcing `--adaptive-sync`) so static launcher GUI input (mouse/keyboard) does not trigger display VRR/LFC re-sync blanking on sensitive HDMI/DP panels. Pass `--adaptive-sync`, `--force-composition`, or `--disable-layers` to `--install-gaming-mode` (or edit `/etc/ps5-minimal/compositor.conf` or `~/.config/KytyPS5-Beta/gaming-mode.conf`) if you want to opt into VRR or adjust Gamescope plane composition.
+Dedicated PS5 Gaming Mode defaults to fixed-refresh DRM output (without forcing `--adaptive-sync`) so static launcher GUI input (mouse/keyboard) does not trigger display VRR/LFC re-sync blanking on sensitive HDMI/DP panels. Pass `--adaptive-sync`, `--force-composition`, or `--disable-layers` to `--install-gaming-mode` (or edit `/etc/ps5-minimal/compositor.conf` or `~/.config/KytyPS5-Beta/gaming-mode.conf`) if you want to opt into VRR or adjust Gamescope plane composition.
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.2-x86_64.AppImage --install-gaming-mode --dry-run
-./KytyPS5-Native-BC-250-0.1.2-x86_64.AppImage --install-gaming-mode
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --install-gaming-mode --dry-run
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --install-gaming-mode
 ```
 
 The installer requires administrator access for system integration. Keep the release in its permanent location. Open the installed PS5 Minimal/Gaming Mode menu entry. During a normal game launch, the controller-first GUI can exit to free resources, a supervisor keeps the session alive, and the launcher reopens when the game exits. Closing the entire launcher or requesting Return to Desktop Mode leaves the session; the health mechanism attempts to restore the desktop on failure. Standalone Gamescope is not a full desktop window manager, and desktop-style Alt+Tab is not guaranteed.

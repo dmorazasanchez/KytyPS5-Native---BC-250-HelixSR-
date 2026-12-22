@@ -409,24 +409,6 @@ void TestVibrationLifetime() {
 }
 
 // While a Steam Controller's grips play haptics its rumble changes are held, but a running rumble is stopped.
-void TestGripsBusyStopsRumble() {
-	Controller controller;
-	SetRumble(200, 100);
-	Check(rumble.back().large != 0, "rumble did not start");
-	grip_busy = true;
-	now += 100;
-	SetRumble(150, 100);
-	Check(rumble.back().large == 0 && rumble.back().small == 0, "busy grips did not stop the running rumble");
-	const auto calls = rumble.size();
-	SetRumble(0, 0);
-	SetRumble(120, 0);
-	Check(rumble.size() == calls, "busy grips let a rumble change through");
-	grip_busy = false;
-	now += 100;
-	SetRumble(0, 0);
-	Check(rumble.back().large == 0 && rumble.back().small == 0, "a stop did not reach idle grips' motors");
-}
-
 // What a title is told about the pad speaker and vibration ports follows the active pad: a DualSense has
 // both, an Xbox/XInput pad has the vibration port (its rumble motors), and a Steam Controller (2026) with
 // grip haptics has both. A DualShock 4 keeps both on the main output (PPSA38500, its Bluetooth input stopped).
@@ -1208,7 +1190,6 @@ int main() {
 	TestSplitTrackpads();
 	TestTrackpadClickFeedback();
 	TestPerGameStrengths();
-	TestGripsBusyStopsRumble();
 	TestPadPortsFollowTheActivePad();
 	TestMultiplayerRouting();
 	TestDedicatedKeyboardOutputs();

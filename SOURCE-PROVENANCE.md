@@ -1,3 +1,24 @@
+# v0.2.0 public release
+
+- **Main core** (`emulator/elf/kyty_emulator_native` and `kyty_emulator_gta_vi`, the same file) and **launcher**: built from the tagged source. The commit is in `BUILD-MANIFEST.json` and in the core's version string (`v0.2.0-<commit>`). Merged upstreams: Superkeka dev `bb7f645c3` (with the direct backend of 2026-12-18), MastaG bc250 `b902c6b7c`, Etisare dev `9a73f127a`, Cralant's LSFG backend (PR 68).
+- **TAA core** (`emulator/elf/kyty_emulator_taa`): tag `v0.1.9` plus the two patches in `beta/packaging/taa-core`, also published as branch [`release/v0.2.0-taa-core`](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/tree/release/v0.2.0-taa-core). Version string `v0.2.0-taa-66c57559`.
+- **`runtime/libstdcxx/libstdc++.so.6`**: Arch Linux's GCC runtime (GPL-3.0-or-later with the GCC Runtime Library Exception), used only by the older cores on systems without GLIBCXX_3.4.35.
+- **`bin/kyty-zswap-lease`**: built from `tools/bc250-zswap` of the tagged source.
+- Everything else (older cores, reference engines, HLX and system helpers, trainer, .NET, Python, FFmpeg) is byte for byte that of v0.1.9; hashes in `BUILD-MANIFEST.json`, origins below.
+- Not included, built or downloaded by the user: HelixSR and DLSS files, the MAKO model, `libkyty-lsfg.so` (source in `tools/kyty-lsfg`).
+
+# v0.1.9 public release
+
+Source commit `2c9442b760aabbd0e869b8c90cf906f89c591e27`, branch `release/v0.1.9`. Main core and launcher built from it; the FSR-only KHL2 helper (`upscalers/helper-khl2/hlx_server.exe.so`, SHA-256 `22f1e3c123f50ab5b301137bf15df39d566215419a7fc23b2b3aa91278f07fe5`) from `beta/hlx-helper/build.sh --fsr-only`. Everything else unchanged from v0.1.8.
+
+# v0.1.8 public preview
+
+Source `449643ec605b39715396e7e7e0064b7047bb24f5`. Launcher rebuilt. Bundled trainer built from `trainer/` with no ELF input or extracted native guard table; see the trainer README and included licences.
+
+# v0.1.7 public preview
+
+Source `31d7c1df4f7c8af35ca15ba4c1735e1cb6f54c4a`. Main core and launcher rebuilt, compatibility executables inherited.
+
 # v0.1.5 upstream integration
 
 The consolidated fast and serial cores were compiled from ec216b253a2d24816de677b8a3df8cfbbf6f5f08 (Git tree 95e6137e15b30843fe08ff71aaedfb65907aa84a) with Clang Release, native upscaler and portable libm enabled, ZAR LZ4 enabled, and KYTY_ZARCHIVE_FAST respectively ON and OFF. The final source snapshot adds release metadata only. The previous v0.1.4 package supplies the unchanged launcher, compatibility routes, dependencies and helpers. MastaG upstream changes 03b3005f, 084f2a0d, 2c9c6ec9 and 16d6306e are cherry-picked or adapted with attribution in the integration history. The original trainer plugin is not redistributed; the existing verified official download and offline checks are retained. The source archive includes integrated source, build scripts and pinned gitlinks; earlier inherited binary provenance follows.

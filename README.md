@@ -2,13 +2,27 @@
 
 [![Support development on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20development-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/davidmorazasanchez)
 
-A free, open-source community fork of **[Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native)**, integrating [MastaG's BC-250 work](https://github.com/MastaG/KytyPS5-Native), [Lonewolf's HelixSR](https://github.com/lonewolf0622/HelixSR), and our own launcher, graphics, performance and compatibility improvements.
+A free, open-source community fork of **[Superkeka's KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native)**, integrating [MastaG's BC-250 work](https://github.com/MastaG/KytyPS5-Native), [Etisare's development line](https://git.positron.app/Etisare/KytyPS5-Native), [Lonewolf's HelixSR](https://github.com/lonewolf0622/HelixSR), and our own launcher, graphics, performance and compatibility improvements.
 
 Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural models are included.
 
-[**Download v0.1.9 release**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9) · [Stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
+[**Download v0.2.0**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.2.0) · [Latest release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
 
-**Latest stable release: [v0.1.9](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9).** Available through the stable updater or direct download.
+## What is new in v0.2.0
+
+- **New GPU core.** Superkeka's direct backend runs a game's GPU command buffers in place instead of translating them first. It is merged with MastaG's BC-250 line and Etisare's development line: about 1,160 commits since v0.1.9.
+- **Runs on more systems.** The launcher and all default routes need glibc 2.38 instead of 2.44. The complete package starts on Ubuntu 24.04 and Fedora 43 (package checks; games were tested on CachyOS). Kernels without the BC-250 patches get a safety net for unmapped memory pages automatically.
+- **HelixSR on the game's own PSSR inputs in three more games:** PPSA01547 01.003.001, Ghost of Yōtei 02.002.000 and Marvel's Wolverine 01.001.005. The PS menu switches HLX FSR 4 / DLSS Model E, render size, frame generation, cheats and graphics settings while the game runs.
+- **More frame generation methods in those games:** Native-motion (uses the game's own motion vectors, the cheapest one in our benchmark), MAKO and LSFG, next to FSR 3. All other games keep FSR 3.
+- **Everything else keeps HelixSR and FSR 3 frame generation** on v0.1.9's core, which is included as a second core and chosen automatically at the start.
+- **Fixes:** a GPU lock-up that v0.1.9 also has, frame pacing in Marvel's Wolverine, shadows with Native-motion.
+- **Memory:** Auto turns the zswap shrinker on only for the games that need it: Ghost of Yōtei, Demon's Souls and Marvel's Wolverine.
+- **Privacy:** games are isolated from the network by default (`KYTY_NET_OFFLINE_ISOLATE=0` turns that off).
+
+What was tested, and what was not, is in the [validation report](VALIDATION-0.2.0.md). Details are in the [changelog](CHANGELOG.md). No universal FPS improvement is claimed.
+
+<details>
+<summary><strong>Earlier versions</strong></summary>
 
 ## What is new in v0.1.9
 
@@ -52,11 +66,13 @@ The AppImage and portable TAR have passed package and launcher checks. Actual is
 - **Community patches:** expanded, version-checked patch support with original author attribution, shared-hook deduplication, conflict checks, and clear resolution ownership between game-native rendering and Helix. Restart to apply reconstruction changes and multi-byte patch hooks.
 - **Archive playback and conversion:** folders, ZAR, fast ZAR and KYL4/LZ4; fast and serial readers, verified archive conversion and per-game profiles.
 - **Recovery and diagnostics:** save backups, Safe Launch, crash diagnostics, Graphics Lab A/B comparisons, AutoTune, rendered/displayed FPS and frametime monitoring, optional per-game memory management and launcher Hardware Centre.
-- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. The stable channel now detects v0.1.9. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
+- **Built-in updates:** verified AppImage downloads, atomic installation and rollback. Saves, profiles, custom patches and optional trainer files remain in user data. The older public v0.1.1 requires a manual installation of an updater-enabled version first.
+
+</details>
 
 ## Getting started
 
-1. Download the AppImage and SHA256SUMS from the [v0.1.9 release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.1.9) or the [stable release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest).
+1. Download the AppImage and SHA256SUMS from the [latest release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest).
 2. Verify the checksum, make the AppImage executable and launch it.
 3. Add a folder or archive containing your legally obtained game files.
 4. Start with the Dmorazasanchez performance profile, game-native graphics and frame generation off. Set up optional HelixSR separately if desired.
@@ -65,20 +81,26 @@ AppImage and portable TAR packages are available. If FUSE is unavailable, use `-
 
 ## Requirements
 
-AMD BC-250 (x86-64-v3), compatible AMDGPU/KFD kernel, Mesa RADV/Vulkan, and X11 or Xwayland. CachyOS is the tested distribution; other distributions must meet the host driver and library requirements. The full bundle currently requires glibc 2.44, GLIBCXX 3.4.35 and CXXABI 1.3.13 (the current native core imports glibc 2.44). Use the built-in system doctor before changing kernel or memory settings.
+- AMD BC-250 with a kernel that supports it (AMDGPU/KFD), Mesa RADV, and X11 or Xwayland.
+- glibc 2.38 or newer: for example CachyOS, Arch, Fedora 40+, Ubuntu 24.04+. The C++ runtime is included.
+- Outside Arch-based systems a few libraries may be missing; see [Other distributions](docs/INSTALLATION.md#other-distributions).
+
+CachyOS is where the games are tested. Use the built-in system doctor (`--doctor`) before changing kernel or memory settings.
 
 ## Tested games
 
-Historical BC-250 gameplay observations, not guaranteed frame rates. See the [compatibility guide](docs/COMPATIBILITY.md) and release validation reports.
+Observations on one BC-250, not guaranteed frame rates. "Played" means longer sessions on the 0.2.0 development line, "started" a run of about a minute from the release candidate.
 
-| Game | Historical gameplay observations |
-| --- | --- |
-| ASTRO BOT | Up to 60 FPS; optional Helix reconstruction. |
-| Demon's Souls | Performance mode up to 60 FPS; cinematic mode around 30 FPS, or 60 displayed FPS with FG. |
-| Ghost of Yōtei | Performance mode up to 60 FPS; quality and RT modes around 30 FPS, or 60 displayed FPS with FG. |
-| Marvel's Wolverine | Performance mode up to 60 FPS; fidelity mode around 30 FPS, or 60 displayed FPS with FG. |
+| Game | Version | Tested for v0.2.0 |
+| --- | --- | --- |
+| PPSA01547 | 01.003.001 | Played with HelixSR DLSS on PSSR, Native-motion and FSR 3 frame generation, cheats and live settings. |
+| Ghost of Yōtei | 02.002.000 | Played with HelixSR DLSS and FSR 4 on PSSR, frame generation, live render size, cheats and graphics settings. |
+| Marvel's Wolverine | 01.001.005 | Played with HelixSR on PSSR, frame generation, live render size. |
+| ASTRO BOT | 01.018.000 | Started: about 60 FPS, plain and with HelixSR FSR 4 Quality (1440p to 4K). |
+| Demon's Souls | 01.007.000 | Started: 60 FPS plain; 30 rendered / 60 displayed with HelixSR FSR 4 and FSR 3 frame generation. |
+| PPSA38500 | 01.002.001 | Not tested with v0.2.0. It stays on v0.1.9's core and settings, with the lock-up fix. |
 
-The v0.1.3 release passed 9 fast-core regression tests, a serial archive test, 202 package checks, 283 launcher checks, and 4 updater tests. A real AppImage update and rollback from the installed development v0.1.2 passed in an isolated environment, with test user data preserved. A clean gameplay session with the revised trainer ran for over 12 minutes and exited without a recorded GPU reset or guest exception. The maintainer also successfully tested different trainer actions. Not every individual option or multi-hour endurance is guaranteed. The [source provenance reconciliation](SOURCE-PROVENANCE.md) links the recovered historical build records and verifies matching inherited binary hashes.
+See the [compatibility guide](docs/COMPATIBILITY.md) for older observations.
 
 ## Decky plugin installation
 
@@ -103,10 +125,12 @@ To use the optional Steam Gaming Mode plugin in `decky-plugin/`:
 This is a community integration, not the original emulator or reconstruction technology. Credit belongs to the original authors.
 
 - [Original Kyty / InoriRus](https://github.com/InoriRus/Kyty) and [KytyPS5 contributors](https://github.com/KytyPS5/KytyPS5), including nmzik.
-- [Superkeka](https://github.com/superkeka/KytyPS5-Native) — native emulator, compatibility and foundational GPU work.
+- [Superkeka](https://github.com/superkeka/KytyPS5-Native) — native emulator, direct GPU backend, compatibility and foundational GPU work.
+- [Etisare / erewego](https://git.positron.app/Etisare/KytyPS5-Native) — development line: GPU, presentation, PSSR and compatibility work.
 - [MastaG](https://github.com/MastaG/KytyPS5-Native) and [BC-250 kernel contributors](https://github.com/MastaG/linux-cachyos-bc250) — driver, memory, streaming, audio and synchronization improvements.
 - [Lonewolf0622](https://github.com/lonewolf0622/HelixSR) — original HelixSR project. Neon — graphics and performance integration; David / dmorazasanchez — integration, testing, launcher and packaging.
 - [XeMo / OnlyMoisties](https://github.com/OnlyMoisties/basic-menu-src) — original BasicMenu trainer. The integration is free, open source and retains original offline/version checks. Font credit: Daniel Hepper, based on Marcel Sondaar.
+- Contributors merged for v0.2.0 include humdrum725, Teo, Cralant (LSFG, ambisonics), txjc06 (network isolation), Sferralove (.pkg reader), huntyh, onlinermm, moi952, Kim Hagen, kalpak, addigaz, ebowwa (PR 20), Antonio Maglione and Connor Howell (controllers). The [changelog](CHANGELOG.md) names more.
 - Community patch authors, including GeeOhGee, TeeKay87, ZiZc3, Criminal, HSgod, idarius, TaPiOn-, k4k0gh0st, deFIATer/czupryneq, OverkillLabs3, Eizovoid, zer0day, Celogamez, Wander, Yharnam, ToKaMaK0 and other contributors. Upstream patch sources include [HEN-Cheats-Collection](https://github.com/TeeKay87/HEN-Cheats-Collection), [VI-Patch](https://github.com/ZiZc3/VI-Patch) and [KytyPS5 Modules](https://kytyps5.github.io/KytyPS5-Modules/). Individual catalog entries preserve their upstream credits.
 - [AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), [Exzap ZArchive](https://github.com/Exzap/ZArchive), [Zstandard](https://github.com/facebook/zstd), [LZ4](https://github.com/lz4/lz4), [Eugenio Segala / MAKO](https://github.com/eugeniosegala/MAKO), SharpEmu frontend, and Valve, AMDGPU/DRM and Linux contributors.
 

@@ -1,3 +1,36 @@
+# KytyPS5 Native BC-250 0.2.0
+
+## Highlights
+
+- **New GPU core.** Superkeka's direct backend runs a game's GPU command buffers in place. Merged with MastaG's BC-250 line and Etisare's development line, about 1,160 commits since 0.1.9.
+- **Runs on more systems.** glibc 2.38 is enough (0.1.9 needed 2.44). The package starts on Ubuntu 24.04 and Fedora 43.
+- **HelixSR on the game's own PSSR inputs** in PPSA01547 01.003.001, Ghost of Yōtei 02.002.000 and Marvel's Wolverine 01.001.005. Upscaler, render size, frame generation, cheats and graphics settings change live in the PS menu.
+- **New frame generation methods there:** Native-motion, MAKO and LSFG, next to FSR 3.
+- **All other games keep HelixSR and FSR 3** on 0.1.9's core, which is included and chosen automatically.
+- **Fixed:** a GPU lock-up that 0.1.9 also has, frame pacing in Marvel's Wolverine, shadows with Native-motion.
+- **Zswap shrinker on Auto** only for Ghost of Yōtei, Demon's Souls and Marvel's Wolverine.
+
+## Install or update
+
+- **AppImage:** `chmod +x KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage` and start it. Without FUSE, add `--appimage-extract-and-run`.
+- **Portable:** extract the `.tar.gz` and run `./AppRun`.
+- **From 0.1.x:** the built-in updater offers it. Saves, settings and imported HelixSR files stay.
+- On Ubuntu and Fedora install a few libraries first; see `docs/INSTALLATION.md`, "Other distributions".
+- For the per-game zswap shrinker, install the optional helper once: `--install-zswap-helper`.
+
+## Good to know
+
+- **PPSA38500 (01.002.001)** stays on 0.1.9's core and settings, because it could not be tested with the new core. Choosing Native-motion, MAKO or LSFG uses the new one.
+- **Demon's Souls** with HelixSR at 4K and frame generation together uses almost all GPU memory. Frame generation pauses by itself when memory runs short; a 1440p output leaves more room.
+- **Not tested:** games on Ubuntu or Fedora, and games on kernels without the BC-250 patches. Reports are welcome.
+- No games, keys, firmware, HelixSR files, DLSS models or Lossless Scaling files are included.
+
+## Credits
+
+Superkeka, MastaG, Etisare / erewego, Lonewolf0622 (HelixSR), nmzik and the KytyPS5 contributors, humdrum725, Teo, Cralant, txjc06, Sferralove, huntyh, onlinermm, moi952, Kim Hagen, kalpak, addigaz, ebowwa, Antonio Maglione, Connor Howell, Eugenio Segala (MAKO), and everyone named in the changelog and the commit history.
+
+---
+
 # KytyPS5 Native BC-250 0.1.2
 
 Version 0.1.2 brings major BC-250 usability, performance, telemetry, and graphics customization upgrades on top of 0.1.1: a major **ASTRO BOT performance fix and 1440p → 4K Quality default**, a **13-setting live Graphics Settings menu for Marvel's Wolverine**, an **opt-in display vblank phase lead**, **Hardware Centre** (launcher + PS-button menu), **extended performance overlay & 1 Hz CSV telemetry**, **BC-250 AutoTune & Graphics Lab**, **integrated Archive Converter**, **Auto-Update & HelixSR/DLSS GUI**, **Automatic Trusted Patch Updater**, **Crash Diagnosis & Safe Recovery**, and **Save Backup/Rollback** — plus upstream Superkeka and MastaG core stability fixes.

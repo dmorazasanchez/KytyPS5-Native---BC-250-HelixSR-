@@ -13,8 +13,8 @@
 ### Desktop shortcut and Safe Launch
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --install-desktop
-KYTYPS5_SAFE_LAUNCH=1 ./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --install-desktop
+KYTYPS5_SAFE_LAUNCH=1 ./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage
 ```
 
 The desktop shortcut points to the current AppImage location. Run the installer again if you move it. Safe Launch selects the consolidated serial archive reader and disables optional graphics injection for launches in that session. Start the launcher again normally to return to your saved choices.
@@ -22,12 +22,12 @@ The desktop shortcut points to the current AppImage location. Run the installer 
 ### Diagnostic commands and optional host preparation
 
 ```bash
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --doctor
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --doctor --json
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --collect-report
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --install-zswap-helper --dry-run
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --prepare-system --status
-./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --prepare-system --dry-run
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --doctor
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --doctor --json
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --collect-report
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --install-zswap-helper --dry-run
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --prepare-system --status
+./KytyPS5-Native-BC-250-0.2.0-x86_64.AppImage --prepare-system --dry-run
 ```
 
 The doctor reads CPU and GPU information, render and KFD access, kernel capabilities, memory and swap, and available session information. `--collect-report` saves a local diagnostic archive. Review it before sharing because logs can contain system details and paths. `--prepare-system --status` and `--prepare-system --dry-run` show the optional managed host presets. Applying those presets requires administrator access and a reboot. `--prepare-system --revert` reverses the managed preset changes. Skip these preparation commands on a correctly configured host.
@@ -36,10 +36,12 @@ The doctor reads CPU and GPU information, render and KFD access, kernel capabili
 
 | Symptom | Start with |
 | --- | --- |
-| AppImage does not open | Executable permission, host ABI/driver, terminal error, extract-and-run or TAR. The full package requires glibc 2.44 / GLIBCXX 3.4.35. |
+| AppImage does not open | Executable permission, terminal error, extract-and-run or TAR. The package needs glibc 2.38 and, on Ubuntu or Fedora, [a few libraries](INSTALLATION.md#other-distributions). |
 | Game opens to a black screen or stops loading | `--doctor`, correct AMDGPU/KFD access, GTT capacity, helper status and supported kernel settings. Try Safe Launch; do not assume a particular black screen has one cause. |
 | Texture/asset streaming stalls | Try serial vs parallel archive reader with the same archive; verify archive integrity, storage health and available memory. Compare APR lookahead/read advice individually. |
-| HLX falls back to game graphics | Verify the title hash, imported HelixSR 3.4.1 files, executable Proton Wine 11, and for DLSS the locally generated network. Check the effective route in logs. |
+| HLX falls back to game graphics | Verify the title hash, imported HelixSR 3.4.1 files, executable Proton Wine 11, and for DLSS the locally generated network. Check the effective route in logs. A choice made in the PS menu of a game that started with its own upscaler applies at the next launch. |
+| Native-motion, MAKO or LSFG runs as FSR 3 | These methods need the game's PSSR inputs: PPSA38500, PPSA01547, Ghost of Yōtei and Marvel's Wolverine. The start log says when FSR 3 was used instead. |
+| Out of memory, or frame generation pauses | Close other programs, keep swap and zswap on, install the zswap helper, and lower the output to 1440p. HelixSR at 4K together with frame generation leaves about 150 MiB of GPU memory in Demon's Souls. |
 | FG produces ghosting, flicker or low real FPS | Test FG off first; use a lower render preset, reduce other memory use and compare correction toggles individually. Keep only one frame generator active. |
 | Controller not recognized | Verify host input permissions and SDL discovery; use a normal user session with working audio/input services. |
 | Save not found | Check the selected backend, XDG data directory, title ID and game user ID. Reference engines have separate writable state. Restore from backup only when the game is closed. |

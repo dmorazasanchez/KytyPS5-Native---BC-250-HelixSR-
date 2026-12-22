@@ -126,9 +126,10 @@ class HelixImageSelectorTest(unittest.TestCase):
                     if k.startswith(("KYTY_", "VICE_SUITE_"))}
 
     def test_title_presentation(self):
-        # The PSSR inputs run on the main core; the TAA inputs on the TAA core, with 0.1.9's settings.
-        for inputs, core, lines, present in (("auto", "kyty_emulator_gta_vi", "1440", "1"), ("taa", "kyty_emulator_taa", None, None)):
-            opts = {PSSR: inputs, "KYTY_FRAMEGEN": "fsr3"}
+        # PPSA38500 stays on 0.1.9's core with its settings; the newer frame generation methods take the main core.
+        for inputs, fg, core, lines, present in (("auto", "fsr3", "kyty_emulator_taa", "1440", None), ("taa", "fsr3", "kyty_emulator_taa", None, None),
+                                                 ("auto", "mako", "kyty_emulator_gta_vi", "1440", "1")):
+            opts = {PSSR: inputs, "KYTY_FRAMEGEN": fg}
             base = self.select_gta(opts)
             self.assertEqual(self.core, core)
             self.assertEqual(base.get("KYTY_FRAMEGEN_LIVE_LINES"), lines)

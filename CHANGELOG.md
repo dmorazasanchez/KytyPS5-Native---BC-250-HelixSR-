@@ -2,6 +2,46 @@
 
 All notable changes to **KytyPS5 Native BC-250** are documented in this file.
 
+## [0.2.0] - 2026-12-22
+
+### New GPU core
+- Superkeka's direct backend: the game's GPU command buffers run in place, without translating them first.
+- Merged: MastaG bc250 (`b902c6b7c`), Etisare dev (`9a73f127a`), Superkeka dev (`bb7f645c3`) and Cralant's LSFG backend (PR 68). About 1,160 commits since 0.1.9.
+- HelixSR and frame generation on a game's own TAA or FSR 3 inputs need hooks the direct backend does not have yet. For those games the package includes 0.1.9's core as a second one (`kyty_emulator_taa`), with 0.1.9's settings and the lock-up fix below. The start script picks the core.
+- PPSA38500 (01.002.001) stays on that core completely. It could not be tested with the new one. Choosing Native-motion, MAKO or LSFG uses the new core.
+
+### HelixSR and frame generation
+- HelixSR on the game's own PSSR inputs in PPSA01547 01.003.001, Ghost of Yōtei 02.002.000 and Marvel's Wolverine 01.001.005. `HelixSR inputs = TAA` selects the older route in the last two.
+- Live in the PS menu on that route: HLX FSR 4 / DLSS Model E, render size, frame generation method and size, cheats and graphics settings.
+- New frame generation methods on that route: Native-motion 2x, MAKO (Flow, Game, Dynamic, Program) and LSFG 2x. In our offline benchmark Native-motion took 0.88 ms of GPU time per frame and FSR 3 2.55 ms. Its missing shadows are fixed.
+- LSFG needs your own `Lossless.dll` and a library built from `tools/kyty-lsfg` (GPL-3.0-or-later, not in the AppImage). The MAKO model (CC BY-NC 4.0) is downloaded only with your consent.
+- Automatic frame generation now comes with HelixSR only; a game's own upscaler runs without it.
+
+### Works on more systems
+- The launcher and the default routes need glibc 2.38 (0.1.9: 2.44). Checked on Ubuntu 24.04 and Fedora 43 with the package's self-tests. The 0.1.0 fallback routes and the MastaG reference engine still need 2.44.
+- Kernels without the BC-250 page-table patches: the net for unmapped sparse pages (ebowwa, PR 20) is on by itself. `KYTY_NATIVE_GPU_PRT_NET_UNSYNC=0` turns it off.
+
+### Fixes
+- GPU lock-up after 61 empty stream closes in a row. 0.1.9 has it as well.
+- Marvel's Wolverine: the guest clock follows the GPU clock again and the GPU pacer is skipped, which restores its frame pacing.
+- Demon's Souls keeps the console's full memory.
+- An existing save is never written in place when its safety copy cannot be made.
+- The launcher closes when a game is started with `--runtime`.
+
+### Memory, controllers, network
+- The zswap shrinker's Auto is on only for Ghost of Yōtei, Demon's Souls (both regions) and Marvel's Wolverine, off for PPSA38500, and leaves the host alone for every other game. It needs the optional helper.
+- Rumble limit for wireless pads, XInput rumble (Antonio Maglione), pad speaker port (Connor Howell), ambisonics (Cralant).
+- Games are isolated from the network by default (txjc06, PR 69). `KYTY_NET_OFFLINE_ISOLATE=0` turns that off.
+- Reader for unencrypted `.pkg` files (Sferralove). No keys are included and the launcher's library does not list them yet.
+
+### Cheats and games
+- 40 cheats for PPSA01547 01.003.001, 36 of them switchable while playing. All start off.
+- Title defaults for PPSA02712, PPSA12544, PPSA17599, PPSA21564 and PPSA36082.
+
+### Known limits
+- Demon's Souls with HelixSR at 4K and frame generation together uses almost all GPU memory (14,183 of 14,336 MiB in our run). Frame generation pauses by itself when memory runs short. A 1440p output leaves more room.
+- Not tested: PPSA38500, games on kernels without the BC-250 patches, and games on Ubuntu or Fedora.
+
 ## [0.1.9] - 2026-12-16
 
 - **PPSA38500 (`PPSA38500 01.002.001`) PSSR-input HelixSR + fixed 1440p FSR 3 2x FG:**
