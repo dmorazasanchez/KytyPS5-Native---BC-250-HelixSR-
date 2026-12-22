@@ -79,6 +79,19 @@ def main():
     if a.out.exists():
         raise SystemExit(f'{a.out} exists')
     subprocess.run(['cp', '-a', '--reflink=auto', str(a.previous), str(a.out)], check=True)
+    # exactly the published files: running the previous AppDir leaves files behind (compiled Python with this machine's paths)
+    published = dict(reversed(line.split('  ', 1)) for line in (a.out / 'FILES.sha256').read_text().splitlines())
+    for f in list(a.out.rglob('*')):
+        if f.is_file() and not f.is_symlink() and f.name != 'FILES.sha256':
+            rel = f.relative_to(a.out).as_posix()
+            if rel not in published:
+                f.unlink()
+            elif sha256(f) != published.pop(rel):
+                raise SystemExit(f'{rel} is not the published file')
+    if published:
+        raise SystemExit(f'missing from the previous package: {sorted(published)[:5]}')
+    for d in sorted((d for d in a.out.rglob('__pycache__') if d.is_dir() and not any(d.iterdir())), reverse=True):
+        d.rmdir()
 
     old, new = tree(a.previous_ref), tree(head)
     by_blob = collections.defaultdict(list)
@@ -139,6 +152,9 @@ def main():
     for cache in list(a.out.rglob('__pycache__')):
         if 'python/' not in cache.relative_to(a.out).as_posix():
             shutil.rmtree(cache)
+    # The AppImage is read-only: Python could not keep its compiled files there and would redo them at every start.
+    subprocess.run([str(a.out / 'bin/python3'), '-I', '-m', 'compileall', '-q', '-s', str(a.out), '-p', '/app', '--invalidation-mode',
+                    'unchecked-hash', str(a.out / 'tools/upscaler-scan/kyty_upscaler_scan')], check=True)
 
     m = json.loads((a.out / 'BUILD-MANIFEST.json').read_text())
     core = sha256(a.out / 'emulator/elf' / MAIN_CORES[0])
