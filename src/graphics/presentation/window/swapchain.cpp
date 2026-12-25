@@ -25,6 +25,7 @@
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
+#include "graphics/presentation/externalOverlay.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/vrr.h"
@@ -99,6 +100,7 @@ public:
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	// After RecordPresentCommands with the overlay: the same once more for a headset. True: it wants the tick (Submitted).
 	[[nodiscard]] bool   RecordHeadsetOverlay(CommandBuffer& command, Vr::HeadsetOverlay& headset);
+	void                 PrepareExternalOverlay(CommandScheduler& scheduler);
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	// `again`: the image already carries a submitted pass (drawn ahead, then its layers changed), which this one
@@ -144,6 +146,8 @@ private:
 	// Takes the place of an image's render-complete semaphore when the image is drawn again (Submit).
 	vk::Semaphore                  m_render_spare = nullptr;
 	std::unique_ptr<SystemOverlay> m_system_overlay;
+	std::unique_ptr<ExternalOverlay> m_external_overlay;
+	bool                             m_external_draw = false; // in the present that is being recorded
 	vk::DescriptorSetLayout        m_overlay_descriptors = nullptr;
 	vk::PipelineLayout             m_overlay_layout      = nullptr;
 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
@@ -528,6 +532,9 @@ void Swapchain::DestroyOverlayObjects() {
 	if (m_system_overlay != nullptr) {
 		m_system_overlay->ReleaseVulkan();
 	}
+	if (m_external_overlay != nullptr) {
+		m_external_overlay->ReleaseVulkan();
+	}
 	m_postfx.reset();
 	graphics.device.destroyPipeline(m_overlay_pipeline, nullptr);
 	graphics.device.destroyPipelineLayout(m_overlay_layout, nullptr);
@@ -642,6 +649,17 @@ bool Swapchain::PrepareSystemOverlay() {
 
 bool Swapchain::RecordHeadsetOverlay(CommandBuffer& command, Vr::HeadsetOverlay& headset) {
 	return m_system_overlay->RecordForHeadset(command.Handle(), headset);
+}
+
+void Swapchain::PrepareExternalOverlay(CommandScheduler& scheduler) {
+	m_external_draw = false;
+	if (!ExternalOverlay::Configured()) {
+		return;
+	}
+	if (m_external_overlay == nullptr) {
+		m_external_overlay = std::make_unique<ExternalOverlay>(m_window.graphic_ctx);
+	}
+	m_external_draw = m_external_overlay->Prepare(scheduler);
 }
 
 static vk::Rect2D FitAspect(const vk::Extent3D& source, const vk::Extent2D& target) {
@@ -800,7 +818,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	const bool postfx_source   = source != nullptr && !convert_source && PostFx::Active();
 	const bool blit_source     = source != nullptr && !convert_source && !postfx_source;
 	const bool draw_overlay    = overlay.frame != nullptr;
-	const bool draw_attachment = convert_source || postfx_source || draw_overlay || draw_system_overlay;
+	const bool draw_external   = m_external_draw;
+	const bool draw_attachment = convert_source || postfx_source || draw_overlay || draw_external || draw_system_overlay;
 	if (blit_source) {
 		source->Transit(vk_command, vk::ImageLayout::eTransferSrcOptimal,
 		                vk::AccessFlagBits2::eTransferRead);
@@ -924,18 +943,25 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 			}
 			m_postfx->Record(vk_command, source->view, {source->image.extent.width, source->image.extent.height},
 			                 (source->source_flags & 4u) != 0, m_image_views[m_image_index], m_format, m_extent, game_rect);
-			if (draw_overlay || draw_system_overlay) {
+			if (draw_overlay || draw_external || draw_system_overlay) {
 				attachment_barrier();
 			}
 		}
 		if (convert_source) {
 			DrawLayer(vk_command, {source, 0, false}, game_rect);
-			if (draw_overlay || draw_system_overlay) {
+			if (draw_overlay || draw_external || draw_system_overlay) {
 				attachment_barrier();
 			}
 		}
 		if (draw_overlay) {
 			DrawLayer(vk_command, overlay, game_rect);
+			if (draw_external || draw_system_overlay) {
+				attachment_barrier();
+			}
+		}
+		if (draw_external) {
+			// Over the whole screen, as the window it replaces was.
+			m_external_overlay->Record(vk_command, m_image_views[m_image_index], m_extent, m_format, m_hdr_active);
 			if (draw_system_overlay) {
 				attachment_barrier();
 			}
@@ -965,6 +991,9 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler, bool again) {
 	submit.AddSignal(m_render_complete[m_image_index]);
 	const auto tick                       = scheduler.Submit(submit);
 	m_image_acquired_ticks[m_frame_index] = tick;
+	if (std::exchange(m_external_draw, false)) {
+		m_external_overlay->Submitted(tick);
+	}
 	return tick;
 }
 
@@ -2431,6 +2460,7 @@ uint64_t Presenter::Impl::Draw(Frame* main, bool overlay_wanted, bool again) {
 	}();
 	PresentGpuTimes::Get().Mark(command.Handle(), ts, 1);
 	PresentSig::Get().Record(window.graphic_ctx, command.Handle(), main); // (diagnostic, KYTY_PRESENT_SIG)
+	swapchain.PrepareExternalOverlay(present_scheduler);
 	swapchain.RecordPresentCommands(command, main, layers[1], draw_system_overlay);
 	const auto headset     = draw_system_overlay ? Vr::OpenXrOverlay() : nullptr;
 	const bool for_headset = headset != nullptr && swapchain.RecordHeadsetOverlay(command, *headset);
@@ -2689,7 +2719,8 @@ void Presenter::MaintainDirect() {
 	constexpr uint32_t kStreak = 30;
 	auto&              impl    = *m_impl;
 	if (impl.direct == nullptr || impl.direct_streak.load(std::memory_order_relaxed) < kStreak ||
-	    KeepSwapchainForDirect() || GetSystemOverlayVisualState().active || PerformanceOverlayEnabled()) {
+	    KeepSwapchainForDirect() || GetSystemOverlayVisualState().active || GetSystemOverlayVisualState().external ||
+	    PerformanceOverlayEnabled()) {
 		return;
 	}
 	Common::LockGuard lock(impl.present_mutex);

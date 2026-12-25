@@ -2972,6 +2972,7 @@ static bool DirectBlockedByHost(Graphics::Presenter& presenter) {
 	// DirectPresentWanted() is false too while a flip dump is wanted (KYTY_NATIVE_GPU_DUMP_FLIPS, a
 	// pending "dump N" on the control socket): dumps run in ShadowOnFlip, at the Vulkan path's preparation.
 	return !Graphics::NativeGpu::DirectPresentWanted() || Graphics::GetSystemOverlayVisualState().active ||
+	       Graphics::GetSystemOverlayVisualState().external ||
 	       Graphics::PerformanceOverlayEnabled() || presenter.HdrSwapchainEverUsed();
 }
 

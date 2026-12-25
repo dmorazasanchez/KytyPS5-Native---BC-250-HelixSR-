@@ -10,6 +10,7 @@
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
+#include "graphics/presentation/externalOverlay.h"
 #include "graphics/presentation/gameMenu.h"
 #include "graphics/presentation/headsetOverlay.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -766,11 +767,13 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
+	const auto external      = GetExternalOverlayVisual();
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
 	            cursor.enabled || GameMenuOpen(),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
-	            PerformanceOverlayRevision() + GameMenuRevision()};
+	            PerformanceOverlayRevision() + GameMenuRevision() + external.seq,
+	        external.live};
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
