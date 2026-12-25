@@ -8,6 +8,7 @@
 #include "graphics/picture/framegen/errands.h"
 #include "graphics/picture/framegen/fsr3/generator.h"
 #include "graphics/picture/framegen/mako/generator.h"
+#include "graphics/picture/framegen/native/generator.h"
 #include "graphics/picture/run/present.h"
 #include "graphics/presentation/earlyFrame.h"
 #include "graphics/presentation/displayVblank.h"
@@ -332,6 +333,29 @@ void Generator::Reset() {
 bool Generator::DumpRecord(vk::CommandBuffer, const Target&, const Target&) { return false; }
 void Generator::DumpWrite() {}
 } // namespace Picture::FrameGen::Fsr3
+namespace Picture::FrameGen::NativeMotion { // (2x only, as FSR 3 is there)
+struct Generator::Impl {
+	Counted counted;
+};
+Generator::Generator(GraphicContext&, const Setup&): m_impl(std::make_unique<Impl>()) {}
+Generator::~Generator() = default;
+bool Generator::Begin(vk::CommandBuffer, const Target& real, bool) {
+	g.pair_to   = static_cast<double>(real.guides);
+	g.pair_from = g.pair_to - 1;
+	return !g.Chance(g.refuse);
+}
+bool Generator::Record(vk::CommandBuffer, const Target&, const Target&) {
+	if (std::exchange(g.fresh, false)) return false;
+	g.Made(0.5);
+	return true;
+}
+void Generator::Submitted(uint64_t) {}
+void Generator::Retire(const std::function<bool(uint64_t)>&) {}
+void Generator::Reset() {
+	g.fresh = true;
+	g.restarts++;
+}
+} // namespace Picture::FrameGen::NativeMotion
 namespace Picture::FrameGen::Mako {
 struct Fake final: Generator {
 	Counted counted;
@@ -429,7 +453,7 @@ struct Side {
 	}
 };
 
-constexpr Choice kChoices[] = {{}, {Maker::Fsr3}, {Maker::Fsr3, true}, {Maker::Mako}, {Maker::Mako, true}};
+constexpr Choice kChoices[] = {{}, {Maker::Fsr3}, {Maker::Fsr3, true}, {Maker::Mako}, {Maker::Mako, true}, {Maker::NativeMotion}};
 void             Begin(const char* name, int seed, const Choice& choice) {
 	g_case   = name;
 	g_seed   = seed;

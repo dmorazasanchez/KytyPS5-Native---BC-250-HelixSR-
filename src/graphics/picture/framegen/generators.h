@@ -12,6 +12,7 @@ enum class Maker : uint8_t {
 	None,
 	Fsr3, // FidelityFX FSR 3.1 (fsr3/)
 	Mako, // MAKO FG by Eugenio Segala (mako/)
+	NativeMotion, // Kyty's own pass on the game's motion vectors (native/)
 };
 struct Description {
 	Maker maker;
@@ -26,6 +27,7 @@ inline constexpr Description kGenerators[] = {
     {.maker = Maker::None},
     {.maker = Maker::Fsr3, .own_motion = true, .live_fov = true},
     {.maker = Maker::Mako, .needs_profile = false, .own_files = true},
+    {.maker = Maker::NativeMotion, .own_motion = true},
 };
 
 // In the order of the menu's row. Files hold the keys, never these numbers.
@@ -35,6 +37,7 @@ enum class Mode : uint8_t {
 	Fsr3Dynamic,
 	Mako,
 	MakoDynamic,
+	NativeMotion, // (2x only)
 	Count
 };
 struct ModeDescription {
@@ -49,6 +52,7 @@ inline constexpr ModeDescription kModes[] = {
     {Mode::Fsr3Dynamic, "fsr3_dynamic", Maker::Fsr3, true},
     {Mode::Mako, "mako", Maker::Mako},
     {Mode::MakoDynamic, "mako_dynamic", Maker::Mako, true},
+    {Mode::NativeMotion, "native_motion", Maker::NativeMotion},
 };
 
 constexpr const Description& Of(Maker maker) {

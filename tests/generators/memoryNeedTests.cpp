@@ -2,9 +2,11 @@
 // How large an image is on the board, both sides take from the same rule; ImageMemory in tests/picture holds it against the driver.
 #include "generators/fsr3World.h"
 #include "generators/makoWorld.h"
+#include "generators/nativeMotionWorld.h"
 #include "graphics/picture/framegen/fidelityFxBytes.h"
 #include "graphics/picture/framegen/fsr3/memoryNeed.h"
 #include "graphics/picture/framegen/mako/memoryNeed.h"
+#include "graphics/picture/framegen/native/memoryNeed.h"
 #include "picture/check.h"
 
 #include <FidelityFX/host/backends/vk/ffx_vk.h>
@@ -55,6 +57,16 @@ PICTURE_TEST(Fsr3TakesWhatItSays) {
 			}
 			run({}, {3439, 1441}, {1280, 720}, hudless, dynamic);
 		}
+	}
+}
+
+PICTURE_TEST(NativeMotionTakesWhatItSays) {
+	for (const auto size: {vk::Extent2D {3840, 2160}, vk::Extent2D {2560, 1440}, vk::Extent2D {1920, 1080}, vk::Extent2D {3439, 1441}}) {
+		GeneratorTests::NativeMotionWorld w;
+		w.size = w.hudless = size;
+		for (int i = 0; i < 3; i++) (void)w.Next();
+		CHECK(!w.off);
+		Compare("native motion", Picture::FrameGen::NativeMotion::BytesFor({size.width, size.height}, {1280, 720}), FakeVulkan::Bytes());
 	}
 }
 

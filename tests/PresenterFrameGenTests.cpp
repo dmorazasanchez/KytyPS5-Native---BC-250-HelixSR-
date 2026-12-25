@@ -18,7 +18,7 @@ void PlayFixed(Side& side, double interval, int frames, uint32_t hz) {
 // ---- Whatever happens: every frame of the game is shown once, in order, or was given up; nothing is lost, kept or freed twice ----
 // `latency`: of each submission, in seconds; below 0: any, up to a few milliseconds.
 void AnyDisplay(int seed, double latency = -1) {
-	Begin("AnyDisplay", seed, kChoices[seed % 5]);
+	Begin("AnyDisplay", seed, kChoices[static_cast<size_t>(seed) % std::size(kChoices)]);
 	g.latency = latency;
 	Side         side({.mode = seed % 7 == 0 ? PaceMode::Off : PaceMode::Midway});
 	bool         vrr       = g.Chance(50);
@@ -35,7 +35,7 @@ void AnyDisplay(int seed, double latency = -1) {
 		flips.pop_front();
 	};
 	for (int step = 0; step < 1500; step++) {
-		if (g.Chance(rare)) g.Allow(kChoices[g.random() % 5]);
+		if (g.Chance(rare)) g.Allow(kChoices[g.random() % std::size(kChoices)]);
 		if (g.Chance(rare)) g.now += 0.3; // a stall
 		if (g.Chance(rare)) g.ready = !g.ready;
 		if (g.Chance(rare)) side.Clear();
@@ -90,7 +90,7 @@ void AnyDisplay(int seed, double latency = -1) {
 // generator stops making them (its program is not ready, the memory for one is gone): the same frame would be due once more. Then all is given back. ----
 void FrameThatIsDueAgain() {
 	int again = 0;
-	for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+	for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 		for (int stop = 420; stop < 440; stop++) {
 			for (const int more: {1, 2, 3, 4, 5, 6}) {
 				Begin("FrameThatIsDueAgain", stop, {maker, true});
@@ -138,7 +138,7 @@ void HeldBackUntilDone() {
 // ---- VRR comes on while pictures wait for refreshes, and a flip is there at once: they are older than its own ----
 void VrrComesOnWhileSomeWait() {
 	int waited = 0;
-	for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+	for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 		for (const double fps: {31.0, 26.0, 40.0, 47.0}) {
 			for (int step = 0; step < 24; step++) {
 				Begin("VrrComesOnWhileSomeWait", step, {maker});
@@ -240,7 +240,7 @@ Seen SeenOnVrr(const char* name, Maker maker, const PaceSettings& pace, const st
 	const Seen s = Look();
 	if (std::getenv("SEEN") != nullptr) {
 		std::printf("%-22s %s pace %d: game %5.1f fps; generated %5.2f (%5.2f-%5.2f), real %5.2f (%5.2f-%5.2f) ms, off %.2f; real before next %.2f; ahead %d\n", name,
-		            maker == Maker::Mako ? "mako" : "fsr3", static_cast<int>(pace.mode), s.rate, s.generated.Mean() * 1e3, s.generated.least * 1e3,
+		            maker == Maker::Mako ? "mako" : maker == Maker::NativeMotion ? "native" : "fsr3", static_cast<int>(pace.mode), s.rate, s.generated.Mean() * 1e3, s.generated.least * 1e3,
 		            s.generated.most * 1e3, s.real.Mean() * 1e3, s.real.least * 1e3, s.real.most * 1e3, s.off * 1e3, s.lead.Mean() * 1e3, s.ahead);
 	}
 	side.Clear();
@@ -249,7 +249,7 @@ Seen SeenOnVrr(const char* name, Maker maker, const PaceSettings& pace, const st
 
 // ---- With VRR the real frame stands as long as the generated one, whoever made that; not paced, it goes out right before the next one (I59) ----
 void RealFrameMidwayWithVrr() {
-	for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+	for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 		for (const double fps: {24.0, 30.0, 40.0, 50.0}) {
 			for (const double latency: {0.002, 0.005, 0.009}) {
 				const auto   interval = [fps](int) { return 1 / fps; };
@@ -268,7 +268,7 @@ void RealFrameMidwayWithVrr() {
 // ---- The real frame stays behind the generated one for the shortest refresh of whichever display it is, and no longer when that is the limit ----
 void ShortestRefreshOfAnyDisplay() {
 	for (const double hz: {60.0, 90.0, 120.0, 144.0}) {
-		for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+		for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 			for (const double share: {0.5, 0.4}) { // the game at half the display's rate, and slower
 				const Seen s = SeenOnVrr("ShortestRefreshOfAnyDisplay", maker, {}, [&](int) { return 1 / (share * hz); }, 0.004, hz);
 				CHECK(std::abs(s.rate - share * hz) < 0.02 * hz && s.generated.least > 1 / hz - 1e-6 && s.real.least > 1 / hz - 1e-6);
@@ -323,7 +323,7 @@ void LeavesTheFrameToTheCaller() {
 void EachPaceSettingHolds() {
 	const auto   interval = [](int) { return 1.0 / 30; };
 	const double half     = 0.5 / 30;
-	for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+	for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 		const Seen drawn_then = SeenOnVrr("EachPaceSettingHolds", maker, {.draw_ahead = false}, interval);
 		CHECK(drawn_then.ahead == 0 && std::abs(drawn_then.real.Mean() - half) < 0.001);
 		// What drawing and handing over take is made up for by the lead: half a millisecond of it here.
@@ -458,7 +458,7 @@ void EvennessIsTold() {
 		CHECK(std::sscanf(line.c_str(), "[frame generation] pacing: %lf ms between pictures (90 %% within %lf-%lf)", &n[0], &n[1], &n[2]) == 3);
 		return n;
 	};
-	for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+	for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 		const std::string line = told({maker}, {}, true), old = told({maker}, kUnpaced, true), fixed = told({maker}, {}, false);
 		const auto [mean, low, high] = numbers(line);
 		CHECK(std::abs(mean - 16.7) < 0.3 && low > 15.6 && high < 17.8);
@@ -488,7 +488,7 @@ void EvennessIsTold() {
 void FixedRefreshUnpaced() {
 	for (const uint32_t hz: {60u, 120u}) {
 		for (const double fps: {24.0, 30.0, 40.0, 60.0, 120.0}) {
-			for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+			for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 				Begin("FixedRefreshUnpaced", 0, {maker});
 				g.latency          = 0.005;
 				const double start = g.now;
@@ -508,7 +508,7 @@ void FixedRefreshUnpaced() {
 
 // ---- VRR goes off during play: the pacing ends with it ----
 void DisplayThatStopsFollowing() {
-	for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+	for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 		Begin("DisplayThatStopsFollowing", 0, {maker});
 		g.latency = 0.005;
 		Side side;
@@ -531,7 +531,7 @@ void DisplayThatStopsFollowing() {
 
 // ---- A generator that makes nothing does not keep the game at half the refresh rate ----
 void GeneratorThatMakesNothing() {
-	for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+	for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 		Begin("GeneratorThatMakesNothing", 0, {maker});
 		Side       side(kUnpaced); // (else no flip waits for it, at any rate)
 		const auto held_back = [&side](bool readable) {
@@ -558,7 +558,7 @@ void GeneratorThatMakesNothing() {
 
 // ---- At fixed 2x, a frame that cannot be read (a blank one, at a loading screen): no picture is made between those before and after it ----
 void NothingAcrossAGap() {
-	for (const Maker maker: {Maker::Fsr3, Maker::Mako}) {
+	for (const Maker maker: {Maker::Fsr3, Maker::Mako, Maker::NativeMotion}) {
 		for (const bool blank: {true, false}) {
 			Begin("NothingAcrossAGap", blank ? 1 : 0, {maker});
 			Side       side;

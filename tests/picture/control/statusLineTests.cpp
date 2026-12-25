@@ -59,7 +59,7 @@ PICTURE_TEST(StatusLineHeaderIsOneLine) {
 	c.backend               = Backend::Step; // "up to"
 	std::string longest;
 	for (int u = 0; u < static_cast<int>(UpscalerKind::Count); u++) {
-		for (const FrameGenMode fg: {FrameGenMode::Off, FrameGenMode::Fsr3, FrameGenMode::Fsr3Dynamic, FrameGenMode::Mako, FrameGenMode::MakoDynamic}) {
+		for (const FrameGenMode fg: {FrameGenMode::Off, FrameGenMode::Fsr3, FrameGenMode::Fsr3Dynamic, FrameGenMode::Mako, FrameGenMode::MakoDynamic, FrameGenMode::NativeMotion}) {
 			for (const Source from: {Source::Standard, Source::Pssr}) {
 				ImageSettings s;
 				s.upscaler = static_cast<UpscalerKind>(u);

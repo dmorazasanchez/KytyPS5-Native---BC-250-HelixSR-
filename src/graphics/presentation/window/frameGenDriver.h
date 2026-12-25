@@ -1,5 +1,5 @@
 // One generator as the presenter drives it, whichever it is: how it is given the game's frames and gives its pictures, at both cadences (frameGenFixed.h,
-// frameGenDynamic.h). A generator of picture/framegen/ is fitted to it by a file of its own here: frameGenFsr3.cpp, frameGenMako.cpp.
+// frameGenDynamic.h). A generator of picture/framegen/ is fitted to it by a file of its own here: frameGenFsr3.cpp, frameGenMako.cpp, frameGenNativeMotion.cpp.
 #pragma once
 #include "graphics/picture/framegen/errands.h"
 #include "graphics/picture/framegen/guideFrame.h"
@@ -63,5 +63,6 @@ struct DriverParts {
 };
 std::unique_ptr<Driver> MakeFsr3Driver(const DriverParts& parts); // null in a build without the upscaler
 std::unique_ptr<Driver> MakeMakoDriver(const DriverParts& parts);
+std::unique_ptr<Driver> MakeNativeMotionDriver(const DriverParts& parts); // null in a build without the upscaler
 
 } // namespace Libs::Graphics::FrameGen

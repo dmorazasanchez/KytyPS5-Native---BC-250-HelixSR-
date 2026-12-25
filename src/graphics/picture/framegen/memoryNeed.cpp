@@ -3,6 +3,7 @@
 #include "graphics/picture/framegen/fidelityFxBytes.h"
 #include "graphics/picture/framegen/fsr3/memoryNeed.h"
 #include "graphics/picture/framegen/mako/memoryNeed.h"
+#include "graphics/picture/framegen/native/memoryNeed.h"
 
 namespace Picture::FrameGen {
 
@@ -13,6 +14,7 @@ uint64_t GeneratorBytes(const GeneratorAsk& ask) {
 		case Maker::Fsr3: return waiting + Fsr3::BytesFor(ask.fsr3, ask.output, ask.guides, ask.without_hud, ask.choice.dynamic);
 		case Maker::Mako:
 			return waiting + (ask.program ? Mako::ProgramBytesFor(ask.output) : Mako::RuntimeBytesFor(ask.mako, ask.output, ask.guides, ask.without_hud));
+		case Maker::NativeMotion: return waiting + NativeMotion::BytesFor(ask.output, ask.guides);
 	}
 	return 0;
 }

@@ -14,6 +14,7 @@ std::unique_ptr<Driver> MakeDriver(Maker maker, const DriverParts& parts) {
 		case Maker::None: break;
 		case Maker::Fsr3: return MakeFsr3Driver(parts);
 		case Maker::Mako: return MakeMakoDriver(parts);
+		case Maker::NativeMotion: return MakeNativeMotionDriver(parts);
 	}
 	return nullptr;
 }

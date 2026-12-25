@@ -114,7 +114,7 @@ PICTURE_TEST(FrameRateCapOffers40WhereTheScreenCanShowIt) {
 PICTURE_TEST(FrameRateCapSaysWhatTwoTimesLeavesOfIt) {
 	const std::string row = RowDescription(RowKey::FpsCap), own = "The limit the game sets itself.";
 	const std::string half = " With frame generation at 2x the game itself draws at most ";
-	for (const auto mode: {FrameGenMode::Fsr3, FrameGenMode::Mako}) {
+	for (const auto mode: {FrameGenMode::Fsr3, FrameGenMode::Mako, FrameGenMode::NativeMotion}) {
 		// The pictures are paced: the game draws as often as the cap says, and what the screen has no refresh for is a computed one.
 		CHECK(Described(0, mode, At(60)) == row && Described(0, mode, At(120)) == row && Described(-1, mode, At(60, 0)) == own);
 		// KYTY_FRAMEGEN_PACE=0 at a fixed refresh rate: the game waits.

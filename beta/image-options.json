@@ -269,6 +269,12 @@
           "label": "MAKO FG (dynamic 60)",
           "description": "Fills up to 60 frames a second with computed ones. Motion is less even than with 2x. MAKO FG by Eugenio Segala, CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/), non-commercial.",
           "missing": "missing:mako_package"
+        },
+        {
+          "key": "native_motion",
+          "value": "native_motion",
+          "label": "Native motion FG (2x)",
+          "description": "One computed frame between two real ones, moved by the game's own motion. Takes less of the GPU and of the memory than FSR 3. SDR pictures only."
         }
       ]
     },

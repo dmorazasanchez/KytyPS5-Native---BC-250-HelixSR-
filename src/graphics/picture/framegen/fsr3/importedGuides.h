@@ -8,7 +8,9 @@ namespace Picture::FrameGen::Fsr3 {
 
 class ImportedGuides {
 public:
-	ImportedGuides(GraphicContext& graphics, const GuideSource& source, Health& health): g(graphics), source(source), health(health) {}
+	// `usage`: what the generator reads it as.
+	ImportedGuides(GraphicContext& graphics, const GuideSource& source, Health& health, vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eTransferSrc)
+	    : g(graphics), source(source), health(health), usage(usage) {}
 
 	[[nodiscard]] bool Ready(); // imports it at first, and again when another has taken its place. False: none yet, or it cannot be (Health)
 	vk::Buffer         Buffer() const { return buffer; }
@@ -20,6 +22,7 @@ private:
 	GraphicContext&    g;
 	const GuideSource& source;
 	Health&            health;
+	const vk::BufferUsageFlags usage;
 	vk::Buffer         buffer     = nullptr;
 	vk::DeviceMemory   memory     = nullptr;
 	uint64_t           generation = 0;

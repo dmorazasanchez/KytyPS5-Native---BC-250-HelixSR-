@@ -41,6 +41,8 @@ Where the display's rate is no multiple of the title's vblanks (60 on 90 or 144 
 Kyty can read when they are (`presentation/displayVblank.h`); if not, there is a picture for each of the title's vblanks at most. Steam's frame limit counts as the
 display's rate wherever pictures are paced (`presentation/vrr.h`, `PictureHz`). `KYTY_DISPLAY_PACE=0` turns both off (there, `ByDisplay`).
 
+`framegen/native` is native-motion FG: one shader of ours that makes the frame between two from the game's own motion and depth, without optical flow. It
+takes its images and guides from `fsr3`'s classes, runs at the output's size, and only at a fixed 2x and in SDR.
 `framegen/mako` is MAKO FG by Eugenio Segala: its terms, and what Kyty takes from it, are in `generator.h` there.
 
 An include points to its own or a lower layer. The lower layers know no game, menu, file or setting: what they need arrives as an argument, or through one struct

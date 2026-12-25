@@ -37,7 +37,7 @@ bool ImportedGuides::Import(int fd, uint64_t size) {
 	vk::BufferCreateInfo info {};
 	info.pNext            = &external;
 	info.size             = size;
-	info.usage            = vk::BufferUsageFlagBits::eTransferSrc;
+	info.usage            = usage;
 	info.sharingMode      = vk::SharingMode::eExclusive;
 	const auto new_buffer = g.device.createBuffer(info);
 	if (new_buffer.result != vk::Result::eSuccess) {
