@@ -7321,7 +7321,7 @@ public:
 		const uint32_t    flag = *reinterpret_cast<volatile uint32_t*>(sc + kStreamFlagOffset);
 		const uint32_t    done = *reinterpret_cast<volatile uint32_t*>(sc + kStreamDoneOffset);
 		const uint32_t    n    = flag + 1u;
-		bool              ok   = n <= kStreamTramps || static_cast<int32_t>(done - (n - kStreamTramps)) >= 0;
+		const bool        ok   = StreamTrampolineFree(n, done, kStreamTramps);
 		if (ok) {
 			auto*    t = reinterpret_cast<volatile uint32_t*>(sc + StreamTrampOffset(n));
 			uint32_t k = 0;
@@ -8404,12 +8404,7 @@ private:
 	// The first packet of chunk `n` in a stream: the CP notes it has left trampoline `n` behind
 	// (PublishStreamLocked reuses a trampoline only once the CP is past it).
 	void AppendStreamDoneLocked(std::vector<uint32_t>& ib, uint32_t n) const {
-		const uint64_t done = m_submitter->ScratchVa() + kStreamDoneOffset;
-		ib.push_back(StatPkt3(0x37, 4));                     // WRITE_DATA
-		ib.push_back((5u << 8u) | (1u << 30u));              // memory, PFP
-		ib.push_back(static_cast<uint32_t>(done));
-		ib.push_back(static_cast<uint32_t>(done >> 32u));
-		ib.push_back(n);
+		AppendStreamDone(ib, m_submitter->ScratchVa() + kStreamDoneOffset, n);
 	}
 	// Trampoline `n` chains to `len` dwords at `va` (or is empty: the chain ends), then the counter lets the
 	// CP past the wait for it. The CPU translates far ahead of the GPU (Stray: well over kStreamTramps
@@ -8419,7 +8414,7 @@ private:
 		const auto* done = reinterpret_cast<const volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamDoneOffset);
 		if (n > kStreamTramps && wait_for_cp) {
 			const double t0 = NowSecShadow();
-			while (static_cast<int32_t>(*done - (n - kStreamTramps)) < 0) {
+			while (!StreamTrampolineFree(n, *done, kStreamTramps)) {
 				if (NowSecShadow() - t0 > m_timeout_sec) {
 					if (StreamGuards() != 0) {
 						OnGpuFailureLocked("stream trampoline still in use by the CP", -ETIMEDOUT);
@@ -8450,6 +8445,7 @@ private:
 			return;
 		}
 		NoteStream('P', n, va, len);
+		m_stream_bare = va == 0;
 		// KYTY_NATIVE_GPU_SPAN_DUMP: the gfx buffers translated so far reach the CP with this chunk.
 		if (m_trace_gpu && va != 0) {
 			const double now = NowSecShadow();
@@ -8625,6 +8621,7 @@ private:
 				return;
 			}
 			const uint32_t n = ++m_stream_counter;
+			AppendStreamHeadProgress(batch, m_submitter->ScratchVa() + kStreamDoneOffset, n, m_stream_bare);
 			{
 				CpShadowBatch* hcs = CpShadowBatchLocked(0);
 				AppendStreamWaitLocked(batch, n, hcs != nullptr && hcs->EndOn(false));
@@ -10429,6 +10426,7 @@ private:
 	bool        m_stream_hold       = false;  // KeepResident waits for an idle GPU: no new stream until it is done
 	bool        m_stream_ready      = false;  // the counter in the scratch page has been zeroed
 	uint32_t    m_stream_counter    = 0;      // the last value the CP has been or will be told to wait for
+	bool        m_stream_bare       = false;  // the last trampoline published ended its chain without a chunk (AppendStreamHeadProgress)
 	std::atomic<uint32_t> m_stream_pending {0}; // the trampoline the CP waits for now (StreamDryNow reads it without the lock)
 	uint64_t    m_stream_head_seq   = 0;
 	uint64_t    m_stream_handles_gen = 0;

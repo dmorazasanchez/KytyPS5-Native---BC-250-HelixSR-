@@ -155,6 +155,30 @@ void TestReservedVmid() {
 	Check(ReservedGfxVmid(0, 1u << 7) == 7 || ReservedGfxVmid(1u << 7, 1u << 7) == 7, "VMID 7");
 }
 
+// A chain break closes a stream without a chunk. Four turns of the trampoline ring of nothing but breaks: the head after each notes
+// that the trampoline is left behind, so the worker can always publish the next one; without that note it cannot after 60.
+void TestBareClosesFreeTheirTrampolines() {
+	using namespace Libs::Graphics::NativeGpu;
+	constexpr uint32_t kTramps = 60;
+	const uint64_t     address = 0x123456789000ull;
+	uint32_t           done    = 0;
+	for (uint32_t n = 1; n <= 4 * kTramps; n++) {
+		std::vector<uint32_t> head;
+		AppendStreamHeadProgress(head, address, n, n > 1);
+		if (n > 1) {
+			Check(head == std::vector<uint32_t> {0xc0033700u, (5u << 8u) | (1u << 30u), 0x56789000u, 0x1234u, n - 1u}, "the head's note");
+			done = head.back(); // the CP runs it before it waits for n
+		} else {
+			Check(head.empty(), "the first head has nothing to note");
+		}
+		Check(StreamTrampolineFree(n, done, kTramps), "a trampoline is free after any number of bare closes");
+	}
+	Check(StreamTrampolineFree(kTramps, 0, kTramps) && !StreamTrampolineFree(kTramps + 1, 0, kTramps), "without the note: stuck at the 61st");
+	std::vector<uint32_t> after_chunk;
+	AppendStreamHeadProgress(after_chunk, address, 9, false);
+	Check(after_chunk.empty(), "a chunk notes it itself");
+}
+
 void TestEmptyStreamClosePreservesWatchParkAndTrampolines() {
 	using Libs::Graphics::NativeGpu::DecideStreamContFlush;
 	using Libs::Graphics::NativeGpu::StreamContAction;
@@ -234,6 +258,7 @@ int main() {
 	TestFaultAndReset();
 	TestReservedVmid();
 	TestEmptyStreamClosePreservesWatchParkAndTrampolines();
+	TestBareClosesFreeTheirTrampolines();
 	std::fprintf(stderr, "NativeGpuWatchTests: all passed\n");
 	return 0;
 }
