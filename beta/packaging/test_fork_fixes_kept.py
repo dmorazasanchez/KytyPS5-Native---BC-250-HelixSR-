@@ -6,10 +6,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 KEPT = {
+    'Ghost of Yotei and Wolverine on PSSR in the main core': ('src/loader/pssrUnlock.h', 'AutoExposure()'),
+    'Native-motion frame generation': ('src/graphics/picture/framegen/generators.h', 'NativeMotion'),
     'TSC rate locked to the GPU clock (Wolverine, GPU deadlines)': ('src/kernel/pthread.cpp', 'TscFrequencyFromGpuClock(wall)'),
     'Automatic memory reclaim by view count (Wolverine stutters)': ('src/kernel/memory.cpp', 'm_mapped_refs.upper_bound(start)'),
     'GPU spin pacer left out (Wolverine)': ('src/graphics/native_gpu/nativePm4.cpp', 'KYTY_NATIVE_GPU_SPIN_PACER'),
     'Swappc to null is a jump (Wolverine crash)': ('tests/NativeGpuShaderScanTests.cpp', 'TestSwappcToNull'),
+    'The TAA core has its own profiles (ASTRO BOT, Demon\'s Souls)': ('beta/packaging/taa-core/title-profiles/PPSA21567-01.018.000-3f6873c9aa02.json', '"framegen_cadence"'),
+    'The main core gets the launcher\'s settings in its own names': ('beta/packaging/selector-relocated.sh', 'main-core-env.py" --title'),
     'Stream: 61 empty closes in a row must not lock the gfx ring': ('src/graphics/native_gpu/nativeShadow.cpp', 'AppendStreamHeadProgress(batch,'),
     'PRT net on kernels without explicit sync (PR 20, stock Bazzite)': ('src/graphics/native_gpu/gemBacking.h', 'KYTY_NATIVE_GPU_PRT_NET_UNSYNC'),
     'Kept part of a cut 2 MiB window left to a kernel that writes it (GPU page fault, GTA VI)': ('src/graphics/native_gpu/gemBacking.h', 'KernelKeepsHugeRemainder()'),

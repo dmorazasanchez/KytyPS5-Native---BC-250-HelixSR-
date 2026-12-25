@@ -1491,6 +1491,27 @@ if [[ "${KYTYPS5_MASTAG_FLAGS:-0}" == 1 && "$content_title" == PPSA38500 && "$se
           KYTY_ZAR_FADVISE KYTY_ZAR_DONTNEED KYTY_APR_ARCHIVE_COPY_ONCE KYTY_APR_LOOKAHEAD
     echo "[Kyty launcher] MastaG flags: his PPSA38500 tuning only (our extra AMM/PM4/ACM/ZAR switches dropped, kernel PRT remainder $(cat /sys/module/amdgpu/parameters/bc250_prt_remainder 2>/dev/null || echo n/a))" >&2
 fi
+# The main core is MastaG's and Etisare's since the 2026-12-25 merge: the same settings in its names, its own title files, and its
+# menu file (main-core-env.py). The TAA core, the compatibility core and the reference engines take what is set above.
+if [[ "$mode" == upstream && "$runtime_backend" == dmoraza && "${taa_core:-0}" != 1 &&
+      ( "$selected" == "$upstream" || "$selected" == "$gta_binary" ) && -f "$bundle_root/main-core-env.py" ]]; then
+    main_pssr=0
+    if [[ "${gta_pssr:-0}" == 1 || "${base_pssr:-0}" == 1 ]]; then main_pssr=1; fi
+    main_env="$(python3 -I "$bundle_root/main-core-env.py" --title "${content_title:-}" --version "${gta_build_id#*-}" --pssr "$main_pssr" \
+        --profiles "$bundle_root/title-profiles" --defaults "$bundle_root/title-defaults" \
+        --menu-dir "${KYTYPS5_CONFIG_ROOT:-${XDG_CONFIG_HOME:-$HOME/.config}/KytyPS5-Beta}/menu" \
+        --menu-json "${KYTY_MENU_SETTINGS:-}" --hdr "$([[ "$session_hdr" == on ]] && echo 1 || echo 0)" --dry-run "$dry_run")" || {
+        echo '[Kyty launcher] The settings for the main core could not be prepared.' >&2
+        exit 78
+    }
+    while IFS= read -r setting; do
+        case "$setting" in
+            '') ;;
+            -*) unset "${setting#-}" ;;
+            *) export "$setting" ;;
+        esac
+    done <<< "$main_env"
+fi
 # Report the delivered settings for launcher diagnostics. Driver activation is logged by the core.
 while IFS= read -r name; do
     case "$name" in

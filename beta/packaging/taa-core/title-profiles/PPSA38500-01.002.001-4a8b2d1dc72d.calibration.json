@@ -1,0 +1,28 @@
+{
+ "depth_inverted": true,
+ "exposure": null,
+ "jitter": {
+  "block": "table",
+  "dword": 24,
+  "dword_y": 25,
+  "method": "image_shift",
+  "path": [
+   2,
+   656,
+   0
+  ],
+  "scale": [
+   -960.0,
+   540.0
+  ],
+  "units": "pixels"
+ },
+ "motion_vectors": {
+  "sx": 1,
+  "sy": 1,
+  "units": "pixels"
+ },
+ "schema": "kyty-taa-calibration",
+ "sha256": "4a8b2d1dc72d7f8320b98a61293cd9a0aad3a99d61b375e4a99e436afc13f3b1",
+ "shader_hash": "be611ec637b50b49"
+}

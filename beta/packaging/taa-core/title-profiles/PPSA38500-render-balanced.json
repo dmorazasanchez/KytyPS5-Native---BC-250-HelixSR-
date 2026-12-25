@@ -1,0 +1,18 @@
+{
+ "id": "PPSA38500",
+ "version": "01.002.001",
+ "process": "eboot.bin",
+ "mods": [
+  {
+   "name": "balanced: render 2304x1296 (base PS5 render scale 0.667 -> 0.6 at 0x62eadc0, the game's own 0.6f at 0x9aaa214) -> HLX 3840x2160",
+   "enabled": true,
+   "memory": [
+    {
+     "offset": "62eadc0",
+     "off": "c4e2791805230c9903c5f8138790000000c3",
+     "on": "c4e27918054bf47b03c5f8138790000000c3"
+    }
+   ]
+  }
+ ]
+}

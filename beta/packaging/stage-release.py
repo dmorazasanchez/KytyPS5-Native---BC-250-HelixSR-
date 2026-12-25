@@ -20,12 +20,15 @@ SOURCE = Path(__file__).resolve().parents[2]
 WHOLE = {
     'patches': ('beta/patches', ('.json', '.md')),
     'title-defaults': ('beta/title-defaults', ('.json', '.md')),
-    'upscalers/title-profiles': ('beta/title-profiles', ('.json', '.py', '.md', '.patch', '.xml')),
+    # (each core reads its own: the TAA core's keep what 0.1.9 took from them, taa-core/README.md)
+    'upscalers/title-profiles': ('beta/packaging/taa-core/title-profiles', ('.json', '.py', '.md', '.patch', '.xml')),
+    'title-profiles': ('beta/title-profiles', ('.json', '.py', '.md', '.patch', '.xml')),
     'tools/upscaler-scan/kyty_upscaler_scan': ('tools/upscaler-scan/kyty_upscaler_scan', ('.py',)),
 }
 # files the package gets although the previous one had none, or a generated one, under that name
 ALWAYS = {
     'runtime/run-elf': 'beta/packaging/run-elf',
+    'main-core-env.py': 'beta/packaging/main-core-env.py',
     'RELEASE-NOTES.md': 'RELEASE-NOTES.md',
     'SOURCE-PROVENANCE.md': 'SOURCE-PROVENANCE.md',
     'RELEASE-BUILD.md': 'RELEASE-BUILD.md',

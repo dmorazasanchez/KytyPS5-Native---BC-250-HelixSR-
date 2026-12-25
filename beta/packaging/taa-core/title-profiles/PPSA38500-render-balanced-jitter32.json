@@ -1,0 +1,37 @@
+{
+  "id": "PPSA38500",
+  "version": "01.002.001",
+  "process": "eboot.bin",
+  "mods": [
+    {
+      "name": "balanced: render 2304x1296 (base PS5 render scale 0.667 -> 0.6 at 0x62eadc0, the game's own 0.6f at 0x9aaa214) -> HLX 3840x2160",
+      "enabled": true,
+      "memory": [
+        {
+          "offset": "62eadc0",
+          "off": "c4e2791805230c9903c5f8138790000000c3",
+          "on": "c4e27918054bf47b03c5f8138790000000c3"
+        }
+      ]
+    },
+    {
+      "name": "Base renderer mode 3 - 32-phase PS5 Pro camera jitter",
+      "enabled": true,
+      "memory": [
+        {
+          "offset": "62e809f",
+          "off": "c4e1fa2cc0",
+          "on": "e9e52b0000"
+        },
+        {
+          "offset": "62eac65",
+          "off": "eb3c89c9c4e279180d920f9903c4e1fa2ac1c4e27918c0c4e2719a059b6f7d03c4e3790ad00bc5fa5cd2c5fa16c0c4e3790ad80bc5fa5cc3c4e36921c010",
+          "on": "eb07ffc1e976ffffff83bfb001000003752cc5f858c9c5e857d2c5ea5cd1c5f210caeb4bc4e1fa2cc04183beb0010000037505b820000000e902d4ffff90"
+        }
+      ]
+    }
+  ],
+  "source_base": "0",
+  "restart_only": true,
+  "relocate_console_immediates": false
+}

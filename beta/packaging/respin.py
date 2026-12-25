@@ -41,7 +41,10 @@ OVERLAY = {
     'beta/gaming-mode-original/rc.xml': 'system/session/rc.xml',
     **{'beta/astro-templates/' + f.name: 'upscalers/astro-templates/' + f.name
        for f in sorted((Path(__file__).resolve().parents[1] / 'astro-templates').glob('*.json'))},
-    **{'beta/title-profiles/' + f.name: 'upscalers/title-profiles/' + f.name
+    'beta/packaging/main-core-env.py': 'main-core-env.py',
+    **{'beta/packaging/taa-core/title-profiles/' + f.name: 'upscalers/title-profiles/' + f.name
+       for f in sorted((Path(__file__).resolve().parent / 'taa-core/title-profiles').glob('*')) if f.suffix in ('.json', '.py')},
+    **{'beta/title-profiles/' + f.name: 'title-profiles/' + f.name
        for f in sorted((Path(__file__).resolve().parents[1] / 'title-profiles').glob('*')) if f.suffix in ('.json', '.py')},
     **{'beta/title-defaults/' + f.name: 'title-defaults/' + f.name
        for f in sorted((Path(__file__).resolve().parents[1] / 'title-defaults').glob('*.json'))},

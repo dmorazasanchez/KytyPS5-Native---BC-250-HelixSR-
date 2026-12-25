@@ -1,0 +1,19 @@
+{
+ "id": "PPSA38500",
+ "version": "01.003.001",
+ "process": "eboot.bin",
+ "mods": [
+  {
+   "name": "ultra_performance: render 1280x720 (level 20; base PS5 render scale 0.667 -> 0.333333343 as an immediate at 0x61f98e0; encoding and float choice from dmorazasanchez ppsa38500-render-preset.py) -> HLX 3840x2160",
+   "enabled": true,
+   "memory": [
+    {
+     "offset": "61f98e0",
+     "off": "c4e27918051b099e03c5f8138790000000c3",
+     "on": "b8abaaaa3e898790000000898794000000c3"
+    }
+   ]
+  }
+ ],
+ "relocate_console_immediates": false
+}

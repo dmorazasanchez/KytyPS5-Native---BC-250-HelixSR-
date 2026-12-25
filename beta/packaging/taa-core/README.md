@@ -12,6 +12,10 @@ their own work at the right point of a frame, and on that backend this exists fo
 core, games like ASTRO BOT or Demon's Souls would have lost HelixSR and frame generation. `selector-relocated.sh` picks the core at
 each start and gives the TAA core the settings 0.1.9 used.
 
+`title-profiles/` here is what this core reads (in the package: `upscalers/title-profiles`): the profiles as they were before the
+2026-12-25 merge. The main core's are in `beta/title-profiles` (in the package: `title-profiles`), in a newer format without
+fields this core still needs (`calibrate`, `history`, `framegen_cadence`). `main-core-env.py` hands them over.
+
 The patches:
 
 1. `0001`: the fix for a GPU lock-up after 61 empty stream closes in a row, which 0.1.9 has as well.

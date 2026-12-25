@@ -1,0 +1,452 @@
+{
+ "schema": "kyty-upscaler-profile",
+ "schema_version": 2,
+ "scanner_version": "1.1.0",
+ "scanned_at": "2026-12-22T01:07:07+00:00",
+ "game_executed": false,
+ "gpu_used": false,
+ "game": {
+  "title_id": "PPSA38500",
+  "version": "01.003.001",
+  "name": "",
+  "sha256": "a8a89fac5b24d9ff56d19e272fea8ac675741d0c011ab699fabe46fb33df78e4",
+  "executable_bytes": "0xb9d89ce",
+  "attribute3": "0xa400050",
+  "ps5_pro_enhanced": true,
+  "title_ids": [
+   "PPSA38500",
+   "PPSA01547",
+   "PPSA29660"
+  ]
+ },
+ "imports": {
+  "count": 737,
+  "libraries": [
+   "libSceAcm",
+   "libSceAgc",
+   "libSceAgcDriver",
+   "libSceAjm",
+   "libSceAmpr",
+   "libSceAppContent",
+   "libSceAudioOut",
+   "libSceAudioOut2",
+   "libSceAvPlayer",
+   "libSceCommonDialog",
+   "libSceContentDelete",
+   "libSceContentExport",
+   "libSceContentSearch",
+   "libSceCoredump",
+   "libSceFont",
+   "libSceGameLiveStreaming",
+   "libSceHttp",
+   "libSceHttp2",
+   "libSceIme",
+   "libSceImeDialog",
+   "libSceJson2",
+   "libSceMsgDialog.native",
+   "libSceNet",
+   "libSceNetCtl",
+   "libSceNpAuth",
+   "libSceNpCommerce",
+   "libSceNpCppWebApi",
+   "libSceNpEntitlementAccess",
+   "libSceNpGameIntent",
+   "libSceNpManager",
+   "libSceNpTrophy2",
+   "libSceNpUniversalDataSystem",
+   "libSceNpWebApi2",
+   "libScePad",
+   "libScePlayGo",
+   "libScePosix",
+   "libScePsml_mfsr2",
+   "libSceRandom",
+   "libSceRtc",
+   "libSceSaveDataDialog.native",
+   "libSceSaveData_native",
+   "libSceShare",
+   "libSceSharePlay",
+   "libSceSigninDialog",
+   "libSceSsl",
+   "libSceSysmodule",
+   "libSceSystemService",
+   "libSceTextToSpeech2",
+   "libSceUserService",
+   "libSceVideoOut",
+   "libSceVoice",
+   "libSceWebBrowserDialog",
+   "libc",
+   "libkernel"
+  ]
+ },
+ "psml": {
+  "libraries": [
+   "libScePsml_mfsr2"
+  ],
+  "other_imports": {},
+  "unknown_imports": [
+   "0GAw7SmkwII",
+   "1ic5q-kdOsc",
+   "5z2gBlqxJ+0",
+   "Kyy1baXgaVU",
+   "ZLL31lzzxr4",
+   "gMduXCLYrNg",
+   "m9JLPc3wOQw",
+   "o+NM86gEwFE"
+  ]
+ },
+ "fidelityfx": {
+  "components": {},
+  "frame_interpolation_in_game": false
+ },
+ "routes": [
+  {
+   "family": "psml",
+   "abi": "psml_mfsr2",
+   "abi_source": "AnyPS5 reverse-engineered Api.hpp via the Stage 2 registry (no real dispatch captured yet)",
+   "entry": {
+    "kind": "import",
+    "nid": "lrJwpLjKXRc",
+    "library": "libScePsml_mfsr2",
+    "module": "libScePsml",
+    "got_rva": "0xa347460",
+    "plt_rvas": [
+     "0x8ec8b50"
+    ]
+   },
+   "runtime_hook": "kyty_hle_import",
+   "mode_requirement": "ps5_pro",
+   "callsites": [
+    {
+     "chain": [
+      {
+       "function_rva": "0x423bd70",
+       "call_rva": "0x423be1a",
+       "callee_rva": "0x8ec8b50",
+       "passes": "rdx"
+      },
+      {
+       "function_rva": "0x61f5780",
+       "call_rva": "0x61f5ca0",
+       "callee_rva": "0x423bd70"
+      }
+     ],
+     "game_function_rva": "0x61f5780",
+     "game_call_rva": "0x61f5ca0",
+     "parameter_value": "address",
+     "parameter_block": {
+      "kind": "stack",
+      "frame_register": "rbp",
+      "frame_offset": -176,
+      "function_rva": "0x61f5780",
+      "frame_offset_hex": "-0xb0"
+     },
+     "resources": {
+      "output": {
+       "slot": 0,
+       "parameter_offset": "0x0",
+       "store_rvas": [
+        "0x61f5a0e"
+       ],
+       "stored_from_register": true,
+       "source": "rax"
+      },
+      "color": {
+       "slot": 1,
+       "parameter_offset": "0x8",
+       "store_rvas": [
+        "0x61f59fb"
+       ],
+       "stored_from_register": true,
+       "source": "rsi"
+      },
+      "motion_vectors": {
+       "slot": 2,
+       "parameter_offset": "0x10",
+       "store_rvas": [
+        "0x61f5a25"
+       ],
+       "stored_from_register": true,
+       "source": "rax"
+      },
+      "depth": {
+       "slot": 3,
+       "parameter_offset": "0x18",
+       "store_rvas": [
+        "0x61f5a3c"
+       ],
+       "stored_from_register": true,
+       "source": "rax"
+      },
+      "exposure": {
+       "slot": 4,
+       "parameter_offset": "0x20",
+       "store_rvas": [
+        "0x61f5a54"
+       ],
+       "stored_from_register": true,
+       "source": "rdx"
+      }
+     },
+     "fields": {
+      "pre_exposure": {
+       "parameter_offset": "0x30",
+       "bytes": 4,
+       "stored": true,
+       "store_rvas": [
+        "0x61f59bd",
+        "0x61f5b27"
+       ]
+      },
+      "render_rect": {
+       "parameter_offset": "0x34",
+       "bytes": 16,
+       "stored": true,
+       "store_rvas": [
+        "0x61f59c4",
+        "0x61f5a6a"
+       ]
+      },
+      "jitter": {
+       "parameter_offset": "0x44",
+       "bytes": 8,
+       "stored": true,
+       "store_rvas": [
+        "0x61f5abb",
+        "0x61f5ad0"
+       ]
+      },
+      "motion_vector_scale": {
+       "parameter_offset": "0x4c",
+       "bytes": 8,
+       "stored": true,
+       "store_rvas": [
+        "0x61f59d6"
+       ]
+      },
+      "motion_vector_offset": {
+       "parameter_offset": "0x54",
+       "bytes": 8,
+       "stored": true,
+       "store_rvas": [
+        "0x61f5ae7"
+       ]
+      },
+      "depth_range": {
+       "parameter_offset": "0x5c",
+       "bytes": 8,
+       "stored": true,
+       "store_rvas": [
+        "0x61f59df",
+        "0x61f5b32"
+       ]
+      },
+      "reset": {
+       "parameter_offset": "0x64",
+       "bytes": 1,
+       "stored": true,
+       "store_rvas": [
+        "0x61f59df",
+        "0x61f5b47"
+       ]
+      },
+      "option_flags": {
+       "parameter_offset": "0x68",
+       "bytes": 4,
+       "stored": true,
+       "store_rvas": [
+        "0x61f59df",
+        "0x61f5ae0"
+       ]
+      },
+      "sharpness": {
+       "parameter_offset": "0x6c",
+       "bytes": 4,
+       "stored": true,
+       "store_rvas": [
+        "0x61f59e4"
+       ]
+      }
+     },
+     "checks": [],
+     "discriminator_conflicts": [],
+     "store_count": 20
+    }
+   ],
+   "checks": [
+    {
+     "check": "game code calls the dispatch import (through wrappers)",
+     "ok": true,
+     "detail": "1 call path(s)"
+    },
+    {
+     "check": "required resource slots written from registers (output, color, motion_vectors, depth)",
+     "ok": true
+    },
+    {
+     "check": "temporal fields written at this ABI's offsets",
+     "ok": true
+    },
+    {
+     "check": "no stores at another revision's distinguishing offsets",
+     "ok": true,
+     "detail": ""
+    }
+   ],
+   "state": "static_layout_verified",
+   "primary_callsite": "0x61f5ca0",
+   "id": "psml:psml_mfsr2",
+   "emulator_support": "not_implemented"
+  }
+ ],
+ "selected_route": "taa",
+ "capabilities": {
+  "upscaler": {
+   "state": "identified",
+   "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
+  },
+  "frame_generation": {
+   "state": "identified",
+   "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
+  },
+  "render_presets": {
+   "state": "unavailable",
+   "reason": "only a PS5 Pro (PSSR) route was found (psml_mfsr2); its base-PS5 TAA has not been discovered yet (the TAA discovery run finds it)"
+  }
+ },
+ "runtime": {
+  "adapter": "taa_static_v1",
+  "sha256": "a8a89fac5b24d9ff56d19e272fea8ac675741d0c011ab699fabe46fb33df78e4",
+  "taa": {
+   "shader_hash": "be611ec637b50b49",
+   "color": [
+    2,
+    208
+   ],
+   "depth": [
+    2,
+    112
+   ],
+   "motion": [
+    2,
+    304
+   ],
+   "output": [
+    2,
+    624
+   ],
+   "keep_taa_flag": [
+    2,
+    664,
+    72
+   ],
+   "history": [
+    [
+     2,
+     432
+    ]
+   ],
+   "formats": {
+    "color": 71,
+    "depth": 22,
+    "motion": 29,
+    "output": 71
+   },
+   "constants": {
+    "buffers": [
+     [
+      0,
+      64
+     ],
+     [
+      0,
+      112
+     ],
+     [
+      2,
+      0
+     ]
+    ],
+    "tables": [
+     [
+      2,
+      664
+     ],
+     [
+      2,
+      656
+     ]
+    ],
+    "buffer_bytes": 8192
+   },
+   "calibrate": [
+    "jitter",
+    "motion_vectors",
+    "output_scale",
+    "depth_convention"
+   ],
+   "startup_render_presets": {
+    "patch": "PPSA38500-01.003.001-render-<preset>.json",
+    "code_rva": "0x61f98e0",
+    "note": "base PS5 renderer: 0x61f98e0 stores the render scale pair (0.667) at this+0x90; 0x61f9900 = output x clamp(scale, 0.2, 1). 0x61f56b0 is the PSSR backend (not used on base PS5: verified 11-27, its table patch left 2560x1440).",
+    "presets_note": "128x72 grid levels at a 3840x2160 output, as nativeUpscaler.cpp PresetLevelFor: dlaa 0 (3840x2160), ultra_quality 7 (2944x1656), quality 10 (2560x1440, the game's own), balanced 12 (2304x1296), performance 15 (1920x1080), ultra_performance 20 (1280x720). 0x61f9900 truncates f32(scale x output) per axis with the x scale, no alignment. quality, balanced and performance point the load at the game's own floats; dlaa, ultra_quality and ultra_performance store an immediate (mov eax, imm32; two 32-bit stores; ret), the encoding and exact-float choice of dmorazasanchez's ppsa38500-render-preset.py (his 0.1.3 snapshot 08b86013). ultra_quality also raises the render-memory budget to 896 MiB (0x3c977c5: 0x2d80 -> 0x3800 blocks of 64 KiB). At the 3840x2160 output dlaa still asserts at start (render-pass memory above the 728 MiB budget, the dword at RVA 0xe2ee5a0 << 16; assert at eboot+0x84a56e7; dlaa first fails a 0x1ff4000-byte allocation at 01.002.001's eboot+0x1bcdc34).",
+    "levels": {
+     "dlaa": 0,
+     "ultra_quality": 7,
+     "quality": 10,
+     "balanced": 12,
+     "performance": 15,
+     "ultra_performance": 20
+    }
+   },
+   "upscale_composite": {
+    "kind": "table_bicubic_v1",
+    "shader_hash": "ff9ad6962ce37a33",
+    "table_ud": 2,
+    "table_bytes": 40,
+    "scene_offset": 0,
+    "constants_pointer": 32,
+    "constants_bytes": 208,
+    "scene_format": 50,
+    "display_referred": true,
+    "draw_counts": [
+     3
+    ],
+    "keep_taa_shader_hashes": [
+     "f04bb0d015b87db4",
+     "bf5294393cabf721",
+     "5ce35234bfeffb1f"
+    ],
+    "keep_taa_note": "Only with KYTY_UPSCALER_KEEP_TAA_HASHES=1. From addigaz, dmorazasanchez/KytyPS5-Native---BC-250-HelixSR- PR #9: focus-view depth of field f04bb0d015b87db4 (120x68), bf5294393cabf721 (compute), 5ce35234bfeffb1f. While one runs (hold 0.12 s) the title's TAA is kept and HLX upscales its resolved scene. The pause/loading blur pyramid hashes ac7b3d2a9e05ab85 and 93d8e45d1163a218 are deliberately left out: they also run during normal in-game vehicle transitions and switch the route to keep the title's TAA, which blurs the image while driving (#30); pause and loading frames keep the usual reconstruction. Not verified on our tree; the PR reports 30 -> 18 fps for keeping the TAA every frame, so expect focus-view fps to drop.",
+    "hdr": {
+     "shader_hash": "72d4117c259f8461",
+     "scene_format": 36,
+     "display_referred": false,
+     "note": "The final pass with HDR output (from Vad): an 11_11_10 FLOAT scene-referred scene, the same table layout assumed. Frame generation gets no HUD-less frame from it."
+    }
+   },
+   "notes": "01.003.001 (2026-12-22): carried over from the 01.002.001 profile (same TAA and composite shader hashes expected; addresses are 01.003.001's, found by matching the code around 01.002.001's). PPSA38500 base PS5 2026-11-27 (Claude, from the 11-26 pass captures): TAA be611ec637b50b49 (CS 320x180 x 8x8 at 2560x1440): jittered RGBA16F colour [2,208], Z32F depth read as R32F [2,112], RG16F motion [2,304], RGBA16F history ping-pong read [2,432] / written [2,528] (only the TAA reads it), 1x1 RGBA32F exposure [2,272], resolved RGBA16F output [2,624] (read by ~15 post passes). Post runs at render size into a 2_10_10_10 UNORM scene; the final composite ff9ad6962ce37a33 (3-vertex draw, PS) stretches it to the 3840x2160 8_8_8_8 display with a 5-tap bicubic + blue-noise dither: scene T# at *(ud2:3)+0, constants pointer at +0x20 (source w,h floats at +0/+4, 1/output at +0x18, dither at +0xbc). UI: 26e0b7e0 into a 4K RGBA8 layer, then 7cc7d702 blends it onto the display. Render size: eboot 0x61f56b0 scales the 4K output by {0.769,0.667,0.588,0.5}[mode-1] (rodata 0x9a17350); base PS5 1440p = 0.667 (assumed, Performance patch tests it).",
+   "jitter_from_image": true,
+   "guide_lines": 1080,
+   "hudless": {
+    "composite_shader_hash": "ff9ad6962ce37a33",
+    "scene": [
+     2,
+     0
+    ],
+    "encoding": "rgba8_composite",
+    "note": "HLX's 4K output, saved at the upscale composite (TakeComposite) as the 8_8_8_8 display holds it; PPSA38500's UI is drawn into its own 4K RGBA8 layer (26e0b7e0) and blended on afterwards (7cc7d702).",
+    "composite_shader_hashes": [
+     "8331313a188faafa"
+    ],
+    "hdr_composite_shader_hashes": [
+     "7012ebb0c0343d64"
+    ],
+    "hdr_ui_blend_shader_hashes": [
+     "b5196ef797c3effc"
+    ],
+    "hdr_composite_note": "HDR output (2026-12-11, two profile-only runs): 72d4117c259f8461 and b5196ef797c3effc draw into a 4K format-6 intermediate, 7012ebb0c0343d64 (3-vertex) writes the 3840x2160 2_10_10_10 display (standard order, tile 27, no DCC); the UI is expected after it (not yet confirmed). Frame generation copies the display after it, as the title PQ-encoded it.",
+    "composite_note_1080": "At output 1080 the title draws its scene into the 1920x1080 8_8_8_8 display with 8331313a188faafa (one 3-vertex draw, no upscale), then its UI (c7603b87d980e3fb, ~138 draws): frame generation takes the HUD-less frame after it there."
+   }
+  }
+ }
+}

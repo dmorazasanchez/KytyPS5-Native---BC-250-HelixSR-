@@ -1,0 +1,30 @@
+{
+ "id": "PPSA38500",
+ "version": "01.002.001",
+ "process": "eboot.bin",
+ "mods": [
+  {
+   "name": "ultra_quality: render 2944x1656 (level 7; base PS5 render scale 0.667 -> 0.766666651 as an immediate at 0x62eadc0; encoding and float choice from dmorazasanchez ppsa38500-render-preset.py) -> HLX 3840x2160",
+   "enabled": true,
+   "memory": [
+    {
+     "offset": "62eadc0",
+     "off": "c4e2791805230c9903c5f8138790000000c3",
+     "on": "b84444443f898790000000898794000000c3"
+    }
+   ]
+  },
+  {
+   "name": "render-memory budget 728 -> 896 MiB (0x3e0fb75: mov ebx, 0x2d80 -> 0x3800 blocks of 64 KiB, reserved once at start by 0x3e0fb40; 2944x1656 needs 863 MiB, checked by the assert at 0x8530da7)",
+   "enabled": true,
+   "memory": [
+    {
+     "offset": "3e0fb75",
+     "off": "bb802d0000",
+     "on": "bb00380000"
+    }
+   ]
+  }
+ ],
+ "relocate_console_immediates": false
+}

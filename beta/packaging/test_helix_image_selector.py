@@ -91,7 +91,7 @@ class HelixImageSelectorTest(unittest.TestCase):
             (hlx / "title-profiles").mkdir(parents=True)
             for name in ("gta-render-preset.py", "ppsa03671-render-preset.py"):
                 if name not in without:
-                    shutil.copy(Path(__file__).resolve().parents[1] / "title-profiles" / name, hlx / "title-profiles")
+                    shutil.copy(Path(__file__).resolve().parent / "taa-core/title-profiles" / name, hlx / "title-profiles")
             (hlx / "proton/bin").mkdir(parents=True)
             wine = hlx / "proton/bin/wine"
             wine.write_text("#!/bin/sh\nexit 0\n")

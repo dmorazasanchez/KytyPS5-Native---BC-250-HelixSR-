@@ -1,5 +1,6 @@
 #include "graphics/presentation/gameMenu.h"
 #include "common/liveFlags.h"
+#include "graphics/presentation/launcherMenu.h"
 #include "graphics/presentation/menuLanguage.h"
 #include "graphics/presentation/menuPause.h"
 #include "graphics/presentation/menuUserName.h"
@@ -1498,6 +1499,13 @@ void SaveMenuChoiceNow() {
 			std::rename(tmp.c_str(), path);
 		}
 	}
+	// The launcher's record of the two rows it shares (launcherMenu.h): the player's choices only.
+	const unsigned    user    = g_user_set.load();
+	const std::string up      = !next.upscaler.empty() ? next.upscaler : (user & kUserUpscaler) != 0 ? IP::UpscalerKey(CurrentSettings().upscaler) : "";
+	const std::string fg      = !next.framegen.empty() ? next.framegen : (user & kUserFrameGen) != 0 ? IP::FrameGenKey(FrameGen()) : "";
+	const char*       variant = std::getenv("KYTY_MAKO_FG_VARIANT");
+	LauncherMenu::Save(std::getenv("KYTY_LAUNCHER_MENU"), up,
+	                   LauncherMenu::FrameGenName(fg, !next.framegen_rows[0].empty() ? next.framegen_rows[0] : variant != nullptr ? variant : ""));
 }
 
 // Menu V2, a title whose engine takes the upscale target itself (loader/renderDrsBounds): the target follows the Upscale to
@@ -2699,12 +2707,13 @@ void V2GameRows(V2Page& p) {
 		V2Row       r;
 		r.label     = v.label;
 		r.value     = v.formatted_staged;
-		r.staged    = v.staged_has_override != v.has_override;
+		r.staged    = v.staged_differs;
 		r.next      = v.apply_mode != Gfx::ApplyMode::Live;
 		r.can_left  = true;
 		r.can_right = true;
 		r.detail    = (v.original_known ? "game's own: " + v.formatted_original + " \xc2\xb7 " : std::string()) + "now: " + v.formatted_effective +
-		              (v.pending_restart ? " \xc2\xb7 after a restart" : "") + (v.overwritten_by_game ? " \xc2\xb7 the game set it back" : "");
+		              (v.pending_restart ? " \xc2\xb7 after a restart" : "") + (v.overwritten_by_game ? " \xc2\xb7 the game set it back" : "") +
+		              (v.conflict ? " \xc2\xb7 " + v.conflict_reason : std::string());
 		r.desc      = v.description + (v.apply_mode == Gfx::ApplyMode::Live ? " Choose Apply below to use it." : " Choose Save below to keep it.");
 		r.step   = [i](int d) { ActivateGraphics(i, d); };
 		p.rows.push_back(std::move(r));
