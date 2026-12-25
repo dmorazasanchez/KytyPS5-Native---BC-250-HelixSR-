@@ -4,6 +4,9 @@
 #include "common/abi.h"
 #include "common/common.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <type_traits>
 
 // IWYU pragma: no_include <pthread.h>
@@ -129,6 +132,9 @@ bool TestGuestStackOwnerLifecycle(uint64_t* first_address, uint64_t* second_addr
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 bool PthreadKillHost(Pthread thread, int host_signal);
 #endif
+// Pauses all live guest threads by a real-time signal, so that guest code of several bytes can be patched without a torn instruction.
+// `fn(rips, rip_count)` runs while they are parked. True when they were and `fn` gave true.
+bool WithGuestThreadsQuiesced(const std::function<bool(const uint64_t* rips, size_t rip_count)>& fn);
 int PthreadGetPriorityForKernel(Pthread thread);
 int PthreadGetCurrentPriorityForKernel();
 int KYTY_SYSV_ABI PthreadSetschedparam(Pthread thread, int policy, const KernelSchedParam* param);

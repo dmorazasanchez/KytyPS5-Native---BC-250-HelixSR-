@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -46,6 +47,13 @@ bool FreeGuestMemory(uint64_t address, uint64_t size) {
 	return g_caves.erase(address) == 1 && ::munmap(reinterpret_cast<void*>(address), size) == 0;
 }
 } // namespace Libs::LibKernel::Memory
+namespace Libs::LibKernel {
+int g_pauses = 0; // how often a patch asked for the guest's threads to stand still
+bool WithGuestThreadsQuiesced(const std::function<bool(const uint64_t* rips, size_t count)>& write) {
+	g_pauses++;
+	return write(nullptr, 0);
+}
+} // namespace Libs::LibKernel
 
 namespace {
 

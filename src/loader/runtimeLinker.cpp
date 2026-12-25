@@ -28,6 +28,7 @@
 #include "loader/guestInstructionPatcher.h"
 #include "loader/jit.h"
 #include "loader/addressProbe.h"
+#include "loader/astroTiming.h"
 #include "loader/liveRenderScale.h"
 #include "loader/padGlyphs.h"
 #include "loader/renderResolution.h"
@@ -2061,10 +2062,16 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	auto* libc = Common::File::IsFileExisting(libc_path) ? LoadProgram(libc_path) : nullptr;
 	RelocateAll();
 
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+	AstroTiming::Install(m_programs.empty() ? nullptr : m_programs.front());
+#endif
+
+	std::filesystem::path render_preset_path;
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER)
 	// Profile-derived render presets apply before the title constructs its render graph. Keep this plan separate
 	// from the user's cheats, so their original file remains the source of live cheat selections.
 	if (const char* preset = std::getenv("KYTY_RENDER_PRESET_PATCH"); preset != nullptr && *preset != '\0') {
+		render_preset_path = preset;
 		if (!GamePatch::Apply(preset, m_programs.empty() ? nullptr : m_programs.front(), m_programs)) {
 			EXIT("Failed to apply render preset\n");
 		}
@@ -2103,7 +2110,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		}
 	}
 	// PPSA38500 graphics settings: off unless KYTY_GRAPHICS_SETTINGS names a file (loader/graphicsSettings.h).
-	GraphicsSettings::Initialize(m_programs.empty() ? nullptr : m_programs.front());
+	GraphicsSettings::Initialize(m_programs.empty() ? nullptr : m_programs.front(), render_preset_path);
 	// KYTY_PAD_GLYPHS (off by default; PPSA38500 01.002.001 and 01.003.001, checks its bytes): the controller-glyph switch's prompt
 	// archive, signature skip and platform tag, after the user's game patches and before the game runs
 	if (!m_programs.empty()) {

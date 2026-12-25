@@ -73,9 +73,13 @@ Mode ReadMode() {
 	Mode       r;
 	const auto blk = At<int32_t>(kBlock);
 	const int  sel = *reinterpret_cast<volatile uint8_t*>(g_base + kBlock + 0x24);
-	r.sel          = sel;
-	if (blk[0] < 2 || *At<uint32_t>(kDrsOn) == 0 || (sel != 0 && sel != 1)) return r;
-	r.m     = {blk[4 + sel], blk[2 + sel], blk[7 + sel]};
+	// 0xbeaaff0 == 0 is Fidelity (and the title screen), upscaled to 2160 lines: its steps start at 0 with a count and an
+	// offset of their own (+4, +0x18), and the game's dynamic resolution runs there too: 936 -> 1872 lines, a step every
+	// 7 frames (2026-12-22). The fixed path serves it the same way (0x3f0301c .. 0x3f033ab).
+	const bool own = *At<uint32_t>(kDrsOn) != 0;
+	r.sel          = own ? sel : kSelFidelity;
+	if (blk[0] < 2 || (own && sel != 0 && sel != 1)) return r;
+	r.m     = own ? RR::StepMode {blk[4 + sel], blk[2 + sel], blk[7 + sel]} : RR::StepMode {0, blk[1], blk[6]};
 	r.ready = RR::StepModeOk(r.m);
 	return r;
 }
@@ -159,10 +163,15 @@ void Setup(uint64_t base, uint64_t size) {
 		int32_t     rel = 0;
 		std::memcpy(&rel, p + 2, 4);
 		ok = p[0] == 0x80 && p[1] == 0x3d && p[6] == 0x00 && kCtrlFlagTest + 7 + static_cast<int64_t>(rel) == kFixedFlag;
+		// The game's own table, or that table with every step above one size cut to it (wolverine-render-preset.py --live).
+		int cap = 0;
 		for (int i = 0; ok && i < kTableRows; i++) {
 			uint32_t wh[2] {};
 			std::memcpy(wh, reinterpret_cast<const uint8_t*>(base + kTable + 20ull * i), 8);
-			ok = wh[0] == static_cast<uint32_t>(RR::kStepWidths[i]) && wh[1] == static_cast<uint32_t>(RR::kStepHeights[i]);
+			if (i == 0) cap = static_cast<int>(wh[1]);
+			const bool cut = RR::kStepHeights[i] > cap;
+			ok = wh[1] == static_cast<uint32_t>(cut ? cap : RR::kStepHeights[i]) &&
+			     wh[0] == static_cast<uint32_t>(cut ? cap * 16 / 9 : RR::kStepWidths[i]);
 		}
 	}
 	if (!ok) {
@@ -216,6 +225,11 @@ void Request(int kind, int value) {
 		g_wake   = true;
 	}
 	g_cv.notify_one();
+}
+
+void Refresh() {
+	std::scoped_lock lock(g_mutex);
+	if (g_status == 1) Tick();
 }
 
 } // namespace Loader::RenderStepTable

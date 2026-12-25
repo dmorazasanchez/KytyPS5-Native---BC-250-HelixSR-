@@ -36,6 +36,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -147,6 +148,19 @@ static constexpr KernelClockid KERNEL_CLOCK_EXT_NETWORK       = 16;
 static constexpr KernelClockid KERNEL_CLOCK_EXT_DEBUG_NETWORK = 17;
 static constexpr KernelClockid KERNEL_CLOCK_EXT_AD_NETWORK    = 18;
 static constexpr KernelClockid KERNEL_CLOCK_EXT_RAW_NETWORK   = 19;
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+// WithGuestThreadsQuiesced's: every guest thread takes it.
+static int QuiesceSignal() {
+	return SIGRTMIN + 5;
+}
+static void UnblockQuiesceSignal() {
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, QuiesceSignal());
+	pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+}
+#endif
 
 static constexpr int KERNEL_PTHREAD_MUTEX_ERRORCHECK = 1;
 static constexpr int KERNEL_PTHREAD_MUTEX_RECURSIVE  = 2;
@@ -868,6 +882,15 @@ public:
 
 	void FreeDetachedThreads();
 
+	// The host threads of the guest threads that run, but for `exclude_tid`.
+	void CollectLiveHostTids(std::vector<uint64_t>* out, uint64_t exclude_tid) {
+		Common::LockGuard lock(m_mutex);
+		for (const auto* p: m_threads) {
+			if (p->state != PthreadState::Running) continue;
+			if (const uint64_t tid = p->host_thread_id; tid != 0 && tid != exclude_tid) out->push_back(tid);
+		}
+	}
+
 private:
 	std::vector<Pthread> m_threads;
 	std::deque<Pthread>  m_retired;
@@ -1338,6 +1361,9 @@ void PthreadInitSelfForMainThread() {
 	os_thread_id = GetHostThreadId();
 #endif
 	g_pthread_self->host_thread_id = os_thread_id;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+	UnblockQuiesceSignal();
+#endif
 	g_pthread_main                 = g_pthread_self;
 	GuestRtRegister(g_pthread_self);
 	if (GuestRtOn()) {
@@ -4149,6 +4175,129 @@ bool PthreadKillHost(Pthread thread, int host_signal) {
 }
 #endif
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__) && (defined(_M_X64) || defined(__x86_64__))
+namespace {
+
+std::mutex                              g_quiesce_mutex;
+std::once_flag                          g_quiesce_handler_once;
+std::atomic<uint64_t>                   g_quiesce_active_gen {0};
+std::atomic<uint64_t>                   g_quiesce_next_gen {0};
+std::atomic<size_t>                     g_quiesce_arrived {0};
+std::atomic<size_t>                     g_quiesce_departed {0};
+std::atomic<size_t>                     g_quiesce_in_handler {0};
+std::array<std::atomic<uint64_t>, 512>  g_quiesce_rips {};
+
+void QuiesceSignalHandler(int /*sig*/, siginfo_t* /*info*/, void* uctx) {
+	g_quiesce_in_handler.fetch_add(1, std::memory_order_acq_rel);
+	const uint64_t gen = g_quiesce_active_gen.load(std::memory_order_acquire);
+	if (gen != 0) {
+		uint64_t rip = 0;
+		if (uctx != nullptr) {
+			const auto* uc = static_cast<const ucontext_t*>(uctx);
+			rip            = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
+		}
+		const size_t slot = g_quiesce_arrived.fetch_add(1, std::memory_order_acq_rel);
+		if (slot < g_quiesce_rips.size()) {
+			g_quiesce_rips[slot].store(rip, std::memory_order_release);
+		}
+		while (g_quiesce_active_gen.load(std::memory_order_acquire) == gen) {
+			__builtin_ia32_pause();
+		}
+		g_quiesce_departed.fetch_add(1, std::memory_order_acq_rel);
+	}
+	g_quiesce_in_handler.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool EnsureQuiesceHandler() {
+	static bool installed = false;
+	std::call_once(g_quiesce_handler_once, [] {
+		struct sigaction sa {};
+		sa.sa_sigaction = QuiesceSignalHandler;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+		installed   = (::sigaction(QuiesceSignal(), &sa, nullptr) == 0);
+	});
+	return installed;
+}
+
+} // namespace
+
+bool WithGuestThreadsQuiesced(const std::function<bool(const uint64_t* rips, size_t rip_count)>& fn) {
+	if (!fn) return false;
+	std::scoped_lock lock(g_quiesce_mutex);
+	if (!EnsureQuiesceHandler()) return false;
+
+	const uint64_t        self_tid = GetHostThreadId();
+	std::vector<uint64_t> tids;
+	if (g_pthread_main != nullptr && g_pthread_main->state == PthreadState::Running) {
+		const uint64_t mtid = g_pthread_main->host_thread_id;
+		if (mtid != 0 && mtid != self_tid) {
+			tids.push_back(mtid);
+		}
+	}
+	if (g_pthread_context != nullptr && g_pthread_context->GetPthreadPool() != nullptr) {
+		g_pthread_context->GetPthreadPool()->CollectLiveHostTids(&tids, self_tid);
+	}
+	std::sort(tids.begin(), tids.end());
+	tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
+
+	if (tids.empty()) {
+		return fn(nullptr, 0);
+	}
+
+	g_quiesce_arrived.store(0, std::memory_order_release);
+	g_quiesce_departed.store(0, std::memory_order_release);
+	const uint64_t gen = g_quiesce_next_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+	g_quiesce_active_gen.store(gen, std::memory_order_release);
+
+	const int   sig  = QuiesceSignal();
+	const pid_t pid  = ::getpid();
+	size_t      sent = 0;
+	for (const uint64_t tid: tids) {
+		if (::syscall(SYS_tgkill, pid, static_cast<pid_t>(tid), sig) == 0) {
+			++sent;
+		}
+	}
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+	while (g_quiesce_arrived.load(std::memory_order_acquire) < sent) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			g_quiesce_active_gen.store(0, std::memory_order_release);
+			const auto drain_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+			while (g_quiesce_in_handler.load(std::memory_order_acquire) != 0 &&
+			       std::chrono::steady_clock::now() < drain_end) {
+				__builtin_ia32_pause();
+			}
+			return false;
+		}
+		__builtin_ia32_pause();
+		::sched_yield();
+	}
+
+	const size_t rip_count = std::min(sent, g_quiesce_rips.size());
+	std::array<uint64_t, 512> local_rips {};
+	for (size_t i = 0; i < rip_count; ++i) {
+		local_rips[i] = g_quiesce_rips[i].load(std::memory_order_acquire);
+	}
+
+	const bool ok = fn(local_rips.data(), rip_count);
+
+	g_quiesce_active_gen.store(0, std::memory_order_release);
+	const auto exit_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+	while ((g_quiesce_departed.load(std::memory_order_acquire) < sent ||
+	        g_quiesce_in_handler.load(std::memory_order_acquire) != 0) &&
+	       std::chrono::steady_clock::now() < exit_end) {
+		__builtin_ia32_pause();
+		::sched_yield();
+	}
+	return ok;
+}
+#else
+bool WithGuestThreadsQuiesced(const std::function<bool(const uint64_t* rips, size_t rip_count)>& /*fn*/) {
+	return false;
+}
+#endif
+
 void PthreadQueuePendingSignal(Pthread thread, int signum) {
 	if (thread == nullptr || signum < 0 || signum >= 64) {
 		return;
@@ -4268,6 +4417,9 @@ static void* RunThread(void* arg) {
 	// A thread created inside a guest signal handler starts with the dispatch signal blocked; its waits no
 	// longer poll for pending signals, so it must take the host signal (nmzik, KytyPS5 db7035c3).
 	Common::HostException::SetGuestSignalDispatchBlocked(false);
+#if !defined(__APPLE__)
+	UnblockQuiesceSignal();
+#endif
 	if (!thread->name.empty()) {
 #if defined(__APPLE__)
 		pthread_setname_np(thread->name.substr(0, 63).c_str());
