@@ -80,7 +80,7 @@ Gpu::GuestBacking::Try GuestTryCopy(uint64_t va, void* dst, size_t n) {
 Adapters::Pssr::BaseSession PssrSessionNow() {
 	const auto* s = Loader::PssrUnlock::Active();
 	if (s == nullptr) return {};
-	return {.on = true, .own_render_size = Loader::PssrUnlock::DynamicInputs(), .output = {s->title->output_w, s->title->output_h},
+	return {.on = true, .auto_exposure = Loader::PssrUnlock::AutoExposure(), .own_render_size = Loader::PssrUnlock::DynamicInputs(), .output = {s->title->output_w, s->title->output_h},
 	        .render_size_ok = Loader::PssrUnlock::SessionRenderSizeOk};
 }
 std::optional<Emulator::ModeSizes> ModeSizes(bool last_pass, bool start_plan) {

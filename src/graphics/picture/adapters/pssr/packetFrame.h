@@ -12,6 +12,7 @@ struct FrameExtras {
 	uint64_t packet = 0;            // its address
 	bool     compress      = false; // the upscaler is a network for display colours, and the packet has an exposure image (HasExposureImage)
 	bool     shadow_repair = false;
+	bool     auto_exposure = false; // BaseSession
 	float    near_plane = 0, far_plane = 0, fov_y = 0; // the game's camera as its profile has it, or a stand-in
 };
 // For a packet that UpscalerContract has let through. Its place in time (new history, milliseconds) is the route's to fill in.

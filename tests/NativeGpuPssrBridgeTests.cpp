@@ -665,6 +665,71 @@ void TestPerceptualBridge() {
 	Check(!ExposureJump(0.0f, 173.0f) && !ExposureJump(173.0f, NAN) && !ExposureJump(1e7f, 1.0f), "invalid values never reset");
 }
 
+// Ghost of Yotei 02.002.000 and Marvel's Wolverine 01.001.005 (title-profiles/*.pssr.json): the packets as those games send them on the base
+// console, from runs on 2026-12-22. Both change their render size inside images that stay as they are.
+void TestYoteiAndWolverine() {
+	BaseSession session {.on = true, .auto_exposure = true, .own_render_size = true, .output = {3840, 2160}, .render_size_ok = [](uint32_t, uint32_t) { return true; }};
+	const auto  takes = [&session](const Packet& p) {
+		const Verdict v = Picture::Adapters::Pssr::Assess(&p.r, &p.e, {}, {.render = {3840, 2160}}, session); // (packetRoute.cpp's limit for such a game)
+		return UpscalerContract(p.r, p.e, v);
+	};
+	const auto sized = [](Packet p, uint32_t w, uint32_t h) {
+		p.r.width = w, p.r.height = h;
+		return p;
+	};
+	Packet wolverine = Ppsa38500At1080();
+	SetTexture(wolverine.r.output, 3840, 2160, kR11g11b10f, 0x100000000ull, 27);
+	SetTexture(wolverine.r.input, 2560, 1440, kR11g11b10f, 0x200000000ull, 27);
+	SetTexture(wolverine.r.exposure, 1, 1, 77, 0x500000000ull, 5);
+	wolverine.r.motion_scale[0] = wolverine.r.motion_scale[1] = -1;
+	wolverine.r.pre_exposure                                  = 0.25f;
+	wolverine.e.color_space                                   = 1;
+	wolverine.e.present                                       = Pssr::kHasColorSpace | Pssr::kHasDepthRange;
+	wolverine.e.depth_range[0]                                = 0.1f;
+	wolverine.e.depth_range[1]                                = 10000;
+	Check(takes(sized(wolverine, 2560, 1440)) && takes(sized(wolverine, 1920, 1080)), "Marvel's Wolverine's packet, at the sizes it changes between");
+	Check(!takes(sized(wolverine, 2944, 1656)), "but not a render size its images do not hold");
+
+	Packet yotei = Ppsa38500At1080();
+	SetTexture(yotei.r.output, 3840, 2160, kRgba16f, 0x100000000ull, 27);
+	yotei.r.output[6] |= (1u << 21u) | (1u << 20u); // META_COMPRESS and WRITE_COMPRESS
+	SetTexture(yotei.r.input, 2944, 1656, kRgba16f, 0x200000000ull, 27);
+	SetTexture(yotei.r.depth, 2944, 1656, kR32f, 0x300000000ull, 27);
+	SetTexture(yotei.r.motion, 2944, 1656, kRg16f, 0x400000000ull, 27);
+	yotei.r.motion_scale[0] = -2560;
+	yotei.r.motion_scale[1] = -1440;
+	yotei.r.pre_exposure    = 0.5f;
+	yotei.e.present         = Pssr::kHasColorSpace | Pssr::kHasDepthRange;
+	yotei.e.depth_range[0]  = 10;
+	yotei.e.depth_range[1]  = 1e7f;
+	yotei                   = sized(yotei, 2560, 1440);
+	Check(Tex(yotei.r.output).MetaCompress() && Tex(yotei.r.output).WriteCompress(), "Ghost of Yotei's output has DCC, kept right for a shader's writes");
+	Check(takes(yotei) && takes(sized(yotei, 2944, 1656)) && takes(sized(yotei, 1920, 1080)), "Ghost of Yotei's packet");
+	session.own_render_size = false;
+	Check(!takes(yotei), "a compressed output is refused on any other route");
+	session.own_render_size = true;
+	yotei.r.output[6] &= ~(1u << 20u);
+	Check(!takes(yotei), "and so is one whose DCC a shader's write would leave wrong");
+
+	// Neither has an exposure an upscaler can be told of: it meters by itself. GTA VI's stays as the packet says.
+	Check((UpscalerFlags(wolverine.r, false, true) & Picture::Upscale::kAutoExposure) != 0, "auto exposure");
+	Check((UpscalerFlags(wolverine.r, false) & Picture::Upscale::kAutoExposure) == 0, "only where the route's file says so");
+	Check((UpscalerFlags(wolverine.r, true, true) & Picture::Upscale::kAutoExposure) == 0, "display colours have it in them");
+
+	// Marvel's Wolverine writes a smaller output while it loads.
+	Check(Pssr::OutputSize(3840, 2160, 2560, 1440) == std::pair<uint32_t, uint32_t> {2560, 1440}, "a smaller output of the same shape");
+	Check(Pssr::OutputSize(3840, 2160, 2560, 1600) == std::pair<uint32_t, uint32_t> {3840, 2160}, "another shape keeps the context's size");
+	Check(Pssr::OutputSize(3840, 2160, 3840, 2160) == std::pair<uint32_t, uint32_t> {3840, 2160}, "the context's own size");
+
+	const std::filesystem::path folder = KYTY_TITLE_PROFILES;
+	for (const char* name: {"PPSA26344-02.002.000.pssr.json", "PPSA03671-01.001.005.pssr.json"}) {
+		const auto entry = Loader::PssrUnlock::ReadEntry(folder / name);
+		Check(entry.title != nullptr && entry.title->auto_exposure && entry.title->title_render_size, name);
+	}
+	const auto gta = Loader::PssrUnlock::ReadEntry(folder / "PPSA38500-01.003.001.pssr.json");
+	Check(gta.title != nullptr && !gta.title->auto_exposure && !gta.title->title_render_size, "GTA VI's route is as it was");
+}
+
 } // namespace
 
 int main() {
@@ -673,6 +738,7 @@ int main() {
 	TestLinearRefusals();
 	TestTemporalReport();
 	TestUpscalerContract();
+	TestYoteiAndWolverine();
 	TestModeAndLogGate();
 	TestPssrFiles();
 	TestPssrUnlock();

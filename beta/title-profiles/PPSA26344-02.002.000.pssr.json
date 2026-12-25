@@ -1,0 +1,30 @@
+{
+ "schema": "kyty-pssr-route",
+ "schema_version": 1,
+ "game": {"title_id": "PPSA26344", "version": "02.002.000"},
+ "note": [
+  "eboot.bin sha256 0c5377bb... The game keeps \"this is a PS5 Pro\" in one byte (0x464a5e4) and compares it wherever it chooses; the reported console stays the base one.",
+  "0xddead4 loads the PSSR library and makes its context; 0xc155a7 and 0xc3313b keep PSSR among the upscalers it may pick, with the base console's memory budgets and presets; 0xde065b lets a change of the display mode release PSSR and make it again.",
+  "The images are DCC compressed and the packets have no exposure image, only a pre-exposure. Played with FSR 4 and DLSS E on 2026-12-22 (1080, 1296 and 1440 lines) on this fork's former core."
+ ],
+ "without_profile": false,
+ "code_bytes": "0x17e8d0c",
+ "image_bytes": "0x76797b0",
+ "patches": [
+  {"at": "0xddead4", "from": "803d09bb860301", "to": "803d09bb860300"},
+  {"at": "0xc155a7", "from": "803d3650a30300", "to": "803d3650a30301"},
+  {"at": "0xc3313b", "from": "803da274a10300", "to": "803da274a10301"},
+  {"at": "0xde065b", "from": "442225829f8603", "to": "0f1f8000000000"}
+ ],
+ "unchanged": [
+  {"at": "0xddead4", "bytes": 7},
+  {"at": "0xc155a7", "bytes": 7},
+  {"at": "0xc3313b", "bytes": 7},
+  {"at": "0xde065b", "bytes": 7}
+ ],
+ "blocks": {"shared": 123, "context": 32, "apart": true},
+ "output": [3840, 2160],
+ "render_lines": {"min": 720, "max": 2160, "default": 1440},
+ "render_size": "game",
+ "auto_exposure": true
+}

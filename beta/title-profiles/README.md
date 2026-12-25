@@ -244,3 +244,4 @@ wrong is not used, and the log names the field (`[pssr-base]`). Before anything 
 | `render_lines` | `min`, `max` and `default` height of the render sizes on this route |
 | `output` | width and height of the PSSR context's output |
 | `blocks` | how many blocks of 2 MiB the game allocates for the PSSR library (`shared`, `context`), and whether each by itself (`apart`) or in one piece |
+| `auto_exposure` | `true`: the packets have no exposure that an upscaler can be told of, so it meters the picture by itself. Not needed |

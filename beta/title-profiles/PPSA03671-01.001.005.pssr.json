@@ -1,0 +1,36 @@
+{
+ "schema": "kyty-pssr-route",
+ "schema_version": 1,
+ "game": {"title_id": "PPSA03671", "version": "01.001.005"},
+ "note": [
+  "eboot.bin sha256 3f15c99e... The Pro byte is 0xad13be5; a second byte, 0xbeab174, becomes 1 on a base console some seconds after the start and is in the way too. The reported console stays the base one.",
+  "0x3ec4125, 0x3ec4132, 0x3ec415d and 0x3ec417c: the start of PSSR, at 3840x2160. 0x3f2a16c: the anti-aliasing mode, worked out once before that start, is 2 (PSSR). 0x3fb5dc0: the frame's choice of the pass asks whether PSSR is up (0xbdfa6e0) instead of the Pro byte, so that without it the game's own TAA runs; 0x3fb5dc9 the second byte there.",
+  "One block each for the library: it is never read, and this game has no memory to spare. While loading the game asks its 4K context for 2560x1440. The exposure image holds 270 to 1090, which is no exposure an upscaler takes. Played with FSR 4 and DLSS E on 2026-12-22 on this fork's former core."
+ ],
+ "without_profile": false,
+ "code_bytes": "0x5f226a6",
+ "image_bytes": "0xe3c40d0",
+ "patches": [
+  {"at": "0x3ec4125", "from": "803db9fae40601", "to": "803db9fae40600"},
+  {"at": "0x3ec417c", "from": "803d62fae40600", "to": "803d62fae40601"},
+  {"at": "0x3ec4132", "from": "803d3b70fe0700", "to": "803d3b70fe0701"},
+  {"at": "0x3fb5dc9", "from": "803da453ef0700", "to": "803da453ef0701"},
+  {"at": "0x3ec415d", "from": "f6051070fe0701", "to": "f6051070fe0700"},
+  {"at": "0x3f2a16c", "from": "f6d02205719ade06", "to": "b8010000000f1f00"},
+  {"at": "0x3fb5dc0", "from": "803d1eded50601", "to": "803d1949e40701"}
+ ],
+ "unchanged": [
+  {"at": "0x3ec4125", "bytes": 7},
+  {"at": "0x3ec417c", "bytes": 7},
+  {"at": "0x3ec4132", "bytes": 7},
+  {"at": "0x3fb5dc9", "bytes": 7},
+  {"at": "0x3ec415d", "bytes": 7},
+  {"at": "0x3f2a16c", "bytes": 8},
+  {"at": "0x3fb5dc0", "bytes": 7}
+ ],
+ "blocks": {"shared": 1, "context": 1, "apart": false},
+ "output": [3840, 2160],
+ "render_lines": {"min": 720, "max": 2160, "default": 1440},
+ "render_size": "game",
+ "auto_exposure": true
+}

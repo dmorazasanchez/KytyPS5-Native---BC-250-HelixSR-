@@ -89,9 +89,10 @@ void PacketRoute::NoteColourWay(const Arrival& packet, const CapturedFrame& s, c
 	        (s.pssr_pack & kPackTonemap) != 0 ? 1 : 0, s.pssr_flags);
 }
 
-PacketRoute::Step PacketRoute::Follow(const Arrival& packet, double now, To to) const {
+PacketRoute::Step PacketRoute::Follow(const Arrival& packet, double now, To to, bool any_size) const {
 	std::lock_guard lock(mutex_);
-	const Last&     last = last_[static_cast<size_t>(to)];
+	Last            last = last_[static_cast<size_t>(to)];
+	if (any_size && last.packet.source != 0) last.packet.width = packet.r.width, last.packet.height = packet.r.height;
 	Step            step;
 	step.to         = {packet.number, packet.r.context, packet.r.width, packet.r.height, now};
 	step.generation = packet.e.context_generation;

@@ -48,6 +48,7 @@ inline const char* ModeName(Mode m) { // in the log, and as the switch for it is
 // PSSR on the base console: an executable that the loader has let in (loader/pssrUnlock.h). Without one, the Pro console's.
 struct BaseSession {
 	bool on              = false;
+	bool auto_exposure   = false; // its exposure is not one an upscaler can be told of: that meters by itself
 	bool own_render_size = false; // the game changes its render size from frame to frame, inside images that stay as they are
 	Size output;                  // of the game's PSSR context
 	bool (*render_size_ok)(uint32_t w, uint32_t h) = nullptr;
@@ -168,7 +169,8 @@ inline uint32_t AssessLinear(const Request& r, const Extension* ext, const Place
 	                                  : out.Format() == Prospero::BufferFormat::k11_11_10Float;
 	refuse(!format_ok, kOutputFormat);
 	refuse(!session.on && out.TileMode() != Prospero::TileMode::kStandard256B, kOutputTiling);
-	refuse(out.MetaCompress(), kOutputCompressed);
+	// (Yotei's: with WRITE_COMPRESS_ENABLE the GPU keeps DCC right for a shader's writes too)
+	refuse(out.MetaCompress() && !(session.own_render_size && out.WriteCompress()), kOutputCompressed);
 	refuse(!RgbInOrder(out), kOutputSwizzle);
 	refuse(!Is2D(color) || color.BaseLevel() != 0, kColorNot2D);
 	refuse(!Packet::IsColorFormat(color.Format()), kColorFormat);
@@ -276,9 +278,9 @@ inline uint32_t    PackMode(bool shadow_repair, bool compress) {
 }
 
 // The flags the upscaler is made with. Compressed colours are display colours: no HDR, and the exposure is in them already.
-inline uint32_t UpscalerFlags(const Request& r, bool compressed) {
+inline uint32_t UpscalerFlags(const Request& r, bool compressed, bool auto_exposure = false) {
 	if (compressed) return Upscale::kDynamic | Upscale::kInverted;
-	return Upscale::kDynamic | Upscale::kHdr | Upscale::kInverted | ((r.flags & Packet::kAutoExposure) != 0 ? Upscale::kAutoExposure : 0u);
+	return Upscale::kDynamic | Upscale::kHdr | Upscale::kInverted | (auto_exposure || (r.flags & Packet::kAutoExposure) != 0 ? Upscale::kAutoExposure : 0u);
 }
 
 // An exposure that the compression uses; the programs take 1 for any other.

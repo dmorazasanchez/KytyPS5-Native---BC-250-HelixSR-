@@ -71,7 +71,8 @@ public:
 		bool     reset      = false;
 		float    frame_ms   = 0;
 	};
-	Step Follow(const Arrival& packet, double now, To to = To::Upscaler) const;
+	// `any_size`: another render size than the last packet's is no new history.
+	Step Follow(const Arrival& packet, double now, To to = To::Upscaler, bool any_size = false) const;
 	void HandedOver(const Step& step, To to = To::Upscaler); // it has got it: the next one follows it
 
 	struct Status {

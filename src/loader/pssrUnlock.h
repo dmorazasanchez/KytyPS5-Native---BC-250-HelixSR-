@@ -60,6 +60,8 @@ struct Title {
 	uint32_t          scale_resume = 0; // where the title's own multiply, truncate and stores continue
 	// The PSSR library's memory as the title allocates it: blocks of kBlock, one allocation each.
 	uint32_t shared_blocks = 0, context_blocks = 0;
+	// The packets carry an exposure whose meaning is not known (or none), with a pre-exposure: the upscaler meters by itself.
+	bool auto_exposure = false;
 	uint32_t output_w = 0, output_h = 0; // the PSSR context's output (the title's 4K)
 	// Renderer state read at each PSSR stage (RVAs of 32-bit values)
 	uint32_t support = 0, mode = 0, render_w = 0, render_h = 0, post_w = 0, post_h = 0, display_w = 0, display_h = 0, pool = 0;
@@ -220,6 +222,10 @@ inline bool Check(Stage stage, uint64_t addr = 0, uint64_t bytes = 0) {
 inline bool BlocksApart() {
 	const auto* s = Active();
 	return s != nullptr && s->title->blocks_apart;
+}
+inline bool AutoExposure() {
+	const auto* s = Active();
+	return s != nullptr && s->title->auto_exposure;
 }
 inline bool TakeBlocks(Stage stage, const uint64_t* offsets, uint64_t count) {
 	const auto* s = Active();

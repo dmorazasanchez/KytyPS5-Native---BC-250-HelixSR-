@@ -123,6 +123,7 @@ inline Entry ReadEntry(const std::filesystem::path& file) {
 	t.shared_blocks    = f.Number(blocks, 1, 1024, "shared");
 	t.context_blocks   = f.Number(blocks, 1, 1024, "context");
 	t.blocks_apart     = f.Flag(blocks, "apart");
+	if (root.contains("auto_exposure")) t.auto_exposure = f.Flag(root, "auto_exposure");
 	f.Pair(root, "output", 1, 16384, &t.output_w, &t.output_h);
 	const Json& lines  = f.Of(root, "render_lines");
 	t.min_render_h     = f.Number(lines, 1, t.output_h, "min");

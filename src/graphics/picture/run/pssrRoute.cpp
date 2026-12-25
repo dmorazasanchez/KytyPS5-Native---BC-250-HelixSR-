@@ -60,6 +60,7 @@ Frames::FramePtr Frames::FrameOfPacket(const Pssr::Arrival& p, uint64_t packet, 
 	const bool  compress = title_.Switches().pssr.tonemap && Upscale::Of(choices_.Now().upscaler).tonemapped && Pssr::HasExposureImage(p.r);
 	const auto  s        = std::make_shared<Frame>(
 	    Pssr::FrameOf(p.r, p.e, {.id = id, .number = p.number, .packet = packet, .compress = compress, .shadow_repair = title_.Switches().pssr.repair_shadows,
+	                             .auto_exposure = emulator_.pssr_session().auto_exposure,
 	                             .near_plane = camera.near_plane, .far_plane = camera.far_plane, .fov_y = camera.fov_y}));
 	guides_.PacketFlags(s->pssr_flags);
 	s->pssr_fov = packets_.FieldOfView(p, LiveFovWanted());
@@ -74,7 +75,9 @@ Pssr::Reason Frames::UpscalePacket(const Pssr::Arrival& p, const FramePtr& s, Bo
 
 	const bool compressed = (s->pssr_pack & Pssr::kPackTonemap) != 0, wants = Upscale::Of(choices_.Now().upscaler).tonemapped;
 	packets_.NoteColourWay(p, *s, title_.Switches().pssr.tonemap && !compressed ? (wants ? "exposure" : "upscaler") : nullptr);
-	const auto step = packets_.Follow(p, MonoSec());
+	// (a network that is made for one size begins anew with each; the others go on when a game's own resolution changes)
+	const bool any_size = emulator_.pssr_session().own_render_size && !Upscale::Of(choices_.Now().upscaler).per_size;
+	const auto step     = packets_.Follow(p, MonoSec(), Pssr::PacketRoute::To::Upscaler, any_size);
 	s->n.reset      = step.reset ? 1 : 0;
 	s->n.frame_ms   = step.frame_ms;
 	if (upscaler_.Ask(*s, Unchecked()) != Admission::Takes) return Reason::Starting;

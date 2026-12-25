@@ -13,7 +13,7 @@ CapturedFrame FrameOf(const Request& r, const Extension& e, const FrameExtras& e
 	s.source_id  = e.dispatch_id != 0 ? e.dispatch_id : extras.number;
 	s.packet     = extras.packet;
 	s.stage      = kPssrStage;
-	s.pssr_flags = UpscalerFlags(r, extras.compress) | (infinite ? Upscale::kInfinite : 0u);
+	s.pssr_flags = UpscalerFlags(r, extras.compress, extras.auto_exposure) | (infinite ? Upscale::kInfinite : 0u);
 	s.pssr_pack  = PackMode(extras.shadow_repair, extras.compress);
 	if (extras.compress) s.pssr_exposure = Tex(r.exposure);
 	s.res[kColor]  = {0, Tex(r.input), true};

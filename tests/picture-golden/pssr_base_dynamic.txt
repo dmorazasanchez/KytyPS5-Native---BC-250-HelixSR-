@@ -123,7 +123,7 @@ title PPSA07631 01.005.002
   the picture comes from: the work behind the gate; the game's pass is dropped: no; guides for frame generation: no
   id 3, gate gates+12, opens at 3, skip_dispatch 0, reads_later 0, retire_id 3, reads_images 0, early_copies 0
   frame 3: route 6, waits at the gate: yes, compute ring: no, guide set -1, source 103
-    render 1600x900, output 3840x2160, jitter -0.25 -0.375, motion scale 1 1, 15.625 ms, pre-exposure 1, new history 1
+    render 1600x900, output 3840x2160, jitter -0.25 -0.375, motion scale 1 1, 15.625 ms, pre-exposure 1, new history 0
     camera near 3.40282e+38, far 10, fov 1, unit 1, exposure 1
     flags 0x59, repairs 0, depth range 0 0, live fov 0
     images: r_input_color_jittered 1600x900 r_input_depth 1600x900 r_input_motion_vectors 1600x900 rw_upscaled_output 3840x2160
