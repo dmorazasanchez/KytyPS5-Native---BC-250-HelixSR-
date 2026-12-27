@@ -1,0 +1,100 @@
+diff --git a/include/zarchive/zarchivereader.h b/include/zarchive/zarchivereader.h
+index f64e4e2..c430f32 100644
+--- a/include/zarchive/zarchivereader.h
++++ b/include/zarchive/zarchivereader.h
+@@ -45,6 +45,13 @@ public:
+ 	// file operations
+ 	uint64_t GetFileSize(ZArchiveNodeHandle nodeHandle);
+ 	uint64_t ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t offset, uint64_t length, void* buffer);
++
++	// Kyty: the archive's blocks, for a reader that fetches and unpacks them itself (common/blockReader.h). Any thread:
++	// what these read never changes after the archive was opened.
++	uint64_t GetBlockCount() const { return m_blockCount; }
++	bool GetFileRange(ZArchiveNodeHandle nodeHandle, uint64_t* offset, uint64_t* size) const; // in the unpacked stream
++	bool FindBlock(uint64_t blockIndex, uint64_t* offset, uint32_t* size) const { return BlockSpan(blockIndex, offset, size); } // packed, in the file
++	bool UnpackBlock(const void* packed, uint32_t size, void* output) const; // 64 KiB into output
+ 
+ private:
+ 	struct CacheBlock
+@@ -72,6 +79,7 @@ private:
+ 
+ 	ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
+ 
++	void InitCache(); // Kyty
+ 	CacheBlock* GetCachedBlock(uint64_t blockIndex);
+ 	CacheBlock* RecycleLRUBlock(uint64_t newBlockIndex);
+ 	void MarkBlockAsMRU(CacheBlock* block);
+diff --git a/src/zarchivereader.cpp b/src/zarchivereader.cpp
+index 788d587..a20d750 100644
+--- a/src/zarchivereader.cpp
++++ b/src/zarchivereader.cpp
+@@ -140,6 +140,11 @@ ZArchiveReader::ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::Comp
+ {
+ 	m_blockCount = (uint64_t)m_offsetRecords.size() * _ZARCHIVE::ENTRIES_PER_OFFSETRECORD;
+ 	m_blockDecompressionBuffer.resize(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++}
++
++// Kyty: with the first block that is wanted in part: a reader whose blocks go another way (GetFileRange below) needs none.
++void ZArchiveReader::InitCache()
++{
+ 	// init cache
+ 	uint64_t cacheSize = 1024 * 1024 * 16; // 16MiB (Kyty: several readers share it)
+ 	if ((cacheSize % _ZARCHIVE::COMPRESSED_BLOCK_SIZE) != 0)
+@@ -329,6 +334,8 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
+ 
+ ZArchiveReader::CacheBlock* ZArchiveReader::GetCachedBlock(uint64_t blockIndex)
+ {
++	if (m_cacheBlocks.empty())
++		InitCache();
+ 	auto it = m_blockLookup.find(blockIndex);
+ 	if (it != m_blockLookup.end())
+ 	{
+@@ -755,6 +762,8 @@ ZArchiveReader::CacheBlock* ZArchiveReader::AcquireBlock(uint64_t blockIndex)
+ 	if (blockIndex >= m_blockCount)
+ 		return nullptr;
+ 	std::unique_lock<std::mutex> _lock(m_accessMutex);
++	if (m_cacheBlocks.empty())
++		InitCache();
+ 	for (;;)
+ 	{
+ 		auto it = m_blockLookup.find(blockIndex);
+@@ -826,4 +835,37 @@ std::string_view ZArchiveReader::GetName(const std::vector<uint8_t>& nameTable,
+ 	if ((nameOffset + (uint32_t)nameLength) > nameTable.size())
+ 		return "";
+ 	return std::basic_string_view<char>((char*)nameTable.data() + nameOffset, nameLength);
+-}
+\ No newline at end of file
++}
++
++// Kyty: where a file's bytes are in the unpacked stream of blocks
++bool ZArchiveReader::GetFileRange(ZArchiveNodeHandle nodeHandle, uint64_t* offset, uint64_t* size) const
++{
++	if (nodeHandle >= m_fileTree.size() || !m_fileTree[nodeHandle].IsFile())
++		return false;
++	*offset = m_fileTree[nodeHandle].GetFileOffset();
++	*size = m_fileTree[nodeHandle].GetFileSize();
++	return true;
++}
++
++// Kyty: one packed block (or one stored as it is) into 64 KiB at `output`
++bool ZArchiveReader::UnpackBlock(const void* packed, uint32_t size, void* output) const
++{
++	if (size == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++	{
++		std::memcpy(output, packed, size);
++		return true;
++	}
++	struct Context
++	{
++		ZSTD_DCtx* ctx = nullptr;
++		~Context() { ZSTD_freeDCtx(ctx); }
++	};
++	thread_local Context zstd;
++#if defined(LZ4_VERSION_NUMBER) // the KYL4 patch
++	if (m_lz4)
++		return kyty_decode_block(true, nullptr, output, packed, size);
++#endif
++	if (zstd.ctx == nullptr && (zstd.ctx = ZSTD_createDCtx()) == nullptr)
++		return false;
++	return ZSTD_decompressDCtx(zstd.ctx, output, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, packed, size) == _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++}

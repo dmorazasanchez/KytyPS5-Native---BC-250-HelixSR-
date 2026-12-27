@@ -1,4 +1,6 @@
 #include "common/archive.h"
+#include "common/blockReader.h"
+#include "common/liveFlags.h"
 #include <ctime>
 #include <atomic>
 
@@ -75,11 +77,37 @@ public:
 	virtual std::optional<Entry>        Find(std::string_view member)              = 0;
 	virtual std::vector<File::DirEntry> List(std::string_view member)              = 0;
 	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) = 0;
+	// As Read, with the title's memory as `data`: only the calling thread's own stores go there, never the kernel's (which
+	// cannot take the fault of a page Kyty write-protects), and nothing is held while they do. nullopt, and nothing done:
+	// this archive's reads go through a buffer.
+	virtual std::optional<uint64_t> ReadInPlace(uint64_t /*id*/, uint64_t /*offset*/, uint32_t /*size*/, void* /*data*/) { return {}; }
+	// Where in one of the archive's blocks the file begins, and the size of these; 0: the archive has no blocks.
+	virtual uint32_t BlockSize(uint64_t /*id*/, uint32_t* /*phase*/) const { return 0; }
 };
 
 namespace {
 
-class ZArchiveReaderBackend final: public ArchiveReader {
+// How a .zar is read (Linux; elsewhere always as with 0). Both live, for comparing them within one session:
+// KYTY_ZAR_DIRECT=1 (default): common/blockReader.h: one request to the disk for a read, past the page cache.
+//   0: ZArchiveReader's own way, through the page cache and block by block.
+// KYTY_ZAR_IN_PLACE=1 (default, with the above): what Kyty's own reading threads (the APR engine's) read is unpacked in
+//   the title's memory. 0: into a buffer, and copied. Unpacking reads back what it wrote, so the experiments that make
+//   the title's memory write-combined (KYTY_NATIVE_GPU_GARLIC, KYTY_NATIVE_GPU_BO_USWC) mean 0.
+const Live::Int g_zar_direct("KYTY_ZAR_DIRECT", 1);
+const Live::Int g_zar_in_place("KYTY_ZAR_IN_PLACE", 1);
+
+bool TitleMemoryIsCached() {
+	static const bool cached = [] {
+		const auto on = [](const char* name) {
+			const char* const v = std::getenv(name);
+			return v != nullptr && v[0] == '1';
+		};
+		return !on("KYTY_NATIVE_GPU_GARLIC") && !on("KYTY_NATIVE_GPU_BO_USWC");
+	}();
+	return cached;
+}
+
+class ZArchiveReaderBackend final: public ArchiveReader, private BlockReader::Source {
 public:
 	// KYTY_ZAR_DONTNEED (0: off, the default; 1: on), from David's bf81e0d2a: a .zar of 256 MiB or more gets its own
 	// descriptor, and after every 64 MiB read through it the kernel is told to drop the file's page cache
@@ -100,9 +128,13 @@ public:
 				             path.filename().string().c_str());
 			}
 		}
-#else
-		(void)path;
 #endif
+		m_blocks = BlockReader::Open(path, *this, true);
+		if (UseBlocks()) {
+			std::fprintf(stderr, "archive: %s: %s, unpacked %s (KYTY_ZAR_DIRECT, KYTY_ZAR_IN_PLACE)\n", path.filename().string().c_str(),
+			             m_blocks->Direct() ? "read past the page cache" : "no direct reads here, read through the page cache",
+			             InPlace() ? "in the title's memory" : "into a buffer");
+		}
 	}
 	~ZArchiveReaderBackend() override {
 #if defined(__linux__)
@@ -144,8 +176,37 @@ public:
 	}
 
 	uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) override {
-		// ZArchiveReader (Kyty's patch) is thread-safe: blocks load in parallel, the cache has its own lock.
-		const uint64_t got = m_reader->ReadFromFile(static_cast<ZArchiveNodeHandle>(id), offset, size, data);
+		// Both are thread-safe: blocks load in parallel, the cache has its own lock.
+		const uint64_t got = UseBlocks() ? ReadBlocks(id, offset, size, data)
+		                                 : m_reader->ReadFromFile(static_cast<ZArchiveNodeHandle>(id), offset, size, data);
+		DropPageCache(got);
+		return got;
+	}
+
+	std::optional<uint64_t> ReadInPlace(uint64_t id, uint64_t offset, uint32_t size, void* data) override {
+		if (!UseBlocks() || !InPlace()) {
+			return {};
+		}
+		const uint64_t got = ReadBlocks(id, offset, size, data);
+		DropPageCache(got);
+		return got;
+	}
+
+	uint32_t BlockSize(uint64_t id, uint32_t* phase) const override {
+		uint64_t begin = 0;
+		uint64_t size  = 0;
+		if (!UseBlocks() || !m_reader->GetFileRange(static_cast<ZArchiveNodeHandle>(id), &begin, &size)) {
+			return 0;
+		}
+		*phase = static_cast<uint32_t>(begin % BlockReader::kBlock);
+		return BlockReader::kBlock;
+	}
+
+private:
+	bool        UseBlocks() const { return m_blocks != nullptr && g_zar_direct.Get() != 0; }
+	static bool InPlace() { return g_zar_in_place.Get() != 0 && TitleMemoryIsCached(); }
+
+	void DropPageCache(uint64_t got) {
 #if defined(__linux__)
 		if (m_cache_fd >= 0 && got != 0) {
 			constexpr uint64_t kDropEvery = 64ull << 20u;
@@ -154,12 +215,29 @@ public:
 				::posix_fadvise(m_cache_fd, 0, 0, POSIX_FADV_DONTNEED);
 			}
 		}
+#else
+		(void)got;
 #endif
-		return got;
 	}
 
-private:
+	uint64_t ReadBlocks(uint64_t id, uint64_t offset, uint32_t size, void* data) {
+		uint64_t begin  = 0;
+		uint64_t length = 0;
+		if (!m_reader->GetFileRange(static_cast<ZArchiveNodeHandle>(id), &begin, &length) || offset >= length) {
+			return 0;
+		}
+		return m_blocks->Read(begin + offset, std::min<uint64_t>(size, length - offset), static_cast<uint8_t*>(data));
+	}
+	// BlockReader::Source
+	bool Find(uint64_t block, BlockReader::Packed* packed) const override {
+		return m_reader->FindBlock(block, &packed->offset, &packed->size);
+	}
+	bool Unpack(const uint8_t* packed, uint32_t size, uint8_t* out) const override {
+		return m_reader->UnpackBlock(packed, size, out);
+	}
+
 	std::unique_ptr<ZArchiveReader> m_reader;
+	std::unique_ptr<BlockReader>    m_blocks; // over m_reader's table of blocks
 #if defined(__linux__)
 	int                   m_cache_fd = -1;
 	std::atomic<uint64_t> m_read_since_drop {0};
@@ -411,10 +489,21 @@ void ArchiveFile::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 	if (data != nullptr && size != 0 && m_p->position < Size()) {
 		const auto requested =
 		    static_cast<uint32_t>(std::min<uint64_t>(size, Size() - m_p->position));
-		if (chunk.size() < std::min(chunk_size, requested)) {
+		// The APR engine's threads: from the disk through the unpacker into the title's memory, no buffer in between.
+		const uint64_t io_start = g_archive_host_worker && IoTiming() ? IoNowNs() : 0;
+		const auto     in_place = g_archive_host_worker ? m_p->reader->ReadInPlace(m_p->entry.id, m_p->position, requested, data) : std::nullopt;
+		if (in_place) {
+			read = static_cast<uint32_t>(*in_place);
+			m_p->position += read;
+			if (io_start != 0) {
+				g_io_read_ns.fetch_add(IoNowNs() - io_start, std::memory_order_relaxed);
+				g_io_calls.fetch_add(1, std::memory_order_relaxed);
+				g_io_bytes.fetch_add(read, std::memory_order_relaxed);
+			}
+		} else if (chunk.size() < std::min(chunk_size, requested)) {
 			chunk.resize(std::min(chunk_size, requested));
 		}
-		while (read < requested) {
+		while (!in_place && read < requested) {
 			const auto step = std::min(chunk_size, requested - read);
 			const uint64_t io_t0 = IoTiming() ? IoNowNs() : 0;
             // Keep decompression into host TLS staging, and keep the copy on the caller.
@@ -515,6 +604,18 @@ std::optional<File::Info> GetArchiveInfo(const std::filesystem::path& path) {
 		}
 	}
 	return {};
+}
+
+uint32_t GetArchiveBlocks(const std::filesystem::path& path, uint32_t* phase) {
+	*phase = 0;
+	if (const auto parsed = ParsePath(path)) {
+		if (auto reader = OpenArchive(parsed->archive)) {
+			if (const auto entry = reader->Find(parsed->member); entry && entry->is_file) {
+				return reader->BlockSize(entry->id, phase);
+			}
+		}
+	}
+	return 0;
 }
 
 std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& path) {

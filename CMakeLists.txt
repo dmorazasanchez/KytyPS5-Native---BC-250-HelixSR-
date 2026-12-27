@@ -413,6 +413,12 @@ if(KYTY_PKG_ENABLED)
 	target_include_directories(pkg_archive_tests PRIVATE ${inc_headers})
 endif()
 
+add_executable(block_reader_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/BlockReaderTests.cpp"
+)
+target_link_libraries(block_reader_tests common)
+target_include_directories(block_reader_tests PRIVATE ${inc_headers})
+
 add_executable(direct_read_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DirectReadTests.cpp"
 )
@@ -944,11 +950,17 @@ if(BUILD_TESTING)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME long_wait COMMAND $<TARGET_FILE:long_wait_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
+	# ZArchiveReader's own way (KYTY_ZAR_DIRECT=0), and the new one with a buffer in between.
+	add_test(NAME archive_file_page_cache COMMAND $<TARGET_FILE:archive_file_tests>)
+	set_tests_properties(archive_file_page_cache PROPERTIES ENVIRONMENT "KYTY_ZAR_DIRECT=0")
+	add_test(NAME archive_file_buffered COMMAND $<TARGET_FILE:archive_file_tests>)
+	set_tests_properties(archive_file_buffered PROPERTIES ENVIRONMENT "KYTY_ZAR_IN_PLACE=0")
 	if(TARGET pkg_archive_tests)
 		add_test(NAME pkg_archive COMMAND $<TARGET_FILE:pkg_archive_tests>)
 	endif()
 	add_test(NAME direct_read COMMAND $<TARGET_FILE:direct_read_tests>)
 	add_test(NAME notice_screen COMMAND $<TARGET_FILE:notice_screen_tests>)
+	add_test(NAME block_reader COMMAND $<TARGET_FILE:block_reader_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
@@ -1060,6 +1072,7 @@ if(BUILD_TESTING)
 		archive_file_tests
 		direct_read_tests
 		notice_screen_tests
+		block_reader_tests
 		trophy_system_tests
 		avplayer_file_tests
 		vdecsw_tests

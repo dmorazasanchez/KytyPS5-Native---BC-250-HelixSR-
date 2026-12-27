@@ -272,6 +272,56 @@ void CheckOneRead(const std::filesystem::path &path, const std::vector<uint8_t> 
 }
 #endif
 
+// What the APR engine's threads do: they own a host stack, so their reads are unpacked in the destination itself.
+void CheckHostWorker(const std::filesystem::path &root, const std::filesystem::path &corrupt,
+                     const std::vector<uint8_t> &payload) {
+  constexpr uint32_t block = 64 * 1024;
+  std::thread([&] {
+    Common::SetArchiveHostWorker(true);
+    Common::File file(root / "assets/subdir/data.bin", Common::File::Mode::Read);
+    std::vector<uint8_t> data(payload.size() + 2, 0xEE);
+    uint32_t read = 0;
+    file.Read(data.data() + 1, static_cast<uint32_t>(payload.size() + 1000), &read);
+    Check(read == payload.size() && file.IsEOF() && data.front() == 0xEE && data.back() == 0xEE &&
+              std::equal(payload.begin(), payload.end(), data.begin() + 1),
+          "a host worker reads a whole member and nothing more");
+    for (uint32_t index = 0; index < 300; index++) {
+      const auto offset = static_cast<size_t>(index) * 40503 % payload.size();
+      const auto size = std::min<size_t>(1 + static_cast<size_t>(index) * 7919 % (5 * block), payload.size() - offset);
+      Check(file.Seek(offset), "seek as a host worker");
+      file.Read(data.data(), static_cast<uint32_t>(size), &read);
+      Check(read == size && file.Tell() == offset + size &&
+                std::equal(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(size),
+                           payload.begin() + static_cast<std::ptrdiff_t>(offset)),
+            "a host worker reads any part of a member");
+    }
+
+    Common::File damaged(corrupt / "assets/subdir/data.bin", Common::File::Mode::Read);
+    damaged.Read(data.data(), static_cast<uint32_t>(payload.size()), &read);
+    Check(read > 0 && read < block && damaged.Tell() == read &&
+              std::equal(data.begin(), data.begin() + read, payload.begin()),
+          "a host worker gets the valid prefix before a corrupt compressed block");
+    Check(damaged.Seek(2 * block), "seek past a corrupt compressed block");
+    damaged.Read(data.data(), 97, &read);
+    Check(read == 97 && std::equal(data.begin(), data.begin() + 97, payload.begin() + 2 * block),
+          "a host worker reads on behind it");
+  }).join();
+
+#if defined(__linux__)
+  // KYTY_ZAR_DIRECT=0 reads block by block: where they begin is nothing its reads are cut by.
+  const char *const direct = std::getenv("KYTY_ZAR_DIRECT");
+  const bool blocks = direct == nullptr || direct[0] != '0';
+  uint32_t phase = 1;
+  Check(Common::GetArchiveBlocks(root / "eboot.bin", &phase) == (blocks ? block : 0) && phase == 0,
+        "the first member begins a block");
+  Check(Common::GetArchiveBlocks(root / "assets/subdir/data.bin", &phase) == (blocks ? block : 0) &&
+            phase == (blocks ? ArchiveTests::Eboot.size() + ArchiveTests::Param.size() : 0),
+        "tell where in a block a member begins");
+  Check(Common::GetArchiveBlocks(root / "assets", &phase) == 0 && Common::GetArchiveBlocks(root / "missing", &phase) == 0 &&
+            Common::GetArchiveBlocks("/no/archive.bin", &phase) == 0 && phase == 0,
+        "no blocks where there is no member");
+#endif
+}
 #if !defined(_WIN32) || defined(_GLIBCXX_GCC_GTHR_POSIX_H)
 void CheckCancellation(const std::filesystem::path &path,
                        const std::vector<uint8_t> &payload) {
@@ -513,6 +563,7 @@ int main() {
   CheckOneRead(archive_path, payload);
 #endif
   CheckMalformedArchives(archive_path, payload);
+  CheckHostWorker(root, Common::MakeArchivePath(temporary.Path() / "corrupt-data.zar"), payload);
 
   file.Close();
   metadata.Close();

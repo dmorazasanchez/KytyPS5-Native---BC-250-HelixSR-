@@ -13,6 +13,7 @@
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "loader/padGlyphs.h"
+#include "libs/aprPieces.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
@@ -71,6 +72,8 @@ struct HostFile {
 	std::filesystem::path path;
 	uint64_t              size;
 	bool                  is_dlc_pak = false;
+	uint32_t              block      = 0; // a file of an archive packed in blocks: their size and where in one it begins
+	uint32_t              phase      = 0;
 };
 
 struct ResolvedPathInfo {
@@ -208,8 +211,10 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 			info.file_size = 0x10000;
 		}
 
-		bool log_missing = false;
-		bool added       = false;
+		uint32_t       phase       = 0;
+		const uint32_t block       = info.result == OK && !info.is_dir ? Common::GetArchiveBlocks(real_path, &phase) : 0;
+		bool           log_missing = false;
+		bool           added       = false;
 		{
 			std::scoped_lock lock(g_mutex);
 			auto [it, inserted] = g_resolved_paths.emplace(path, info);
@@ -217,7 +222,7 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 				info = it->second;
 			} else if (info.result == OK) {
 				const bool is_dlc_pak = info.host_path.filename() == "re_dlc_000.pak";
-				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size, is_dlc_pak});
+				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size, is_dlc_pak, block, phase});
 				info.file_id = it->second.file_id = static_cast<uint32_t>(g_files.size());
 				added = !info.is_dir;
 			} else if (info.result == LibKernel::KERNEL_ERROR_ENOENT) {
@@ -2098,13 +2103,11 @@ static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
 // of the submission, wait for every read before them. The first command that fails ends the submission with its offset
 // (reads already issued finish first).
 //
-// Reads go to the workers in pieces of up to kPiece bytes cut at kPiece boundaries of the file. A free worker takes a
-// command that is not a read when one is ready, otherwise the next piece of the most urgent priority with pieces
-// queued (the lower number), in order within a priority: an urgent read waits for one piece, not for the gigabytes of
-// a less urgent stream.
+// Reads go to the workers in pieces of about 256 KiB (aprPieces.h). A free worker takes a command that is not a read
+// when one is ready, otherwise the next piece of the most urgent priority with pieces queued (the lower number), in
+// order within a priority: an urgent read waits for one piece, not for the gigabytes of a less urgent stream.
 class CommandEngine {
 public:
-	static constexpr uint64_t kPiece           = 256 * 1024;
 	static constexpr size_t   kMaxPendingReads = 64;
 	static constexpr uint64_t kMaxPendingBytes = 64ull * 1024 * 1024;
 
@@ -2450,7 +2453,7 @@ private:
 			}
 			const double queued = !LogStreamingTiming() && !Common::DipRecorder::On() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
-				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
+				const uint64_t next = Apr::PieceEnd(r.file_offset, r.size, at, state.host_file->block, state.host_file->phase);
 				pieces.push_back({&s, s.cursor, at, next - at, queued, g_maps_made.load(std::memory_order_acquire)});
 				state.pieces_left++;
 				at = next;
@@ -2643,7 +2646,7 @@ private:
 			}
 			const double queued = !LogStreamingTiming() && !Common::DipRecorder::On() ? 0.0 : NowSeconds();
 			for (uint64_t at = 0; at < r.size;) {
-				const uint64_t next = std::min(r.size, (r.file_offset + at) / kPiece * kPiece + kPiece - r.file_offset);
+				const uint64_t next = Apr::PieceEnd(r.file_offset, r.size, at, state.host_file->block, state.host_file->phase);
 				pieces.push_back({&s, i, at, next - at, queued, g_maps_made.load(std::memory_order_acquire)});
 				state.pieces_left++;
 				at = next;

@@ -113,7 +113,7 @@ endif()
 # The patch step runs again only when its command changes, not when a patch does: the command names what is in them, and a changed patch
 # configures again.
 set(kyty_zarchive_patches "")
-foreach(kyty_patch zarchive-reader zarchive-kyl4 zarchive-one-read)
+foreach(kyty_patch zarchive-reader zarchive-kyl4 zarchive-one-read zarchive-blocks)
 	set(kyty_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/${kyty_patch}.patch")
 	file(SHA256 "${kyty_patch}" kyty_patch_hash)
 	string(SUBSTRING "${kyty_patch_hash}" 0 12 kyty_patch_hash)
@@ -130,6 +130,7 @@ FetchContent_Declare(
 		COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
 		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-reader.patch"
 		${kyty_zarchive_kyl4_patch}
+		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-blocks.patch"
 		COMMAND "${CMAKE_COMMAND}" -E echo "ZArchive patches:${kyty_zarchive_patches}"
 	SOURCE_SUBDIR kyty-library-only
 )

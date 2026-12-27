@@ -43,6 +43,10 @@ private:
 [[nodiscard]] std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& path);
 [[nodiscard]] std::filesystem::path       GetArchiveHostPath(const std::filesystem::path& path);
 [[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
+// The size of the blocks a member of an archive is packed in, and where in one of them (`phase`) the member begins; 0: no
+// such member, or its reads are not made of blocks. Reads that meet where offset + phase is a multiple of the size share
+// no block: none is fetched and unpacked for both.
+[[nodiscard]] uint32_t GetArchiveBlocks(const std::filesystem::path& path, uint32_t* phase);
 
 // Retain this handle while a mount or metadata scan is active to reuse the index and block cache.
 // Accepts either a host archive filename or a virtual path inside the archive.
