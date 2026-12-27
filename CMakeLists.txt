@@ -419,6 +419,12 @@ add_executable(block_reader_tests EXCLUDE_FROM_ALL
 target_link_libraries(block_reader_tests common)
 target_include_directories(block_reader_tests PRIVATE ${inc_headers})
 
+add_executable(apr_crew_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/AprCrewTests.cpp"
+)
+target_link_libraries(apr_crew_tests common)
+target_include_directories(apr_crew_tests PRIVATE ${inc_headers})
+
 add_executable(direct_read_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DirectReadTests.cpp"
 )
@@ -961,6 +967,7 @@ if(BUILD_TESTING)
 	add_test(NAME direct_read COMMAND $<TARGET_FILE:direct_read_tests>)
 	add_test(NAME notice_screen COMMAND $<TARGET_FILE:notice_screen_tests>)
 	add_test(NAME block_reader COMMAND $<TARGET_FILE:block_reader_tests>)
+	add_test(NAME apr_crew COMMAND $<TARGET_FILE:apr_crew_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
@@ -988,6 +995,7 @@ if(BUILD_TESTING)
 	add_test(NAME add_content COMMAND $<TARGET_FILE:add_content_tests>)
 	add_test(NAME time_step COMMAND $<TARGET_FILE:time_step_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
+	set_tests_properties(kernel_file_system PROPERTIES ENVIRONMENT "KYTY_AMPR_CROSS_WAKE=1;KYTY_APR_POLL_US=5000")
 	add_test(NAME kernel_file_system_mutex_fast COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	set_tests_properties(kernel_file_system_mutex_fast PROPERTIES ENVIRONMENT "KYTY_GUEST_MUTEX_FAST=1")
 	add_test(NAME event_flag COMMAND $<TARGET_FILE:event_flag_tests>)
@@ -1059,6 +1067,10 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
 	add_test(NAME host_gpu COMMAND $<TARGET_FILE:host_gpu_tests>)
 	add_test(NAME agc_builders COMMAND $<TARGET_FILE:agc_builders_tests>)
+	add_test(NAME amm_apr_order
+		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --amm-apr-order-only)
+	set_tests_properties(amm_apr_order PROPERTIES ENVIRONMENT "KYTY_AMPR_CROSS_WAKE=1;KYTY_APR_POLL_US=5000")
+	add_test(NAME agc_hle_words COMMAND $<TARGET_FILE:agc_hle_words_tests>)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)
@@ -1078,6 +1090,7 @@ if(BUILD_TESTING)
 		direct_read_tests
 		notice_screen_tests
 		block_reader_tests
+		apr_crew_tests
 		trophy_system_tests
 		avplayer_file_tests
 		vdecsw_tests
@@ -1094,6 +1107,8 @@ if(BUILD_TESTING)
 		video_out_vrr_tests
 		external_overlay_layout_tests
 		launcher_menu_tests
+		agc_hle_words_tests
+		event_flag_tests
 		common_tests
 		event_queue_lifetime_tests
 		pass_capture_clock_tests

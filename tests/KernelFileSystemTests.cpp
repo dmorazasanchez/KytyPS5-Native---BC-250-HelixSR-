@@ -2303,6 +2303,52 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
   std::atomic_ref(cpu_fence).store(1, std::memory_order_release);
   Check(wait_amm(ids[0]) == OK && amm_done == 1,
         "AMM observes an external CPU fence store without a submission notification");
+  // Both engines and two priorities of one wait for each other, in turns. What they write wakes the one that waits
+  // (KYTY_AMPR_CROSS_WAKE=1, and Apr::Crew within an engine): with KYTY_APR_POLL_US=5000, a wait that only ends at the
+  // next look costs 5 ms.
+  constexpr uint32_t kRounds = 300;
+  constexpr uint8_t kAsk = 120, kAnswer = 121;
+  uint64_t first_done = 0, second_done = 0, third_done = 0;
+  std::array<std::array<char, 3>, 2> texts {};
+  const auto rounds_start = std::chrono::steady_clock::now();
+  for (uint64_t n = 1; n <= kRounds; ++n) {
+    reset(2);
+    auto *asks = buffers[0].header.data();
+    auto *follows = buffers[1].header.data();
+    auto *answers = buffers[2].header.data();
+    texts = {};
+    const auto read = [&](size_t i) {
+      return read_file(asks, reinterpret_cast<uint64_t>(&buffers[0].header[3]),
+                       reinterpret_cast<uint64_t>(&buffers[0].header[4]), file_id, texts[i].data(), 3, 0);
+    };
+    Check(read(0) == OK && write_counter(asks, kAsk, 1, n, 0, 0) == OK &&
+              wait_counter(asks, kAnswer, 1, n, 0, 0, 0, 0) == OK && read(1) == OK &&
+              write_address(asks, &first_done, n) == OK &&
+              wait_address(follows, &first_done, n, 0, 0) == OK &&
+              write_address(follows, &second_done, n) == OK &&
+              wait_counter(answers, kAsk, 1, n, 0, 0, 0, 0) == OK &&
+              write_counter(answers, kAnswer, 1, n, 0, 0) == OK &&
+              wait_address(answers, &second_done, n, 0, 0) == OK &&
+              write_address(answers, &third_done, n) == OK,
+          "build command buffers that wait for each other");
+    std::array<Result, 2> results {};
+    std::array<uint32_t, 3> waits {};
+    const auto submit = [&](uint64_t which) {
+      return which == 0 ? submit_apr(asks, n % 2 == 0 ? 0 : 5, &results[0], &waits[0])
+             : which == 1 ? submit_apr(follows, 3, &results[1], &waits[1])
+                          : submit_amm(buffers[2].data.data(), static_cast<uint32_t>(offset(answers)), n % 3, &waits[2]);
+    };
+    Check(submit(n % 3) == OK && submit((n + 1) % 3) == OK && submit((n + 2) % 3) == OK &&
+              wait_amm(waits[2]) == OK && wait_apr(waits[1]) == OK && wait_apr(waits[0]) == OK,
+          "submit them in turns");
+    Check(third_done == n && results[0].result == OK && results[1].result == OK &&
+              std::memcmp(texts[0].data(), "APR", 3) == 0 && std::memcmp(texts[1].data(), "APR", 3) == 0,
+          "they end in order, with their reads");
+  }
+  const auto each = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rounds_start).count() / kRounds;
+  std::printf("command buffers that wait for each other: %.3f ms a round\n", each);
+  const char *poll_us = std::getenv("KYTY_APR_POLL_US");
+  Check(poll_us == nullptr || std::atoi(poll_us) < 5000 || each < 2.5, "what an engine writes wakes the one that waits for it");
   for (auto &buffer : buffers) {
     destroy(buffer.header.data());
   }

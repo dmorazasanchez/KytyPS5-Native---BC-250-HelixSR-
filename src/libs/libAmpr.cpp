@@ -13,6 +13,7 @@
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "loader/padGlyphs.h"
+#include "libs/aprCrew.h"
 #include "libs/aprPieces.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -2121,9 +2122,9 @@ public:
 	uint32_t                                                          m_va_defer_n   = 0;
 #endif
 	CommandEngine(Engine engine, size_t priorities, uint32_t workers):
-	    m_engine(engine), m_queues(priorities), m_pieces(priorities), m_timing(priorities) {
+	    m_engine(engine), m_crew(workers), m_queues(priorities), m_pieces(priorities), m_timing(priorities) {
 		for (uint32_t i = 0; i < workers; i++) {
-			m_workers.emplace_back([this](std::stop_token stop) { Run(stop); });
+			m_workers.emplace_back([this, i](std::stop_token stop) { Run(stop, i); });
 		}
 		s_engines[Slot(engine)].store(this, std::memory_order_seq_cst); // the other engine's PokeOther may reach it now
 	}
@@ -2138,52 +2139,43 @@ public:
 		while (s_pokes[Slot(m_engine)].load(std::memory_order_seq_cst) != 0) {
 			std::this_thread::yield();
 		}
-		{
-			std::scoped_lock lock(m_mutex);
-			for (auto& w: m_workers) {
-				w.request_stop();
-			}
+		std::unique_lock lock(m_mutex);
+		for (auto& w: m_workers) {
+			w.request_stop();
 		}
-		m_cv.notify_all();
-		m_poll_cv.notify_all();
+		auto bell = m_crew.Stop();
+		lock.unlock();
+		bell.Ring();
 	}
 
-	// (superkeka ecdcf1e4) A worker waiting on the other engine (a counter it writes, a read or map the queue order holds
-	// for) wakes when that engine moves instead of at its next 100 us poll: every wake bumps m_events, which a waiting
-	// worker's sleep watches. Lock-free (atomics and notify only), so either engine may poke the other under its own lock.
-	void Wake() {
-		if (!Mapper()) {
-			Common::DipRecorder::Count(Common::DipRecorder::g_counters.reader_wakes); // calls: each wakes every sleeping reader
-		}
-		m_events.fetch_add(1, std::memory_order_release);
-		m_cv.notify_all();
-		m_poll_cv.notify_all();
-	}
-	// Under m_mutex, before a worker leaves for work or sleeps without polling: a waiting worker that slept while it
-	// polled takes the polling over, so a met wait is still seen within 100 us.
-	void HandPoll() {
-		if (m_poll_sleepers != 0 && !m_polling) {
-			m_poll_cv.notify_one();
-		}
-	}
-	// KYTY_AMPR_CROSS_WAKE=1 (live; off by default, as erewego has it, until measured): a map, a counter write or a
-	// finished read piece wakes the other engine's waiting workers at once. Off: they see it at their next 100 us poll,
-	// as before ecdcf1e4.
-	void PokeOther() const {
+	// What a command waits for (Apr::Crew::Look::waiting).
+	static constexpr uint32_t kValue   = 1; // in memory: written by commands, and by the title's threads and the GPU, which tell nobody
+	static constexpr uint32_t kCounter = 2; // written by commands only
+	static constexpr uint32_t kOrder   = 4; // maps and reads of the other engine that come before it
+	static constexpr uint32_t WaitsFor(const CommandBufferState::WaitCommand& wait) { return wait.is_counter ? kCounter : kValue; }
+
+	// KYTY_AMPR_CROSS_WAKE=1 (live; off by default, as erewego has it, until measured): what a map, a write or a
+	// finished read piece may have ended the wait of wakes the other engine's worker that watches at once (superkeka
+	// ecdcf1e4). Off: it sees it at its next look, 100 us later at most. Lock-free, so either engine may poke the other
+	// under its own lock.
+	static bool CrossWake() {
 		static const Common::Live::Int cross_wake("KYTY_AMPR_CROSS_WAKE", 0);
-		if (cross_wake.Get() == 0) {
+		return cross_wake.Get() != 0;
+	}
+	void PokeOther(uint32_t kinds) const {
+		if (!CrossWake()) {
 			return;
 		}
 		const size_t slot = Slot(m_engine == Engine::Amm ? Engine::Apr : Engine::Amm);
 		s_pokes[slot].fetch_add(1, std::memory_order_seq_cst); // before the load: see ~CommandEngine
 		if (CommandEngine* other = s_engines[slot].load(std::memory_order_seq_cst); other != nullptr) {
-			other->Wake();
+			other->m_crew.Stir(kinds);
 		}
 		s_pokes[slot].fetch_sub(1, std::memory_order_release);
 	}
 
 	void Submit(uint32_t priority, Submission submission) {
-		std::scoped_lock lock(m_mutex);
+		std::unique_lock lock(m_mutex);
 		submission.priority = priority;
 		if (m_engine == Engine::Apr && LogStreamingTiming()) {
 			m_mix_subs++;
@@ -2204,8 +2196,12 @@ public:
 				}
 			}
 		}
+		const uint32_t reads = m_queues[priority].empty() ? CanStart(submission) : 0;
 		m_queues[priority].push_back(std::move(submission));
-		Wake();
+		m_crew.Changed(1u << priority);
+		auto bell = m_crew.Call(WakeAll() ? Apr::Roster::kMax : std::max(reads, 1u));
+		lock.unlock();
+		bell.Ring();
 	}
 
 private:
@@ -2278,6 +2274,11 @@ private:
 				StreamLog("[amm-kinds] %llu ms window=%.2fs%s\n", game_ms, now - m_timing_start, kinds.c_str());
 			}
 		}
+		StreamLog("[apr-rests] %llu ms %s window=%.2fs no command waits=%llu, for memory=%llu, a counter=%llu, the other engine=%llu, several=%llu\n",
+		          game_ms, m_engine == Engine::Apr ? "APR" : "AMM", now - m_timing_start, (unsigned long long)m_rests[0],
+		          (unsigned long long)m_rests[kValue], (unsigned long long)m_rests[kCounter], (unsigned long long)m_rests[kOrder],
+		          (unsigned long long)(m_rests[3] + m_rests[5] + m_rests[6] + m_rests[7]));
+		m_rests = {};
 		if (const uint64_t ar = g_alias_reads.exchange(0), ab = g_alias_bytes.exchange(0), anv = g_alias_no_view.exchange(0),
 		                   aef = g_alias_efault.exchange(0);
 		    ar + anv + aef != 0) {
@@ -2468,14 +2469,9 @@ private:
 	// Under m_mutex: moves the priority's submissions on as far as they go without a worker; returns the submission
 	// whose command at the cursor (not a read) is ready to run, or nullptr. Sets `waiting` when one waits on a value
 	// (CPU and GPU fence writes do not notify the engine).
-	Submission* Advance(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
+	Submission* Advance(std::deque<Submission>& q, std::deque<Piece>& pieces, uint32_t* waiting) {
 		if (m_engine == Engine::Apr && AprLookahead() != 0) {
-			const auto queued = pieces.size();
-			auto* barrier = AdvanceAhead(q, pieces, waiting);
-			if (pieces.size() > queued) {
-				Wake(); // An inline wait may have made new reads ready for sleeping workers.
-			}
-			return barrier;
+			return AdvanceAhead(q, pieces, waiting);
 		}
 		while (!q.empty()) {
 			Submission& s = q.front();
@@ -2515,14 +2511,14 @@ private:
                     s.diag_wait_cmp=wait->compare; s.diag_wait_counter=wait->is_counter;
                 }
                 DiagStage(s,1);
-				*waiting = true;
+				*waiting |= WaitsFor(*wait);
 				return nullptr;
 			}
 			if (const auto* m = std::get_if<CommandBufferState::AmmMapCommand>(&s.commands[s.cursor].data);
 			    Mapper() && m != nullptr && m->size != 0 && QueueOrderOn() &&
 			    Held(s, g_queue_order.ReadHolds(s.seq, m->va, m->va + m->size), m->va, m->size)) {
 				m_order_held++;
-				*waiting = true;
+				*waiting |= kOrder;
 				return nullptr;
 			}
 			s.busy = true;
@@ -2676,7 +2672,7 @@ private:
 
 	// Under m_mutex: Advance with lookahead. The cursor is the next command not yet done; reads before it are done, the
 	// command at it (not a read) runs once they are, in order, as before. Completion and results stay in order.
-	Submission* AdvanceAhead(std::deque<Submission>& q, std::deque<Piece>& pieces, bool* waiting) {
+	Submission* AdvanceAhead(std::deque<Submission>& q, std::deque<Piece>& pieces, uint32_t* waiting) {
 		// Periodically dispatch a wait normally so long wait-only buffers release the engine lock.
 		constexpr size_t max_inline_waits = 32;
 		size_t inline_waits = 0;
@@ -2730,7 +2726,7 @@ private:
 						s.diag_wait_counter = wait->is_counter;
 					}
 					DiagStage(s, 1);
-					*waiting = true;
+					*waiting |= WaitsFor(*wait);
 					return nullptr;
 				}
 				// ExecuteCommand has no side effect for a satisfied wait. Keep verbose logging
@@ -2780,7 +2776,56 @@ private:
 		state.host_file = nullptr;
 	}
 
-	void Run(const std::stop_token& stop) {
+	// KYTY_APR_WAKE_ALL=1 (live, for comparing): every worker is woken for everything, as it was before Apr::Crew.
+	static bool WakeAll() {
+		static const Common::Live::Int all("KYTY_APR_WAKE_ALL", 0);
+		return all.Get() != 0;
+	}
+	// Under m_mutex: how many reads of a new submission can start at once, as far as is easily seen. Submit calls that many
+	// workers; else the first one that comes would call the others.
+	[[nodiscard]] uint32_t CanStart(const Submission& s) const {
+		uint32_t reads = 0;
+		for (size_t i = 0; i < s.commands.size() && reads < m_workers.size(); i++) {
+			if (IsRead(s, i)) {
+				const auto& r = Read(s, i);
+				if (reads == 0 && QueueOrderOn() && g_queue_order.MapperHolds(s.seq, r.destination, r.destination + r.size) != 0) {
+					break; // its memory is not mapped yet
+				}
+				reads++;
+			} else if (!IsCompletionWrite(s, i)) {
+				break; // what follows a wait or a map waits for it
+			}
+		}
+		return reads;
+	}
+	// Under m_mutex: the priorities that are not empty, one bit each.
+	[[nodiscard]] uint32_t Queued() const {
+		uint32_t queued = 0;
+		for (size_t p = 0; p < m_queues.size(); p++) {
+			queued |= m_queues[p].empty() ? 0u : 1u << p;
+		}
+		return queued;
+	}
+	// The worker goes off without m_mutex, with the command or the piece it found, and calls others for the rest.
+	void GoOff(std::unique_lock<std::mutex>& lock, const Apr::Crew::Look& look) {
+		size_t pieces = 0;
+		for (const auto& queued: m_pieces) {
+			pieces += queued.size();
+		}
+		auto bell = WakeAll() ? m_crew.Call(Apr::Roster::kMax) : m_crew.GoOff(look, pieces, Queued());
+		lock.unlock();
+		bell.Ring();
+	}
+	// Under m_mutex: something of this priority changed; `all`: a value that commands of any priority may wait for. The
+	// worker that says so looks at the whole engine next.
+	void Changed(uint32_t priority, bool all = false) {
+		m_crew.Changed(all ? (1u << m_queues.size()) - 1u : 1u << priority);
+		if (WakeAll()) {
+			m_crew.Call(Apr::Roster::kMax).Ring();
+		}
+	}
+
+	void Run(const std::stop_token& stop, uint32_t me) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 		// A name of their own: KYTY_GUEST_CPU_THREADS can then send the archive readers to the title's CPUs
 		// (kernel/pthread.cpp keeps CPU 12, the main thread's, out of that mask) without taking every other unnamed Kyty
@@ -2811,15 +2856,15 @@ private:
         if (m_engine == Engine::Apr && direct && direct[0]=='1') Common::SetArchiveHostWorker(true);
 		std::unique_lock lock(m_mutex);
 		while (!stop.stop_requested()) {
-			const uint64_t seen    = m_events.load(std::memory_order_acquire); // before the scan: a wake during it counts
-			bool           waiting = false;
-			Submission*    barrier = nullptr;
-			for (size_t p = 0; p < m_queues.size() && barrier == nullptr; p++) {
-				barrier = Advance(m_queues[p], m_pieces[p], &waiting);
+			auto        look    = m_crew.Looks();
+			Submission* barrier = nullptr;
+			while (barrier == nullptr && look.next < m_queues.size()) {
+				const uint32_t p = m_crew.Next(&look);
+				barrier          = Advance(m_queues[p], m_pieces[p], &look.waiting);
 			}
 			if (m_order_wait) {
 				m_order_wait = false;
-				waiting      = true; // a read held by the other queue's order: poll for it
+				look.waiting |= kOrder; // a read held by the other queue's order
 			}
 			// (bc250) An open VA batch closes before anything but its submission's next map command runs, and before
 			// the worker sleeps: its TLB flush is never left owed.
@@ -2828,6 +2873,9 @@ private:
 				lock.unlock();
 				LibKernel::Memory::GpuVaBatchEnd();
 				lock.lock();
+				if (barrier == nullptr) {
+					continue; // what it saw may be old
+				}
 			}
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
 			if (m_va_defer_sub != nullptr && (barrier != m_va_defer_sub || !AtMap(*barrier))) {
@@ -2835,20 +2883,20 @@ private:
 				lock.unlock();
 				m_va_defer.reset();
 				lock.lock();
+				if (barrier == nullptr) {
+					continue;
+				}
 			}
 #endif
 			if (barrier != nullptr && barrier->landing) {
 				// KYTY_AMM_WAIT_AT_EVENTS: the end of the submission waits for the maps made so far, without the lock.
-				if (std::any_of(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); })) {
-					Wake(); // the reads queued meanwhile go to the other workers
-				}
-				HandPoll();
-				lock.unlock();
+				GoOff(lock, look);
 				WaitMapsLanded(g_maps_made.load(std::memory_order_acquire));
 				lock.lock();
 				barrier->landing = false;
 				barrier->busy    = false;
 				barrier->landed  = true;
+				Changed(barrier->priority);
 				continue;
 			}
 			if (barrier != nullptr) {
@@ -2875,8 +2923,7 @@ private:
 						end++;
 					}
 					const bool profile_map = LogStreamingTiming();
-					HandPoll();
-					lock.unlock();
+					GoOff(lock, look);
 					size_t                           failed_at     = kNone;
 					int                              failed_rc     = OK;
 					size_t                           ran           = 0;
@@ -2931,8 +2978,8 @@ private:
 					}
 					barrier->cursor += ran;
 					g_queue_order.MapperRan(barrier->seq, barrier->cursor);
-					Wake();
-					PokeOther(); // a read the queue order held may wait for these maps
+					Changed(barrier->priority);
+					PokeOther(kOrder); // a read the queue order held may wait for these maps
 					continue;
 				}
 #endif
@@ -2944,8 +2991,7 @@ private:
 				const bool va_batch_more =
 				    va_batch && barrier->cursor + 1 < barrier->commands.size() &&
 				    std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor + 1].data);
-				HandPoll();
-				lock.unlock();
+				GoOff(lock, look);
 				const double started = profile_map ? NowSeconds() : 0.0;
 				if (va_batch) {
 					LibKernel::Memory::GpuVaBatchBegin();
@@ -3003,11 +3049,13 @@ private:
 				if (Mapper()) {
 					g_queue_order.MapperRan(barrier->seq, barrier->cursor);
 				}
-				Wake();
-				// The other engine may wait for this: a counter (CommandBufferWaitOnCounter) or, after a map, a read the
-				// queue order held.
-				if (Mapper() || std::holds_alternative<CommandBufferState::WriteCounterCommand>(command.data)) {
-					PokeOther();
+				// The other engine may wait for this too: a value written or, after a map, a read the queue order held.
+				const uint32_t wrote = std::holds_alternative<CommandBufferState::WriteCounterCommand>(command.data)   ? kCounter
+				                       : std::holds_alternative<CommandBufferState::WriteAddressCommand>(command.data) ? kValue
+				                                                                                                       : 0;
+				Changed(barrier->priority, wrote != 0);
+				if (const uint32_t kinds = wrote | (Mapper() ? kOrder : 0); kinds != 0) {
+					PokeOther(kinds);
 				}
 				continue;
 			}
@@ -3016,34 +3064,18 @@ private:
 				if (!Mapper()) {
 					Common::DipRecorder::Count(Common::DipRecorder::g_counters.reader_empty); // woke (or came back) to nothing to read
 				}
-				const auto moved = [&] { return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen; };
-				// One waiting worker polls (100 us) for a wait to be met (superkeka #68, txjc); the other waiting workers sleep
-				// until an event, or until the poller leaves for work or stops waiting and hands the polling on (HandPoll).
-				// Off by default (erewego: opt-in until it has more game tests); KYTY_APR_ONE_POLLER=1 (live) turns it on.
-				// Off: every waiting worker polls, as before.
-				// KYTY_AMPR_SINGLE_POLLER=1 is the same switch under etisare/dev's name (read once there, live here).
-				static const Common::Live::Int one_poller("KYTY_APR_ONE_POLLER", 0);
-				// KYTY_APR_POLL_US (live, default 100): the poller's period. Every wait it polls for is also
-				// woken by an event (Wake, PokeOther) when this process satisfies it; the poll only catches what the GPU
-				// writes. At 100 us the one poller makes ~10 000 wakeups/s on Kyty's saturated CPUs (500 us cut
-				// overrun time by 18 % on a BC-250, three routes).
+				// While a command waits for a value, one worker looks every 100 us whether it is there (superkeka #68, txjc,
+				// as KYTY_APR_ONE_POLLER asked for). KYTY_APR_POLL_US (live, default 100): the period. What the engines do
+				// themselves wakes that worker (Crew::Stir); it looks for what the GPU and the title's threads write. At
+				// 100 us it makes ~10 000 wakeups/s on Kyty's saturated CPUs (500 us cut overrun time by 18 % on a BC-250,
+				// three routes). For what only the engines do, it does not have to look that often.
 				static const Common::Live::Int poll_us("KYTY_APR_POLL_US", 100);
-				const auto poll = std::chrono::microseconds(std::clamp<int64_t>(poll_us.Get(), 20, 5000));
-				static const Common::Live::Int single_poller("KYTY_AMPR_SINGLE_POLLER", 0);
-				if (waiting && one_poller.Get() == 0 && single_poller.Get() == 0) {
-					m_cv.wait_for(lock, poll, moved);
-				} else if (waiting && !m_polling) {
-					m_polling = true;
-					m_cv.wait_for(lock, poll, moved);
-					m_polling = false;
-				} else if (waiting) {
-					m_poll_sleepers++;
-					m_poll_cv.wait(lock, [&] { return moved() || !m_polling; });
-					m_poll_sleepers--;
-				} else {
-					HandPoll();
-					m_cv.wait(lock);
+				int64_t                        period = std::clamp<int64_t>(poll_us.Get(), 20, 5000);
+				if ((look.waiting & kValue) == 0 && CrossWake()) {
+					period = std::max<int64_t>(period, 1000);
 				}
+				m_rests[look.waiting & 7u]++;
+				m_crew.Rests(lock, me, look, Queued(), std::chrono::microseconds(period));
 				continue;
 			}
 			const Piece piece = queue->front();
@@ -3051,8 +3083,7 @@ private:
 			const auto& r = Read(*piece.s, piece.read);
 			const auto* host_file = piece.s->reads[piece.read].host_file;
 			const bool profile_read = LogStreamingTiming();
-			HandPoll();
-			lock.unlock();
+			GoOff(lock, look);
 			if (piece.maps != 0) {
 				WaitMapsLanded(piece.maps); // KYTY_AMM_WAIT_AT_EVENTS: the maps made before the read was issued
 			}
@@ -3085,8 +3116,8 @@ private:
 				ReportTiming(NowSeconds());
 			}
 			PieceDone(piece, result, bytes_read);
-			Wake();
-			PokeOther(); // a map may wait for this read (queue order)
+			Changed(piece.s->priority);
+			PokeOther(kOrder); // a map may wait for this read (queue order)
 		}
 	}
 
@@ -3155,15 +3186,11 @@ private:
 
 	Engine                              m_engine;
 	std::mutex                          m_mutex;
-	std::condition_variable             m_cv;
-	std::atomic<uint64_t>               m_events {0};                // Wake()s, for a waiting worker's sleep
+	Apr::Crew                           m_crew;                      // the workers' sleep
 	// APR, AMM (PokeOther): written by the engines' constructors and destructors, read by the other engine's workers.
 	inline static std::atomic<CommandEngine*> s_engines[2] = {};
 	inline static std::atomic<uint32_t>       s_pokes[2]   = {}; // PokeOther calls in progress on each engine
 	static constexpr size_t Slot(Engine engine) { return engine == Engine::Amm ? 1 : 0; }
-	std::condition_variable             m_poll_cv;                   // waiting workers while another one polls
-	bool                                m_polling       = false;     // under m_mutex: a worker polls for a wait
-	uint32_t                            m_poll_sleepers = 0;         // under m_mutex: waiting workers on m_poll_cv
 	std::vector<std::deque<Submission>> m_queues;
 	std::vector<std::deque<Piece>>      m_pieces; // the pieces of each priority's reads, in order
 	std::vector<PriorityTiming>         m_timing;
@@ -3173,6 +3200,7 @@ private:
 	uint64_t m_ahead_past = 0, m_ahead_later = 0, m_ahead_waits = 0; // KYTY_APR_LOOKAHEAD: reads issued past a completion write, for a later submission; waits passed early
 	bool     m_order_wait = false; // under m_mutex: a read waited for the AMM queue's order
 	uint64_t m_order_held = 0;     // reads (APR) or map records (AMM) the order held, in the 5 s window
+	std::array<uint64_t, 8> m_rests {}; // KYTY_LOG_STREAMING_TIMING: how often a worker went to rest, by what commands waited for then
 	uint64_t m_mix_subs = 0, m_mix_reads = 0, m_mix_writes = 0, m_mix_write_after_read = 0, m_mix_waits = 0, m_mix_maps = 0;
 	std::vector<std::jthread>           m_workers;
 };
@@ -3222,6 +3250,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 		const unsigned long n = v != nullptr ? std::strtoul(v, nullptr, 0) : 0ul;
 		return n >= 1 && n <= 32 ? static_cast<uint32_t>(n) : 8u;
 	}();
+	static_assert(Apr::Roster::kMax >= 32);
 	static CommandEngine apr_engine(Engine::Apr, 7, apr_workers);
 	static CommandEngine amm_engine(Engine::Amm, 3, 1);
 	Submission submission;

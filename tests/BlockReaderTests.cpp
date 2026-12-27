@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstring>
@@ -21,9 +22,32 @@
 #include <random>
 #include <string>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+// Every read of this program goes through here instead of the C library's function, so that some can come back with less
+// than was asked for (a disk or a file system may do that) or interrupted.
+static std::atomic<bool>     g_reads_fall_short {false};
+static std::atomic<uint32_t> g_reads {0}, g_reads_short {0};
+
+extern "C" ssize_t pread(int fd, void* data, size_t size, off_t offset) {
+	const uint32_t n = g_reads.fetch_add(1);
+	if (g_reads_fall_short.load() && n % 7 == 3) {
+		errno = EINTR;
+		return -1;
+	}
+	ssize_t got = syscall(SYS_pread64, fd, data, size, offset);
+	if (g_reads_fall_short.load() && n % 3 != 0 && got > 1) {
+		// (what did not come is not there)
+		const auto less = n % 2 == 0 ? got / 2 : std::max<ssize_t>(1, got - 4096);
+		std::memset(static_cast<uint8_t*>(data) + less, 0xee, static_cast<size_t>(got - less));
+		got = less;
+		g_reads_short.fetch_add(1);
+	}
+	return got;
+}
 
 namespace {
 
@@ -171,6 +195,21 @@ void TestEverywhere(bool direct) {
 	ReadAndCheck(*reader, archive.Size() - 10, 500, 10, "read past the end");
 	ReadAndCheck(*reader, 5, 0, 0, "read nothing");
 	Check(!direct || reader->Direct() || !archive.Open()->Direct(), "direct reads stay on");
+}
+
+// A read of the disk that brings less than was asked for: the rest is read again, and nothing wrong is handed out.
+void TestShortReads() {
+	const Archive   archive(90);
+	auto            reader = archive.Open();
+	std::mt19937_64 rng(6);
+	g_reads_fall_short = true;
+	for (int i = 0; i < 3000; i++) {
+		const uint64_t offset = rng() % archive.Size();
+		const uint64_t size   = std::min<uint64_t>(1 + rng() % (rng() % 4 == 0 ? 9 * kBlock : kBlock), archive.Size() - offset);
+		ReadAndCheck(*reader, offset, size, size, "reads that fall short");
+	}
+	g_reads_fall_short = false;
+	Check(g_reads_short.load() > 1000, "reads fell short");
 }
 
 void TestOneRequest() {
@@ -422,6 +461,7 @@ int main() {
 	TestPieces();
 	TestEverywhere(true);
 	TestEverywhere(false);
+	TestShortReads();
 	TestOneRequest();
 	TestDamage();
 	TestHolesAndEnd();

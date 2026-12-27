@@ -4,6 +4,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -95,6 +96,10 @@ void TestRegisterMemoryCallbacks();
 
 namespace Libs::LibAmpr {
 void InitAmpr_1(Loader::SymbolDatabase* symbols);
+}
+
+namespace Libs::LibKernelApr {
+void InitLibKernel_1_Apr(Loader::SymbolDatabase* symbols);
 }
 
 namespace Libs {
@@ -4095,6 +4100,136 @@ void TestAmmFullBufferIsDescribed() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// KYTY_AMM_APR_ORDER: a read waits for the map of its memory that was submitted before it, and an unmap for the reads
+// before it. The engine that made the map or the read wakes the other one (KYTY_AMPR_CROSS_WAKE=1): with
+// KYTY_APR_POLL_US=5000, a wait that only ends at the next look costs 5 ms.
+void TestAmmAprOrder() {
+	using namespace Libs::LibKernel::Memory;
+	namespace FileSystem = Libs::LibKernel::FileSystem;
+	const char*        test  = "AmmAprOrder";
+	constexpr uint64_t block = 0x200000;
+	constexpr uint64_t va    = kExtendedMemoryBase + 0x2a000000;
+	constexpr uint32_t kSize = 100000; // two pieces
+	constexpr uint32_t kRounds = 200;
+	constexpr uint8_t  kGate   = 119;
+
+	const auto dir = std::filesystem::temp_directory_path() /
+	                 ("kyty_amm_apr_order_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+	std::filesystem::create_directory(dir);
+	std::vector<uint8_t> content(kSize);
+	for (uint32_t i = 0; i < kSize; i++) {
+		content[i] = static_cast<uint8_t>(i * 7 + (i >> 8) * 3 + 1);
+	}
+	Common::File file;
+	uint32_t     written = 0;
+	Check(test, file.Create(dir / "order.dat"), "create the file");
+	file.Write(content.data(), kSize, &written);
+	file.Close();
+	FileSystem::Initialize();
+	FileSystem::Mount(dir, "/app0", true);
+
+	AmmCommandBuffer commands(test);
+	Libs::LibKernelApr::InitLibKernel_1_Apr(&commands.symbols);
+	const auto resolve =
+	    commands.Find<int(KYTY_SYSV_ABI*)(const char*, const char* const*, uint32_t, uint32_t*, uint64_t*, uint32_t*)>("w5fcCG+t31g");
+	const char* path = "order.dat";
+	uint32_t    file_id = 0, error_index = 0;
+	uint64_t    file_size = 0;
+	CheckOk(test, resolve("/app0/", &path, 1, &file_id, &file_size, &error_index), "resolve the file");
+	Check(test, file_size == kSize, "the file has its size");
+
+	struct Buffer {
+		std::array<uint64_t, 5>  header {};
+		std::array<uint32_t, 64> data {};
+	};
+	struct Result {
+		int32_t  result;
+		uint32_t error_offset;
+	};
+	const auto construct     = commands.Find<int(KYTY_SYSV_ABI*)(void*)>("8aI7R7WaOlc");
+	const auto construct_apr = commands.Find<void(KYTY_SYSV_ABI*)(void*, void*, void*)>("a8uLzYY--tM");
+	const auto set_buffer    = commands.Find<int(KYTY_SYSV_ABI*)(void*, void*, uint32_t)>("N-FSPA4S3nI");
+	const auto offset        = commands.Find<uint64_t(KYTY_SYSV_ABI*)(void*)>("GnxKOHEawhk");
+	const auto map           = commands.Find<int(KYTY_SYSV_ABI*)(void*, uint64_t, uint64_t, int32_t, int32_t)>("JEVYGhDc97M");
+	const auto unmap         = commands.Find<int(KYTY_SYSV_ABI*)(void*, uint64_t, uint64_t)>("M-VFI2DJWQA");
+	const auto read_file = commands.Find<int(KYTY_SYSV_ABI*)(void*, uint64_t, uint64_t, uint32_t, void*, uint64_t, uint64_t)>("mQ16-QdKv7k");
+	const auto write_address = commands.Find<int(KYTY_SYSV_ABI*)(void*, volatile uint64_t*, uint64_t)>("sJXyWHjP-F8");
+	const auto wait_counter =
+	    commands.Find<int(KYTY_SYSV_ABI*)(void*, uint8_t, uint8_t, uint64_t, uint8_t, uint8_t, uint64_t, uint8_t)>("cQb8Zr8Q0Y0");
+	const auto write_counter = commands.Find<int(KYTY_SYSV_ABI*)(void*, uint8_t, uint8_t, uint64_t, uint8_t, uint32_t)>("jK+yuYCI7MA");
+	const auto submit_apr = commands.Find<int(KYTY_SYSV_ABI*)(void*, uint32_t, Result*, uint32_t*)>("ASoW5WE-UPo");
+	const auto submit_amm = commands.Find<int(KYTY_SYSV_ABI*)(void*, uint32_t, uint32_t, Result*, uint32_t*)>("OJf3vCckPAM");
+	const auto wait_apr   = commands.Find<int(KYTY_SYSV_ABI*)(uint32_t)>("rqwFKI4PAiM");
+	const auto wait_amm   = commands.Find<int(KYTY_SYSV_ABI*)(uint32_t)>("HXymib4T8gc");
+
+	const auto end      = static_cast<int64_t>(KernelGetDirectMemorySize());
+	int64_t    physical = -1;
+	CheckOk(test, AllocateDirectMemory(0, end, block, block, 0, &physical, true), "allocate automatic backing");
+	double took = 0;
+	for (uint64_t n = 1; n <= kRounds; n++) {
+		std::array<Buffer, 4> buffers; // the map, the read, the unmap, what the map waits for
+		for (size_t i = 0; i < buffers.size(); i++) {
+			auto* header = buffers[i].header.data();
+			construct(header);
+			if (i % 2 == 1) {
+				construct_apr(header, &buffers[i].header[3], &buffers[i].header[4]);
+			}
+			CheckOk(test, set_buffer(header, buffers[i].data.data(), sizeof(Buffer::data)), "set a command buffer");
+		}
+		const auto header = [&](size_t i) { return buffers[i].header.data(); };
+		uint64_t   done   = 0;
+		CheckOk(test, wait_counter(header(0), kGate, 1, n, 0, 0, 0, 0), "append the wait");
+		CheckOk(test, map(header(0), va, block, SceKernelMtypeC, SceKernelProtCpuRw), "append the map");
+		CheckOk(test,
+		        read_file(header(1), reinterpret_cast<uint64_t>(&buffers[1].header[3]), reinterpret_cast<uint64_t>(&buffers[1].header[4]),
+		                  file_id, reinterpret_cast<void*>(va + 4096), kSize, 0),
+		        "append the read");
+		CheckOk(test, write_address(header(1), &done, n), "append the fence");
+		CheckOk(test, unmap(header(2), va, block), "append the unmap");
+		CheckOk(test, write_counter(header(3), kGate, 1, n, 0, 0), "append what the map waits for");
+
+		std::array<Result, 4>   results;
+		std::array<uint32_t, 4> ids {};
+		results.fill({1234, 5678});
+		const auto submit = [&](size_t i, uint32_t priority) {
+			CheckOk(test,
+			        i % 2 == 1 ? submit_apr(header(i), priority, &results[i], &ids[i])
+			                   : submit_amm(buffers[i].data.data(), static_cast<uint32_t>(offset(header(i))), priority, &results[i], &ids[i]),
+			        "submit");
+		};
+		const bool at_once = n % 2 == 0; // the unmap is there before the read has begun
+		const auto start   = std::chrono::steady_clock::now();
+		submit(0, 1);
+		submit(1, 3);
+		if (at_once) {
+			submit(2, 0); // (a higher priority than the map: only the order holds it)
+		}
+		submit(3, n % 3 + n % 2 * 4); // (not behind the read, which waits for the map)
+		CheckOk(test, wait_apr(ids[1]), "wait for the read");
+		if (!at_once) {
+			Check(test, std::memcmp(reinterpret_cast<const void*>(va + 4096), content.data(), kSize) == 0, "the read is in the new memory");
+			submit(2, 2);
+		}
+		for (const size_t i: {2, 0}) {
+			CheckOk(test, wait_amm(ids[i]), "wait for the maps");
+		}
+		CheckOk(test, wait_apr(ids[3]), "wait for the last one");
+		took += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		Check(test, done == n, "the fence after the read");
+		for (const auto& r: results) {
+			Check(test, r.result == 0, "the map comes before the read, the unmap after it");
+		}
+		ExpectUnmapped(test, va);
+	}
+	CheckOk(test, KernelCheckedReleaseDirectMemory(physical, block), "KernelCheckedReleaseDirectMemory(donation)");
+	FileSystem::Umount("/app0");
+	std::filesystem::remove_all(dir);
+	std::printf("[host]    %-48s ok, %.3f ms a round\n", test, took / kRounds);
+	const char* cross = std::getenv("KYTY_AMPR_CROSS_WAKE");
+	const char* poll  = std::getenv("KYTY_APR_POLL_US");
+	Check(test, cross == nullptr || cross[0] != '1' || poll == nullptr || std::atoi(poll) < 5000 || took / kRounds < 2.5,
+	      "the engine that made the map or the read wakes the one that waits for it");
+}
 // KYTY_AMM_TRACE_FILE (memory.cpp AmmTrace): the lines of a map, an unmap to PRT through an AMM command buffer, an
 // allocate-prt over the hole and an unmap; the once-a-second flush; the line bound; and nothing written when off.
 void TestAmmTraceFile() {
@@ -7079,6 +7214,10 @@ int main(int argc, char** argv) {
 		RunTest(TestAsanPartialFreeAcrossSharedShadowBoundary);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
+	if (argc == 2 && std::strcmp(argv[1], "--amm-apr-order-only") == 0) {
+		RunTest(TestAmmAprOrder);
+		return g_failed_tests == 0 ? 0 : 1;
+	}
 	if (argc == 2 && std::strcmp(argv[1], "--amm-trace-only") == 0) {
 		RunTest(TestAmmTraceFile);
 		return g_failed_tests == 0 ? 0 : 1;
@@ -7196,6 +7335,7 @@ int main(int argc, char** argv) {
 	RunTest(TestAnonymousMmapUsesFlexibleMemory);
 	RunTest(TestAmmFullBufferIsDescribed);
 	RunTest(TestAmmRemapIntoPrt);
+	RunTest(TestAmmAprOrder);
 	RunTest(TestPartialFlexibleMunmapAndFindNext);
 	RunTest(TestFlexibleRangeEditsCoalesce);
 	RunTest(TestFlexibleMapWithoutAccessBits);
