@@ -6,9 +6,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <libatrac9.h>
 #include <opus.h>
+#include <utility>
 
 #include "AjmAacFixtures.inc"
 #include "AjmMp3Fixtures.inc"
@@ -630,6 +633,93 @@ void SoundMemoryMatches() {
 	Check(AjmSoundMemory::Mode() == 0 || AjmSoundMemory::HitCount() > 1000, "sound memory: used");
 }
 
+std::filesystem::path g_live; // the file with the live switches, a place of this test's own (main)
+
+void SwitchSoundMemory(int mode) {
+	{
+		std::ofstream out(g_live);
+		out << "KYTY_SOUND_MEMORY=" << mode << "\n";
+	}
+	const auto start = Clock::now();
+	while (Common::Live::Generation() == 0 || AjmSoundMemory::Mode() != mode) {
+		Check(Seconds(start) < 20, "the live switch arrives");
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+}
+
+// Switched off and on in the middle of sounds that come from the table, and of sounds that do not.
+void SoundMemorySwitchedInTheMiddle() {
+	constexpr uint32_t   channels = 2;
+	constexpr auto       encoding = AjmSampleEncoding::S16;
+	const auto           sound    = EncodeOpus(channels, OPUS_APPLICATION_AUDIO, 48000, 960, 120, 300);
+	std::vector<uint8_t> whole;
+	ReferenceOpus(channels).Decode(sound, 0, sound.size(), encoding, whole);
+	const auto run = [&](uint32_t instance, int first, int last, std::vector<uint8_t>& pcm) {
+		AjmDecodeOpus(instance, sound, SkipPackets(sound, 0, first), SkipPackets(sound, 0, last), 1, pcm);
+	};
+	const auto reset = [&](uint32_t instance) {
+		AjmSidebandResult cleared {};
+		Batch             clear;
+		AjmBatchJobClearContext(&clear.info, instance, &cleared);
+		clear.Run();
+	};
+	// The first 60 packets, then those from 90 on: another sound the table does not know from there on.
+	std::vector<uint8_t> cut(sound.begin(), sound.begin() + static_cast<std::ptrdiff_t>(SkipPackets(sound, 0, 60)));
+	cut.insert(cut.end(), sound.begin() + static_cast<std::ptrdiff_t>(SkipPackets(sound, 0, 90)), sound.end());
+	std::vector<uint8_t> cut_whole;
+	ReferenceOpus(channels).Decode(cut, 0, cut.size(), encoding, cut_whole);
+	const auto run_cut = [&](uint32_t instance, int first, int last, std::vector<uint8_t>& pcm) {
+		AjmDecodeOpus(instance, cut, SkipPackets(cut, 0, first), SkipPackets(cut, 0, last), 1, pcm);
+	};
+	auto found = [last = uint64_t {0}]() mutable { // since the last call
+		const auto now = AjmSoundMemory::HitCount();
+		return now - std::exchange(last, now);
+	};
+
+	SwitchSoundMemory(1);
+	std::array<uint32_t, 4>             instances {};
+	std::array<std::vector<uint8_t>, 4> pcm;
+	for (auto& instance: instances) {
+		instance = CreateInstance(CODEC_OPUS, channels, encoding);
+	}
+	run(instances[0], 0, 120, pcm[0]); // fills the table
+	(void)found();
+	run(instances[1], 0, 60, pcm[1]); // from the table: their decoders have been spared 60 packets
+	run_cut(instances[2], 0, 60, pcm[2]);
+	Check(found() == 120, "the sound comes from the table");
+	SwitchSoundMemory(0);
+	run(instances[1], 60, 90, pcm[1]);
+	Check(found() == 30, "a sound that comes from the table goes on so");
+	run_cut(instances[2], 60, 75, pcm[2]); // no longer in the table: the decoder takes what it was spared
+	run(instances[3], 0, 30, pcm[3]);
+	Check(found() == 0, "no other does");
+	SwitchSoundMemory(1);
+	run(instances[1], 90, 120, pcm[1]);
+	Check(found() == 30, "on again: from the table");
+	run_cut(instances[2], 75, 90, pcm[2]);
+	run(instances[3], 30, 120, pcm[3]);
+	Check(found() == 0, "sounds that were decoded in part stay out of the table");
+	Check(pcm[0] == whole && pcm[1] == whole && pcm[3] == whole, "sound memory switched in the middle: the same sound");
+	Check(pcm[2] == cut_whole, "sound memory switched in the middle: a sound that leaves the table");
+	std::vector<uint8_t> again, cut_again, late_again, late_whole;
+	reset(instances[3]);
+	run(instances[3], 0, 120, again);
+	Check(again == whole && found() == 120, "after a reset the table is used again");
+	reset(instances[3]);
+	run_cut(instances[3], 0, 90, cut_again);
+	Check(cut_again == cut_whole && found() == 60, "what was decoded while it was off is not in it");
+	// A sound of the packets instances[3] took after the table was back: it did not say what came before them.
+	const std::vector<uint8_t> late(sound.begin() + static_cast<std::ptrdiff_t>(SkipPackets(sound, 0, 30)), sound.end());
+	ReferenceOpus(channels).Decode(late, 0, late.size(), encoding, late_whole);
+	reset(instances[3]);
+	AjmDecodeOpus(instances[3], late, 0, late.size(), 1, late_again);
+	Check(late_again == late_whole && found() == 0, "nothing in the table stands for another past");
+	for (const auto instance: instances) {
+		AjmInstanceDestroy(1, instance);
+	}
+	std::filesystem::remove(g_live); // (back to the environment's)
+}
+
 // patches/libatrac9-bounds.patch: a block whose numbers lead outside LibAtrac9's tables is an error, not a read or a
 // write past them. A mono 48 kHz block's first fields, most significant bit first.
 struct Atrac9Bits {
@@ -912,6 +1002,11 @@ void Pcm() {
 }
 
 int main(int argc, char** argv) {
+	const auto place = std::filesystem::temp_directory_path() / ("kyty-ajm-tests-" + std::to_string(::getpid()));
+	std::filesystem::create_directories(place / "KytyPS5-Native" / "logs");
+	g_live = place / "KytyPS5-Native" / "live";
+	::setenv("XDG_CONFIG_HOME", place.c_str(), 1);
+	::setenv("XDG_DATA_HOME", place.c_str(), 1);
 	uint32_t context = 0;
 	Check(AjmInitialize(0, &context) == OK && context == 1, "the first context"); // (the one the tests name)
 	for (const uint32_t codec: {0u, 1u, 2u, 23u, CODEC_OPUS}) Check(AjmModuleRegister(context, codec, 0) == OK, "register a codec");
@@ -947,5 +1042,7 @@ int main(int argc, char** argv) {
 		BenchMp3();
 		BenchParallel();
 	}
+	SoundMemorySwitchedInTheMiddle();
+	std::filesystem::remove_all(place);
 	std::puts("AjmDecodeTests: passed");
 }

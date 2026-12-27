@@ -324,12 +324,15 @@ private:
 	}
 	const AVFrame* DecodePacket(const uint8_t* data, uint32_t size, AjmDecodeResult* result) {
 		const int mode = AjmSoundMemory::Mode();
-		if (mode == 0 || m_lost) {
+		if (m_lost || (mode == 0 && m_skipped.empty())) {
+			m_lost = true; // its past is not followed from here on: no table until the next reset, whatever the switch says then
 			return DecodePacketNow(data, size, result);
 		}
+		// (Switched off while its sound comes from the table: that sound goes on so as long as the table holds it. All decoders
+		// taking at once what they were spared would be heard.)
 		const auto next  = AjmSoundMemory::Extend(m_past, data, size);
 		auto       known = AjmSoundMemory::Find(next);
-		if (known != nullptr && mode == 1) {
+		if (known != nullptr && mode != 2) {
 			const auto at = m_skipped.size();
 			m_skipped.resize(at + sizeof(size) + size);
 			std::memcpy(m_skipped.data() + at, &size, sizeof(size));
@@ -356,7 +359,9 @@ private:
 		m_past = m_stands = next;
 		const size_t bytes = static_cast<size_t>(frame->nb_samples) * m_channels * AjmBytesPerSample(m_sample_encoding);
 		if (known == nullptr) {
-			AjmSoundMemory::Add(next, frame->data[0], bytes, frame->nb_samples);
+			if (mode != 0) {
+				AjmSoundMemory::Add(next, frame->data[0], bytes, frame->nb_samples);
+			}
 		} else if (known->samples != frame->nb_samples || known->pcm.size() != bytes ||
 		           std::memcmp(known->pcm.data(), frame->data[0], bytes) != 0) {
 			AjmSoundMemory::Differs();

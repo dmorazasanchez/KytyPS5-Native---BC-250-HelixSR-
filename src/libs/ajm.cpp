@@ -223,7 +223,7 @@ struct AjmStudy {
 	std::mutex                   mutex;
 	std::unordered_set<uint64_t> chains;
 	uint64_t decodes = 0, ns = 0, bytes_in = 0, bytes_out = 0, seen = 0, seen_ns = 0, seen_bytes_out = 0, ahead = 0, ahead_ns = 0, max_ns = 0;
-	uint64_t per_codec[32] {}, per_codec_ns[32] {};
+	uint64_t per_codec[32] {}, per_codec_ns[32] {}, per_codec_seen[32] {}, per_codec_seen_ns[32] {};
 	uint64_t waits = 0, late = 0, margin[6] {}; // margins: < 0, < 1 ms, < 2, < 5, < 10, more
 	uint64_t report_ns = 0;
 };
@@ -620,6 +620,8 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, AjmInstanceState* st
 		if (seen) {
 			st.seen++;
 			st.seen_ns += ns;
+			st.per_codec_seen[state->codec & 31u]++;
+			st.per_codec_seen_ns[state->codec & 31u] += ns;
 			st.seen_bytes_out += decode_result.output_written;
 		}
 		if (ahead) {
@@ -639,7 +641,8 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, AjmInstanceState* st
 			             (unsigned long long)st.margin[4], (unsigned long long)st.margin[5], st.chains.size());
 			for (int c = 0; c < 32; c++) {
 				if (st.per_codec[c] != 0) {
-					std::fprintf(stderr, " %d:%llu/%.1fms", c, (unsigned long long)st.per_codec[c], st.per_codec_ns[c] / 1e6);
+					std::fprintf(stderr, " %d:%llu/%.1fms (seen %llu/%.1fms)", c, (unsigned long long)st.per_codec[c], st.per_codec_ns[c] / 1e6,
+					             (unsigned long long)st.per_codec_seen[c], st.per_codec_seen_ns[c] / 1e6);
 				}
 			}
 			std::fprintf(stderr, "\n");
@@ -648,6 +651,8 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, AjmInstanceState* st
 			std::memset(st.margin, 0, sizeof(st.margin));
 			std::memset(st.per_codec, 0, sizeof(st.per_codec));
 			std::memset(st.per_codec_ns, 0, sizeof(st.per_codec_ns));
+			std::memset(st.per_codec_seen, 0, sizeof(st.per_codec_seen));
+			std::memset(st.per_codec_seen_ns, 0, sizeof(st.per_codec_seen_ns));
 			st.report_ns = t0;
 		}
 	}

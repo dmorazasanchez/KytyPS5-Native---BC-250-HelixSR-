@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/liveFlags.h"
 #include "common/soundStats.h"
 #include "libs/ajm/ffmpeg_decoder_common.h"
 
@@ -20,8 +21,8 @@ namespace Libs::Audio::Ajm {
 // decodes, 75 % of their time): their PCM can come from a table. Everything the title does with a sound afterwards (level,
 // position, mixing, reverb) is untouched.
 //
-// KYTY_SOUND_MEMORY=1: Opus packets already decoded behind the same past are copied from the table (KYTY_SOUND_MEMORY_MB,
-// default 96, least recently used first out). =2 (test): they are decoded as well, and compared.
+// KYTY_SOUND_MEMORY=1 (live): Opus packets already decoded behind the same past are copied from the table
+// (KYTY_SOUND_MEMORY_MB, default 96, least recently used first out). =2 (test): they are decoded as well, and compared.
 //
 // The past is a 128-bit running hash of the packets. A decoder that was not run for the packets it was spared is brought
 // back before the next packet the table does not hold: by taking a decoder another instance left at exactly that past
@@ -40,11 +41,8 @@ public:
 	using SoundPtr = std::shared_ptr<const Sound>;
 
 	static int Mode() {
-		static const int mode = [] {
-			const char* v = std::getenv("KYTY_SOUND_MEMORY");
-			return v != nullptr ? std::clamp(std::atoi(v), 0, 2) : 0;
-		}();
-		return mode;
+		static const Common::Live::Int mode("KYTY_SOUND_MEMORY", 0);
+		return std::clamp(mode.Get(), 0, 2);
 	}
 
 	static AjmPast Seed(uint32_t pool_key, uint32_t encoding) {
