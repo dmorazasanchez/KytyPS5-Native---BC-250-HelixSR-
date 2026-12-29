@@ -39,7 +39,7 @@ bool Within(int ms, const std::function<bool()>& test) {
 } // namespace
 
 namespace Libs::Graphics {
-MasterSemaphore::MasterSemaphore(GraphicContext& graphics): m_graphics(graphics) {}
+MasterSemaphore::MasterSemaphore(GraphicContext& graphics, bool): m_graphics(graphics), m_shared(false) {}
 MasterSemaphore::~MasterSemaphore() = default;
 void MasterSemaphore::Refresh() { m_gpu_tick = g_gpu_done.load(); }
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image) {

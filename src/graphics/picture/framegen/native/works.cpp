@@ -40,10 +40,6 @@ bool Works::Serves(const Wanted& w) const {
 
 bool Works::Make(const Wanted& wanted) {
 	for_ = wanted;
-	if (g_.max_push_descriptors < kBindings) {
-		health_->Fail("native motion: the Vulkan device has too few push descriptors");
-		return false;
-	}
 	if (!MakePipelines()) {
 		health_->Fail("native motion: its pipelines could not be made");
 		return false;

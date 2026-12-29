@@ -49,7 +49,6 @@ NativeMotionWorld::NativeMotionWorld(long fail_at) {
 	g_held     = 0;
 	FakeVulkan::Restart(fail_at);
 	FakeVulkan::Prepare(m_graphics);
-	m_graphics.max_push_descriptors                                              = 32;
 	m_graphics.physical_device_properties.limits.maxStorageBufferRange           = 0xffffffffu;
 	m_graphics.physical_device_properties.limits.minStorageBufferOffsetAlignment = 16;
 	NativeMotion::Setup setup;

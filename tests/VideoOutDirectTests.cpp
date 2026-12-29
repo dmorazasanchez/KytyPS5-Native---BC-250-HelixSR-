@@ -456,6 +456,7 @@ namespace Config {
 uint32_t     GetVblankFrequency() { return 60; }
 bool         VblankFrequencyAuto() { return true; }
 bool         GraphicsDebugDumpEnabled() { return false; }
+bool         VrEnabled() { return false; }
 LogDirection GetPrintfDirection() { return LogDirection::Silent; }
 } // namespace Config
 namespace Picture::Control {
@@ -465,9 +466,17 @@ LedgerMode             ReadLedgerMode() { return LedgerMode::Off; }
 namespace Picture::Run {
 FrameGenMode FrameGen() { return g != nullptr && g->generation ? FrameGenMode::NativeMotion : FrameGenMode::Off; }
 void         FgNoteFlip(int) {}
+void         NoteTitleHdr(bool) {}
+void         ModeSizesChanged() {}
 uint64_t     FgFlipGuides(uint64_t, int) { return 0; }
 void         FgAddDisplayBuffer(uint64_t, uint64_t) {}
 } // namespace Picture::Run
+namespace Loader {
+bool SystemContentParamSfoGetInt(const char*, int32_t*) { return false; }
+} // namespace Loader
+namespace Loader::RenderModeTable {
+bool AtOutputStatus(uint64_t) { return false; }
+} // namespace Loader::RenderModeTable
 namespace Loader::TimeStep {
 bool Active() { return false; }
 void Keep(double) {}
@@ -477,30 +486,39 @@ namespace Vrr {
 void     Start() {}
 bool     Active() { return g != nullptr && g->vrr; }
 bool     InUseOnDisplay() { return g != nullptr && g->vrr; }
+bool     TellsTitle() { return true; }
+bool     TitleSees() { return false; }
 uint32_t DisplayHz() { return 60; }
 bool     ByDisplay() { return true; }
 double   PictureHz() { return 60; }
 void     SetPegged(bool) {}
+void     SetHeadset(bool) {}
 } // namespace Vrr
 namespace DisplayVblank {
 Settings Chosen() { return {.follow = false}; }
 bool     Read(Reading*) { return false; }
 } // namespace DisplayVblank
 } // namespace Libs::VideoOut
+namespace Libs::Hmd2 {
+bool InVrMode() { return false; }
+} // namespace Libs::Hmd2
+namespace Libs::Vr {
+vk::Extent2D OpenXrEyeSize() { return {}; }
+} // namespace Libs::Vr
 namespace Libs::Graphics {
 bool                     PerformanceOverlayEnabled() noexcept { return g_overlay; }
 bool                     DirectPresentLive() { return true; }
 void                     PerformanceOverlayRecordFlip(uint32_t, uint32_t) noexcept {}
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept { return {}; }
 void                     RenderDocOnGuestFlip(RenderContext&) {}
+void TileGetTextureTotalSize(Prospero::BufferFormat, uint32_t width, uint32_t height, uint32_t, uint32_t, Prospero::TileMode, bool, TileSizeAlign& total) { total.size = width * height * 4; }
 void ImageInfo::UpdateSize() {
 	data.size               = 8u << 20u;
 	tiling.block.block_size = 65536;
+	pitch                   = extent.width;
 }
-void ImageOps::Validate(const ImageInfo&) {}
 void GuestGpu::Wake() {}
 GuestGpu& RenderContext::GetGpu() const { return *reinterpret_cast<GuestGpu*>(g_nothing); }
-bool      RenderContext::InvalidateMemory(uint64_t, uint64_t, bool) { return false; }
 namespace FrameGen {
 bool Enabled() { return g != nullptr && g->generation; }
 } // namespace FrameGen
@@ -520,13 +538,13 @@ bool ShadowShowsNativeFrames() { return false; }
 bool ShadowDisplayWithoutDcc(uint64_t, uint64_t) { return false; }
 void ShadowNoteFlipContext(uint32_t, uint64_t) {}
 void ShadowReleaseDisplayBuffer(uint64_t, uint64_t) {}
-void ShadowOnFlip(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const std::function<uint32_t(uint64_t, uint64_t)>&) {}
+void ShadowOnFlip(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 } // namespace NativeGpu
 
 struct Presenter::Impl {};
 Presenter::Presenter(WindowContext&): m_impl(std::make_unique<Impl>()) {}
 Presenter::~Presenter() = default;
-Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo&, uint64_t, bool) { return *new Frame; }
+Presenter::Frame& Presenter::PrepareFrame(CommandBuffer&, const ImageInfo&, uint64_t, HeadsetPicture) { return *new Frame; }
 Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t, uint32_t, bool, CommandBuffer*) { return *new Frame; }
 void              Presenter::SetFrameGuides(Frame&, uint64_t) {}
 void              Presenter::Discard(Frame& f) { g_generation.Release(&f); }

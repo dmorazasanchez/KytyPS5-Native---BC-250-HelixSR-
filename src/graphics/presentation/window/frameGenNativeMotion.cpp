@@ -4,7 +4,7 @@
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/commandBuffer.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/picture/framegen/native/generator.h"
 #include "graphics/presentation/window/frameGenGuides.h"
