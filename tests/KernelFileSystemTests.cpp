@@ -2056,6 +2056,11 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
                                                            uint32_t);
   using ReadFile = int (KYTY_SYSV_ABI *)(void *, uint64_t, uint64_t, uint32_t,
                                        void *, uint64_t, uint64_t);
+  using ReadFileGather = int (KYTY_SYSV_ABI *)(void *, uint64_t, uint64_t, uint64_t, uint64_t);
+  using ReadFileScatter = int (KYTY_SYSV_ABI *)(void *, uint64_t, uint64_t, void *, uint64_t);
+  using ReadFileGatherScatter = int (KYTY_SYSV_ABI *)(void *, uint64_t, uint64_t, void *,
+                                                    uint64_t, uint64_t);
+  using Nop = int (KYTY_SYSV_ABI *)(void *, uint32_t);
   using WriteKernelEvent = int (KYTY_SYSV_ABI *)(void *, uint64_t, uint64_t, uint64_t,
                                                uint64_t, uint64_t);
   struct Result { int32_t result; uint32_t error_offset; };
@@ -2076,6 +2081,10 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
   const auto measure_write_address = reinterpret_cast<MeasureWriteAddress>(find("C+IEj+BsAFM"));
   const auto measure_write_immediately = reinterpret_cast<MeasureWriteImmediately>(find("4fgtGfXDrFc"));
   const auto read_file = reinterpret_cast<ReadFile>(find("mQ16-QdKv7k"));
+  const auto read_file_gather = reinterpret_cast<ReadFileGather>(find("mZSbNJVJpV8"));
+  const auto read_file_scatter = reinterpret_cast<ReadFileScatter>(find("Jg-AgkdJHkk"));
+  const auto read_file_gather_scatter = reinterpret_cast<ReadFileGatherScatter>(find("BVmR1H8l+XI"));
+  const auto cmd_nop = reinterpret_cast<Nop>(find("tNn5WBkta60"));
   const auto write_event = reinterpret_cast<WriteKernelEvent>(find("H896Pt-yB4I"));
   const auto submit_apr = reinterpret_cast<SubmitApr>(find("ASoW5WE-UPo"));
   const auto submit_amm = reinterpret_cast<SubmitAmm>(find("NnKhlMJtIsI"));
@@ -2127,6 +2136,38 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
                 fence == literal.value,
             "bounded write preserves all sixty-four literal bits");
     }
+  }
+  {
+    Buffer unset_buf {};
+    construct(unset_buf.header.data());
+    construct_apr(unset_buf.header.data(), &unset_buf.header[3], &unset_buf.header[4]);
+    std::array<char, 3> sink {};
+    Check(read_file(unset_buf.header.data(), reinterpret_cast<uint64_t>(&unset_buf.header[3]),
+                    reinterpret_cast<uint64_t>(&unset_buf.header[4]), file_id,
+                    sink.data(), sink.size(), 0) == Libs::LibKernel::KERNEL_ERROR_EPERM,
+          "APR readFile without a set buffer returns EPERM");
+    destroy(unset_buf.header.data());
+
+    // Exact 20-byte APR command buffer: first readFile fills it, every overflow append returns EBUSY.
+    reset(1, 20);
+    auto *full = buffers[0].header.data();
+    const auto r0 = reinterpret_cast<uint64_t>(&buffers[0].header[3]);
+    const auto r1 = reinterpret_cast<uint64_t>(&buffers[0].header[4]);
+    Check(read_file(full, r0, r1, file_id, sink.data(), sink.size(), 0) == OK &&
+              offset(full) == 20,
+          "first readFile fills a 20-byte APR command buffer");
+    Check(read_file(full, r0, r1, file_id, sink.data(), sink.size(), 0) ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              read_file_gather(full, r0, r1, sink.size(), 0) ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              read_file_scatter(full, r0, r1, sink.data(), sink.size()) ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              read_file_gather_scatter(full, r0, r1, sink.data(), sink.size(), 0) ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              write_event(full, 0, 0, 0, 0, 0) == Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              cmd_nop(full, 1) == Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              offset(full) == 20,
+          "full APR command buffer returns EBUSY for readFile*, event, and nop while preserving offset");
   }
   reset(1, 768);
   std::array<std::array<char, 3>, 16> batch_output {};
