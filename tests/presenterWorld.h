@@ -246,12 +246,15 @@ SurfaceCache::~SurfaceCache() = default;
 void                   SurfaceCache::Clear() {}
 std::optional<Surface> SurfaceCache::Find(uint64_t, uint32_t, uint32_t, bool, bool) { return std::nullopt; }
 std::optional<Surface> SurfaceCache::Add(uint64_t, int, uint64_t, uint32_t, uint32_t, bool, bool) { return std::nullopt; }
+std::optional<Surface> SurfaceCache::UseLent(uint64_t, uint32_t, uint32_t) { return std::nullopt; }
 struct Engine::State {};
 Engine::Engine()  = default;
 Engine::~Engine() = default;
 bool Engine::Available() { return false; }
 bool Engine::Start(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, std::array<float, 3>) { return false; }
 bool Engine::Run(Surface, Surface, const GuideFrame&, uint64_t, bool, bool) { return false; }
+ResultDmabuf Engine::ExportInput() const { return {}; }
+ResultDmabuf Engine::ExportResult() const { return {}; }
 } // namespace Picture::FrameGen::Kfd
 namespace Libs::Graphics {
 DirectSurface SurfaceOf(GraphicContext&, const ScanOutImage&, vk::Extent2D) { return {}; }

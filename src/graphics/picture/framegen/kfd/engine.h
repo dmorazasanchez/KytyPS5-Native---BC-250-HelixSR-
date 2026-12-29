@@ -16,6 +16,15 @@ struct Surface {
 	std::array<uint32_t, 8> descriptor {};
 };
 
+struct ResultDmabuf {
+	int      fd     = -1;
+	uint64_t offset = 0;
+	uint64_t size   = 0;
+	uint32_t width  = 0;
+	uint32_t height = 0;
+	uint32_t stride = 0;
+};
+
 class SurfaceCache {
 public:
 	SurfaceCache();
@@ -26,6 +35,7 @@ public:
 	std::optional<Surface> Find(uint64_t key, uint32_t width, uint32_t height, bool wait_writer, bool wait_rw);
 	std::optional<Surface> Add(uint64_t key, int dmabuf_fd, uint64_t offset, uint32_t width, uint32_t height,
 	                           bool wait_writer, bool wait_rw);
+	std::optional<Surface> UseLent(uint64_t va, uint32_t width, uint32_t height);
 	void Clear();
 
 private:
@@ -40,6 +50,8 @@ public:
 	static bool Available();
 	bool Start(uint32_t w, uint32_t h, uint32_t gw, uint32_t gh, uint32_t flags, std::array<float, 3> local);
 	bool Run(Surface input, Surface output, const GuideFrame& guides, uint64_t base, bool reset, bool linear);
+	ResultDmabuf ExportInput() const;
+	ResultDmabuf ExportResult() const;
 
 private:
 	struct State;

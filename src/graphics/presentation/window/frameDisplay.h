@@ -27,7 +27,7 @@ public:
 
 	// Any thread. Whether frames of this kind are to be made for it.
 	[[nodiscard]] bool Takes(vk::Extent2D extent, vk::Format format) const;
-	// Any thread. True once scan-out frame allocation failed. Temporary pressure alone leaves the display usable.
+	// Any thread. True once scan-out frame allocation failed or hit its VRAM budget.
 	[[nodiscard]] bool Failed() const { return m_failed.load(std::memory_order_relaxed); }
 	// Any thread. Whether another scan-out frame of `extent` fits within the VRAM budget.
 	[[nodiscard]] bool HasRoom(vk::Extent2D extent) const;
@@ -61,7 +61,6 @@ private:
 	uint32_t              m_timeline = 0; // the scheduler's, there
 	uint64_t              m_budget   = 0; // max scan-out VRAM bytes held by FramePool frames
 	std::atomic<bool>     m_failed {false};
-	bool                  m_reported_budget = false; // under m_mutex
 
 	mutable Common::Mutex m_mutex;
 	uint64_t              m_bytes    = 0; // scan-out VRAM bytes reserved/held by live FramePool frames

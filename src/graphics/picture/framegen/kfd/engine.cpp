@@ -65,9 +65,9 @@ struct Allocation {
     uint64_t va=0,id=0;
     uint8_t* cpu=nullptr;
     uint32_t bytes=0;
-    bool Make(GemBacking* g,uint32_t size){
+    bool Make(GemBacking* g,uint32_t size,bool uncached=false){
         gem=g; bytes=Align(size,65536);
-        if(!g->CreateKfdBuffer(bytes,false,&handle,&fd,&va,&id))return false;
+        if(!g->CreateKfdBuffer(bytes,uncached,&handle,&fd,&va,&id))return false;
         auto* p=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
         if(p==MAP_FAILED)return false;
         cpu=static_cast<uint8_t*>(p);return true;
@@ -83,12 +83,12 @@ constexpr uint32_t CounterOffset=DataStart-256;
 constexpr uint32_t TableBytes=2048;
 constexpr uint32_t ArenaSize=1024*1024;
 struct Backend {
-    Allocation arena,storage;
+    Allocation arena,storage,input_buf,output_buf;
     std::unique_ptr<KfdQueue> queue;
     std::map<const Program*,uint64_t> programs;
     std::array<Image,128> images{};
-    uint32_t used=0,code=0,cursor=0,ctx=0;
-    int next=1;
+    uint32_t used=0,in_bytes=0,out_bytes=0,code=0,cursor=0,ctx=0;
+    int next=1,in_idx=0,out_idx=0;
     bool failed=false;
     std::vector<uint32_t> ib;
     FfxInterface Interface();
@@ -127,18 +127,42 @@ struct Backend {
         }
         return next++;
     }
+    int AddExternalImage(uint32_t w,uint32_t h,int* slot_idx,uint32_t* slot_bytes){
+        if(next>=int(images.size())||!w||!h||w>8192||h>8192)return 0;
+        auto& im=images[next];
+        im.desc={FFX_RESOURCE_TYPE_TEXTURE2D,FFX_SURFACE_FORMAT_R8G8B8A8_UNORM,w,h,1,1};
+        const uint32_t bytes=Align(w*4)*h;
+        im.levels[0]={0,w,h,56,bytes};
+        *slot_bytes=bytes;
+        *slot_idx=next;
+        return next++;
+    }
     bool Start(){
 #ifdef KYTY_FG_RECORD_TEST
         arena.bytes=ArenaSize;arena.va=0x600000400000ull;storage.va=0x600000600000ull;
+        input_buf.bytes=Align(in_bytes,65536);input_buf.va=0x600030000000ull;
+        output_buf.bytes=Align(out_bytes,65536);output_buf.va=0x600040000000ull;
         arena.cpu=static_cast<uint8_t*>(mmap(nullptr,ArenaSize,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
-        for(auto& image:images)for(auto& p:image.levels)if(p.bytes)p.va=image.desc.type==FFX_RESOURCE_TYPE_BUFFER?arena.va+CounterOffset:storage.va+p.va;
+        for(int idx=1;idx<next;idx++)for(auto& p:images[idx].levels)if(p.bytes){
+            if(idx==in_idx)p.va=input_buf.va;
+            else if(idx==out_idx)p.va=output_buf.va;
+            else p.va=images[idx].desc.type==FFX_RESOURCE_TYPE_BUFFER?arena.va+CounterOffset:storage.va+p.va;
+        }
         return arena.cpu!=MAP_FAILED;
 #else
         auto* gem=Libs::LibKernel::Memory::GetGemBacking();
-        if(!gem||gem->KfdFd()<0||!arena.Make(gem,ArenaSize)||!storage.Make(gem,used))return false;
+        if(!gem||gem->KfdFd()<0||!arena.Make(gem,ArenaSize,true)||!storage.Make(gem,used,false)||
+           (in_bytes&&!input_buf.Make(gem,in_bytes,false))||
+           (out_bytes&&!output_buf.Make(gem,out_bytes,false)))return false;
         if((arena.va>>32)!=((arena.va+ArenaSize-1)>>32)||arena.va>>47)return false;
         std::memset(storage.cpu,0,storage.bytes);
-        for(auto& image:images)for(auto& p:image.levels)if(p.bytes)p.va=image.desc.type==FFX_RESOURCE_TYPE_BUFFER?arena.va+CounterOffset:storage.va+p.va;
+        if(input_buf.cpu)std::memset(input_buf.cpu,0,input_buf.bytes);
+        if(output_buf.cpu)std::memset(output_buf.cpu,0,output_buf.bytes);
+        for(int idx=1;idx<next;idx++)for(auto& p:images[idx].levels)if(p.bytes){
+            if(idx==in_idx)p.va=input_buf.va;
+            else if(idx==out_idx)p.va=output_buf.va;
+            else p.va=images[idx].desc.type==FFX_RESOURCE_TYPE_BUFFER?arena.va+CounterOffset:storage.va+p.va;
+        }
         std::memset(arena.cpu,0,arena.bytes);
         queue.reset(KfdQueue::Create(gem->KfdFd(),gem->KfdGpuId(),gem->DrmFd(),0x6e0300000000ull,0,KfdQueue::kRingBytes,ShadowFlushKfdMappings));
         return bool(queue);
@@ -359,10 +383,11 @@ struct Engine::State {
 	KYTY_FFX(b.fpCreateResource(&b, &resources.dilatedMotionVectors, shared, &dilated_motion));
 	KYTY_FFX(b.fpCreateResource(&b, &resources.reconstructedPrevNearestDepth, shared, &previous_depth));
         auto color=[&](uint32_t x,uint32_t y){return be.Add({FFX_RESOURCE_TYPE_TEXTURE2D,FFX_SURFACE_FORMAT_R8G8B8A8_UNORM,x,y,1,1});};
-        real=color(w,h);scene=color(w,h);small=color(w/2,h/2);result=color(w,h);
+        real=be.AddExternalImage(w,h,&be.in_idx,&be.in_bytes);scene=color(w,h);small=color(w/2,h/2);
+        result=be.AddExternalImage(w,h,&be.out_idx,&be.out_bytes);
         depthId=be.next++;motionId=be.next++;
         if(!real||!scene||!small||!result||!be.Start())return false;
-        std::fprintf(stderr,"[KFD FG] native FSR 3.1.4 ready %ux%u, flow %ux%u, %.1f MiB\n",w,h,w/2,h/2,double(be.used)/1048576);
+        std::fprintf(stderr,"[KFD FG] native FSR 3.1.4 ready %ux%u, flow %ux%u, %.1f MiB\n",w,h,w/2,h/2,double(be.used+be.in_bytes+be.out_bytes)/1048576);
         return true;
     }
     bool Record(const GuideFrame& f,bool reset,bool linear){
@@ -448,7 +473,7 @@ bool Engine::Start(uint32_t w,uint32_t h,uint32_t gw,uint32_t gh,uint32_t flags,
 bool Engine::Run(Surface input,Surface output,const GuideFrame& f,uint64_t base,bool reset,bool linear){
     auto& s=*state;
     auto& b=s.be;
-    if(!b.arena.cpu||!base||!input.va||!f.depth.width||!f.depth.height||f.depth.width>s.gw||f.depth.height>s.gh)return false;
+    if(!b.arena.cpu||!base||(!input.va&&!b.in_idx)||!f.depth.width||!f.depth.height||f.depth.width>s.gw||f.depth.height>s.gh)return false;
     b.cursor=DataStart;b.ib.clear();b.Barrier();
     auto guide=[&](int i,GuidePlane p,FfxSurfaceFormat fmt,uint32_t hw){
         auto& im=b.images[i];
@@ -464,7 +489,7 @@ bool Engine::Run(Surface input,Surface output,const GuideFrame& f,uint64_t base,
     const bool use_hudless=f.hudless_ok&&f.hudless.width>0&&f.hudless.height>0&&f.hudless.pitch==f.hudless.width&&(f.hudless.width%64u)==0;
     GuideFrame gf=f;
     gf.hudless_ok=use_hudless;
-    if(!b.Scale(plane(input),target(s.real)))return false;
+    if(input.va&&!b.Scale(plane(input),target(s.real)))return false;
     if(use_hudless&&!b.Scale({base+f.hudless.offset,f.hudless.width,f.hudless.height,56},target(s.scene)))return false;
     if(!b.Scale(target(use_hudless?s.scene:s.real),target(s.small)))return false;
     s.id++;
@@ -472,6 +497,30 @@ bool Engine::Run(Surface input,Surface output,const GuideFrame& f,uint64_t base,
     if(!s.Record(gf,do_reset,linear))return false;
     if(output.va&&!b.Scale(target(s.result),plane(output)))return false;
     return b.Submit();
+}
+
+ResultDmabuf Engine::ExportInput() const {
+#ifdef KYTY_FG_RECORD_TEST
+    return {};
+#else
+    auto& s = *state;
+    if (s.be.input_buf.fd < 0 || s.w == 0 || s.h == 0) return {};
+    const int dup_fd = ::fcntl(s.be.input_buf.fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return {};
+    return ResultDmabuf {dup_fd, 0, s.be.input_buf.bytes, s.w, s.h, Align(s.w * 4)};
+#endif
+}
+
+ResultDmabuf Engine::ExportResult() const {
+#ifdef KYTY_FG_RECORD_TEST
+    return {};
+#else
+    auto& s = *state;
+    if (s.be.output_buf.fd < 0 || s.w == 0 || s.h == 0) return {};
+    const int dup_fd = ::fcntl(s.be.output_buf.fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return {};
+    return ResultDmabuf {dup_fd, 0, s.be.output_buf.bytes, s.w, s.h, Align(s.w * 4)};
+#endif
 }
 
 struct SurfaceCache::State {
@@ -488,9 +537,25 @@ struct SurfaceCache::State {
         Surface  surface {};
     };
 
-    std::vector<Entry> entries;
-    uint32_t           used_slots = 0;
-    uint32_t           logged     = 0;
+    std::vector<Entry>    entries;
+    std::vector<uint64_t> lent_vas;
+    uint32_t              used_slots   = 0;
+    uint32_t              logged       = 0;
+    uint32_t              lent_logged  = 0;
+    int                   probe_drm_fd = -1;
+
+    int ProbeDrmFd(int gem_drm_fd) {
+        if (probe_drm_fd >= 0) return probe_drm_fd;
+        if (gem_drm_fd < 0) return -1;
+        char link_path[64];
+        std::snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", gem_drm_fd);
+        char dev_path[256];
+        const ssize_t n = ::readlink(link_path, dev_path, sizeof(dev_path) - 1);
+        if (n <= 0) return -1;
+        dev_path[n] = '\0';
+        probe_drm_fd = ::open(dev_path, O_RDWR | O_CLOEXEC);
+        return probe_drm_fd;
+    }
 
     static void WaitDmaBuf(int fd, bool wait_writer, bool wait_rw) {
         if (fd < 0 || (!wait_writer && !wait_rw)) return;
@@ -558,10 +623,17 @@ struct SurfaceCache::State {
     void Clear() {
         for (auto& e: entries) FreeEntry(e);
         entries.clear();
+        lent_vas.clear();
         used_slots = 0;
     }
 
-    ~State() { Clear(); }
+    ~State() {
+        Clear();
+        if (probe_drm_fd >= 0) {
+            ::close(probe_drm_fd);
+            probe_drm_fd = -1;
+        }
+    }
 #endif
 };
 
@@ -653,7 +725,7 @@ std::optional<Surface> SurfaceCache::Add(uint64_t key, int dmabuf_fd, uint64_t o
     surface.tiled  = true;
 
     uint32_t md_tile = 27;
-    if (State::ReadRadvDescriptor(gem->DrmFd(), dmabuf_fd, surf_va, width, height, &surface.descriptor, &md_tile)) {
+    if (State::ReadRadvDescriptor(state->ProbeDrmFd(gem->DrmFd()), dmabuf_fd, surf_va, width, height, &surface.descriptor, &md_tile)) {
         surface.has_descriptor = true;
     }
 
@@ -674,6 +746,30 @@ std::optional<Surface> SurfaceCache::Add(uint64_t key, int dmabuf_fd, uint64_t o
                      slot, static_cast<unsigned long long>(slot_va), static_cast<unsigned long long>(offset),
                      width, height, surface.has_descriptor ? "radv-meta" : "tiled-27", md_tile);
     }
+    return surface;
+#endif
+}
+
+std::optional<Surface> SurfaceCache::UseLent(uint64_t va, uint32_t width, uint32_t height) {
+#ifdef KYTY_FG_RECORD_TEST
+    (void)va; (void)width; (void)height;
+    return std::nullopt;
+#else
+    if (va == 0 || width == 0 || height == 0) return std::nullopt;
+    if (std::find(state->lent_vas.begin(), state->lent_vas.end(), va) == state->lent_vas.end()) {
+        (void)ShadowFlushKfdMappings();
+        if (state->lent_vas.size() >= State::kMaxSlots) state->lent_vas.erase(state->lent_vas.begin());
+        state->lent_vas.push_back(va);
+        if (++state->lent_logged <= 10) {
+            std::fprintf(stderr, "[KFD FG] using lent scan-out surface va=0x%llx %ux%u tiled-27\n",
+                         static_cast<unsigned long long>(va), width, height);
+        }
+    }
+    Surface surface {};
+    surface.va     = va;
+    surface.width  = width;
+    surface.height = height;
+    surface.tiled  = true;
     return surface;
 #endif
 }

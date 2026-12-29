@@ -41,7 +41,8 @@ int main(int argc,char** argv){
     {
         Kfd::Engine engine;
         if(!engine.Start(w,h,w/2,h/2,1,{0.5f,0.10f,0.30f}))return 5;
-        for(unsigned n=0;n<12;n++){
+        // 1. Static check
+        for(unsigned n=0;n<6;n++){
             for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++)
                 data[y*w+x]=0xff204080u+((x/32+y/32)%2)*0x202020u;
             auto start=std::chrono::steady_clock::now();
@@ -49,8 +50,40 @@ int main(int argc,char** argv){
             double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             unsigned errors=0;
             for(unsigned i=0;i<w*h;i++)errors+=((data[i]^data[w*h+i])&0xffffff)!=0;
-            std::fprintf(stderr,"frame %u %.3f ms, %08x, mismatches %u/%u\n",n,ms,data[w*h],errors,w*h);
-            if(n>=3&&errors>w*h/100)return 7;
+            std::fprintf(stderr,"static %u %.3f ms, %08x, mismatches %u/%u\n",n,ms,data[w*h],errors,w*h);
+            if(n>=2&&errors>w*h/100)return 7;
+        }
+        // 2. Motion interpolation check: bright vertical bar moving +32 px/frame
+        // Depth (inverted): bar closer (0.8 = 0x3f4ccccd) than background (0.2 = 0x3e4ccccd).
+        // Motion vectors (R16G16_FLOAT, mv_scale=1 in guide pixels): -16.0f (FP16 0xcc00) on bar, 0 on background.
+        const unsigned dx=32, bar_w=128;
+        const uint32_t mv_bar=0x0000cc00u; // (-16.0f, 0.0f) in R16G16_FLOAT
+        for(unsigned n=0;n<8;n++){
+            const unsigned bx=320+n*dx;
+            for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++){
+                bool in_bar=(x>=bx&&x<bx+bar_w);
+                data[y*w+x]=in_bar?0xffe0e0e0u:(0xff182838u+((x/64+y/64)%2)*0x080808u);
+            }
+            for(unsigned y=0;y<h/2;y++)for(unsigned x=0;x<w/2;x++){
+                bool in_bar=(x*2>=bx&&x*2<bx+bar_w);
+                data[w*h*2+y*(w/2)+x]=in_bar?0x3f4ccccdu:0x3e4ccccdu;
+                data[w*h*3+y*(w/2)+x]=in_bar?mv_bar:0u;
+            }
+            auto start=std::chrono::steady_clock::now();
+            if(!engine.Run({va,w,h,false},{va+plane,w,h,false},f,va,n==0,false))return 8;
+            double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            // Measure centroid of bright pixels (R>180) on middle row of generated output
+            double sum_x=0; unsigned count=0;
+            const unsigned row=h/2;
+            for(unsigned x=0;x<w;x++){
+                uint32_t px=data[w*h+row*w+x];
+                if((px&0xffu)>180){sum_x+=x;count++;}
+            }
+            double cx=count?sum_x/count:-1.0;
+            double expected_mid=(bx-dx/2.0)+(bar_w-1)/2.0;
+            std::fprintf(stderr,"motion %u %.3f ms, bar_curr=[%u..%u) gen_cx=%.1f expected_mid=%.1f (count=%u)\n",
+                         n,ms,bx,bx+bar_w,cx,expected_mid,count);
+            if(n>=3&&(count<bar_w/2||cx<expected_mid-8.0||cx>expected_mid+8.0))return 9;
         }
     }
     munmap(data,plane*4);gem->FreeKfdBuffer(handle,fd,id);

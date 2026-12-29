@@ -420,7 +420,7 @@ void Gone() {
 }
 
 // On 512 MiB VRAM (BC-250), scan-out frames are capped at 128 MiB (4 x 4K): no 5th VRAM allocation is attempted,
-// only the overflow frame falls back, and the next free display image can be reused.
+// FrameDisplay falls back cleanly to Vulkan, and freeing releases the budget.
 void Budget() {
 	g_seed = -5;
 	{
@@ -453,13 +453,9 @@ void Budget() {
 		// A 5th simultaneous frame exceeds the 128 MiB budget: refused cleanly without adding a 5th scan-out buffer.
 		Frame* fifth = pool->Acquire(kSize, kFormat);
 		fifth->Configure((*window).graphic_ctx, kSize, kFormat);
-		CHECK(fifth->display == 0 && fifth->image.image != nullptr && !screen->Failed() && screen->Takes(kSize, kFormat));
+		CHECK(fifth->display == 0 && fifth->image.image != nullptr && screen->Failed() && !screen->Takes(kSize, kFormat));
 		CHECK(w.buffers.size() == 4);
 		pool->Release(fifth);
-        pool->Release(held[1]);
-        auto* next = pool->Acquire(kSize, kFormat);
-        next->Configure((*window).graphic_ctx, kSize, kFormat);
-        CHECK(next == held[1] && next->display != 0 && w.buffers.size() == 4);
 		for (Frame* f: held) pool->Release(f);
 		pool->FreeScanOut();
 		CHECK(w.buffers.empty() && screen->HasRoom(kSize));
