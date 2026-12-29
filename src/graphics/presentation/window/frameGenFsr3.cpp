@@ -63,6 +63,11 @@ Fsr3::Target Output(const Presenter::Frame& f) {
 	return {f.image.image, f.image.format, ExtentOf(f), f.image.usage};
 }
 
+bool KfdFormatSupported(vk::Format format) {
+	return format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eB8G8R8A8Unorm ||
+	       format == vk::Format::eA2B10G10R10UnormPack32;
+}
+
 class Fsr3Driver final: public Driver {
 public:
 	explicit Fsr3Driver(const DriverParts& parts)
@@ -86,8 +91,11 @@ public:
 
 private:
 	void ResetKfd();
-	bool ImportKfdImage(const Kfd::ResultDmabuf& res, vk::ImageUsageFlags usage, vk::Image* out_image, vk::DeviceMemory* out_memory);
+	bool ImportKfdImage(const Kfd::ResultDmabuf& res, vk::Format format, vk::ImageUsageFlags usage,
+	                    vk::Image* out_image, vk::DeviceMemory* out_memory);
+	bool EnsureKfdEngine(Picture::Size work, uint32_t gw, uint32_t gh, uint32_t depth_flags, bool ten_bit, bool pq);
 	bool BlitKfdInput(Frame& real, uint32_t dst_w, uint32_t dst_h);
+	bool RecordBlitKfdOutput(vk::CommandBuffer cmd, Frame& generated, uint32_t src_w, uint32_t src_h);
 	bool BlitKfdOutput(Frame& generated, uint32_t src_w, uint32_t src_h);
 	bool TryKfdGenerate(Frame& real, Between* out);
 
@@ -95,7 +103,8 @@ private:
 	Fsr3::Generator   generator_;
 	bool              dumping_ = false; // the commands that are being recorded copy a dump
 
-	// Native BC-250 KFD compute FSR 3.1.4 path: all 18 FSR 3.1.4 + optical-flow passes run on KFD.
+	// Native BC-250 KFD compute FSR 3.1.4 path: all 18 FSR 3.1.4 + optical-flow passes run on KFD
+	// (RGBA8, BGRA8, and 10-bit SDR/HDR PQ; fixed 2x and lent dynamic phase).
 	// Lent title display buffers are read directly at frame.loan_address (zero input blit); copied
 	// frames blit once into a KFD GTT input buffer, and generated output blits once from a KFD GTT
 	// result buffer into the presenter's frame (never attaching KFD's eviction fence to a VRAM scan-out BO).
@@ -105,6 +114,11 @@ private:
 	bool                         kfd_reset_         = true;
 	bool                         kfd_in_inited_     = false;
 	bool                         kfd_out_inited_    = false;
+	bool                         kfd_ten_bit_       = false;
+	bool                         kfd_pq_            = false;
+	bool                         kfd_dyn_active_    = false;
+	bool                         kfd_dyn_prime_     = true;
+	bool                         kfd_dyn_blitted_   = false;
 	uint64_t                     kfd_last_boundary_ = 0;
 	uint64_t                     kfd_guide_gen_     = 0;
 	uint64_t                     kfd_frame_id_      = 0;
@@ -141,13 +155,17 @@ void Fsr3Driver::ResetKfd() {
 		parts_.graphics.device.freeMemory(kfd_out_memory_, nullptr);
 		kfd_out_memory_ = nullptr;
 	}
-	kfd_in_inited_  = false;
-	kfd_out_inited_ = false;
+	kfd_in_inited_   = false;
+	kfd_out_inited_  = false;
+	kfd_dyn_active_  = false;
+	kfd_dyn_prime_   = true;
+	kfd_dyn_blitted_ = false;
 	kfd_engine_.reset();
 	kfd_surfaces_.Clear();
 }
 
-bool Fsr3Driver::ImportKfdImage(const Kfd::ResultDmabuf& res, vk::ImageUsageFlags usage, vk::Image* out_image, vk::DeviceMemory* out_memory) {
+bool Fsr3Driver::ImportKfdImage(const Kfd::ResultDmabuf& res, vk::Format format, vk::ImageUsageFlags usage,
+                                vk::Image* out_image, vk::DeviceMemory* out_memory) {
 	if (res.fd < 0 || res.width == 0 || res.height == 0 || res.stride == 0 ||
 	    !parts_.graphics.dma_buf_import_enabled || !parts_.graphics.drm_modifier_import_enabled) {
 		if (res.fd >= 0) ::close(res.fd);
@@ -169,7 +187,7 @@ bool Fsr3Driver::ImportKfdImage(const Kfd::ResultDmabuf& res, vk::ImageUsageFlag
 	vk::ImageCreateInfo info {};
 	info.pNext         = &external;
 	info.imageType     = vk::ImageType::e2D;
-	info.format        = vk::Format::eR8G8B8A8Unorm;
+	info.format        = format;
 	info.extent        = vk::Extent3D {res.width, res.height, 1};
 	info.mipLevels     = 1;
 	info.arrayLayers   = 1;
@@ -270,9 +288,41 @@ bool Fsr3Driver::BlitKfdInput(Frame& real, uint32_t dst_w, uint32_t dst_h) {
 	return true;
 }
 
-bool Fsr3Driver::BlitKfdOutput(Frame& generated, uint32_t src_w, uint32_t src_h) {
+bool Fsr3Driver::EnsureKfdEngine(Picture::Size work, uint32_t gw, uint32_t gh, uint32_t depth_flags, bool ten_bit, bool pq) {
+	if (kfd_engine_ != nullptr && kfd_w_ == work.w && kfd_h_ == work.h && kfd_gw_ == gw && kfd_gh_ == gh &&
+	    kfd_flags_ == depth_flags && kfd_ten_bit_ == ten_bit && kfd_pq_ == pq) {
+		return true;
+	}
+	ResetKfd();
+	auto             engine = std::make_unique<Kfd::Engine>();
+	const vk::Format vk_fmt = ten_bit ? vk::Format::eA2B10G10R10UnormPack32 : vk::Format::eR8G8B8A8Unorm;
+	if (!engine->Start(work.w, work.h, gw, gh, depth_flags, Fsr3::Fallbacks(TheKept().settings), ten_bit, pq) ||
+	    !ImportKfdImage(engine->ExportInput(), vk_fmt, vk::ImageUsageFlagBits::eTransferDst, &kfd_in_image_, &kfd_in_memory_) ||
+	    !ImportKfdImage(engine->ExportResult(), vk_fmt, vk::ImageUsageFlagBits::eTransferSrc, &kfd_out_image_, &kfd_out_memory_)) {
+		ResetKfd();
+		kfd_failed_ = true;
+		std::fprintf(stderr, "[KFD FG] init failed (%ux%u, guides %ux%u, flags %u, 10bit=%u, pq=%u), falling back to Vulkan FSR 3\n",
+		             work.w, work.h, gw, gh, depth_flags, ten_bit ? 1u : 0u, pq ? 1u : 0u);
+		return false;
+	}
+	kfd_in_inited_  = false;
+	kfd_out_inited_ = false;
+	kfd_engine_     = std::move(engine);
+	kfd_w_          = work.w;
+	kfd_h_          = work.h;
+	kfd_gw_         = gw;
+	kfd_gh_         = gh;
+	kfd_flags_      = depth_flags;
+	kfd_ten_bit_    = ten_bit;
+	kfd_pq_         = pq;
+	kfd_reset_      = true;
+	kfd_frame_id_   = 0;
+	NativeUpscaler::FgWorks();
+	return true;
+}
+
+bool Fsr3Driver::RecordBlitKfdOutput(vk::CommandBuffer cmd, Frame& generated, uint32_t src_w, uint32_t src_h) {
 	if (!kfd_out_image_ || !generated.image.image) return false;
-	const vk::CommandBuffer cmd = parts_.scheduler.BeginCommand().Handle();
 
 	vk::ImageMemoryBarrier2 src_barrier {};
 	src_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
@@ -317,8 +367,15 @@ bool Fsr3Driver::BlitKfdOutput(Frame& generated, uint32_t src_w, uint32_t src_h)
 	cmd.pipelineBarrier2(dep);
 
 	generated.image.state = {vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral};
-	const uint64_t tick   = parts_.scheduler.Submit();
-	kfd_blit_tick_        = tick;
+	return true;
+}
+
+bool Fsr3Driver::BlitKfdOutput(Frame& generated, uint32_t src_w, uint32_t src_h) {
+	if (!kfd_out_image_ || !generated.image.image) return false;
+	const vk::CommandBuffer cmd = parts_.scheduler.BeginCommand().Handle();
+	if (!RecordBlitKfdOutput(cmd, generated, src_w, src_h)) return false;
+	const uint64_t tick    = parts_.scheduler.Submit();
+	kfd_blit_tick_         = tick;
 	generated.present_tick = tick;
 	return true;
 }
@@ -338,14 +395,17 @@ bool Fsr3Driver::TryKfdGenerate(Frame& real, Between* out) {
 		note_skip("KFD fd not available");
 		return false;
 	}
-	if (real.IsHdr() || real.image.format != vk::Format::eR8G8B8A8Unorm) {
+	if (!KfdFormatSupported(real.image.format)) {
 		if (kfd_engine_ != nullptr) {
 			ResetKfd();
 			kfd_reset_ = true;
 		}
-		note_skip(real.IsHdr() ? "HDR frame" : "non-RGBA8 format");
+		note_skip("unsupported format");
 		return false;
 	}
+	const bool          ten_bit = real.image.format == vk::Format::eA2B10G10R10UnormPack32;
+	const bool          bgra    = real.image.format == vk::Format::eB8G8R8A8Unorm;
+	const bool          pq      = real.IsHdr();
 	const Picture::Size frame_size {real.image.extent.width, real.image.extent.height};
 	if (!Fsr3::LargeEnough(frame_size)) {
 		if (kfd_engine_ != nullptr) {
@@ -392,38 +452,17 @@ bool Fsr3Driver::TryKfdGenerate(Frame& real, Between* out) {
 	const uint32_t      gw          = std::max(f.capacity_w, f.depth.width);
 	const uint32_t      gh          = std::max(f.capacity_h, f.depth.height);
 
-	if (kfd_engine_ == nullptr || kfd_w_ != work.w || kfd_h_ != work.h || kfd_gw_ != gw || kfd_gh_ != gh || kfd_flags_ != depth_flags) {
-		ResetKfd();
-		auto engine = std::make_unique<Kfd::Engine>();
-		if (!engine->Start(work.w, work.h, gw, gh, depth_flags, Fsr3::Fallbacks(settings)) ||
-		    !ImportKfdImage(engine->ExportInput(), vk::ImageUsageFlagBits::eTransferDst, &kfd_in_image_, &kfd_in_memory_) ||
-		    !ImportKfdImage(engine->ExportResult(), vk::ImageUsageFlagBits::eTransferSrc, &kfd_out_image_, &kfd_out_memory_)) {
-			release_guides();
-			ResetKfd();
-			kfd_failed_ = true;
-			std::fprintf(stderr, "[KFD FG] init failed (%ux%u, guides %ux%u, flags %u), falling back to Vulkan FSR 3\n",
-			             work.w, work.h, gw, gh, depth_flags);
-			*out = {};
-			return true;
-		}
-		kfd_in_inited_  = false;
-		kfd_out_inited_ = false;
-		kfd_engine_     = std::move(engine);
-		kfd_w_          = work.w;
-		kfd_h_          = work.h;
-		kfd_gw_         = gw;
-		kfd_gh_         = gh;
-		kfd_flags_      = depth_flags;
-		kfd_reset_      = true;
-		kfd_frame_id_   = 0;
-		NativeUpscaler::FgWorks();
+	if (!EnsureKfdEngine(work, gw, gh, depth_flags, ten_bit, pq)) {
+		release_guides();
+		*out = {};
+		return true;
 	}
 
 	Kfd::Surface in_surf {};
 	double       in_blit_ms = 0.0;
 	const bool   lent_in    = real.lender != nullptr && real.loan_address != 0 && real.loan_size != 0;
 	if (lent_in) {
-		auto lent = kfd_surfaces_.UseLent(real.loan_address, frame_size.w, frame_size.h);
+		auto lent = kfd_surfaces_.UseLent(real.loan_address, frame_size.w, frame_size.h, bgra);
 		if (!lent) {
 			release_guides();
 			ResetKfd();
@@ -541,6 +580,47 @@ Driver::Between Fsr3Driver::Generate(Frame& real) {
 }
 
 bool Fsr3Driver::Give(vk::CommandBuffer command, Frame& a, Frame& b, const Picture::FrameGen::GuideFrame& guides, bool follows) {
+	kfd_dyn_active_ = false;
+	const Picture::Size frame_size {b.image.extent.width, b.image.extent.height};
+	const bool          lent_ok = b.lender != nullptr && b.loan_address != 0 && b.loan_size != 0 &&
+	                              (!follows || (a.lender != nullptr && a.loan_address != 0 && a.loan_size != 0));
+	if (kfd_wanted_ && !kfd_failed_ && Kfd::Engine::Available() && KfdFormatSupported(b.image.format) &&
+	    Fsr3::LargeEnough(frame_size) && lent_ok) {
+		if (!Fsr3::GuidesUsable(guides)) {
+			kGuides.release(guides.set);
+			kfd_dyn_prime_ = true;
+			return false;
+		}
+		uint64_t       guide_gen = 0;
+		const uint64_t guide_va  = NativeUpscaler::FgBufferVa(&guide_gen);
+		if (guide_va != 0) {
+			const bool          ten_bit     = b.image.format == vk::Format::eA2B10G10R10UnormPack32;
+			const bool          bgra        = b.image.format == vk::Format::eB8G8R8A8Unorm;
+			const bool          pq          = b.IsHdr();
+			const auto&         settings    = TheKept().settings;
+			const Picture::Size work        = Fsr3::IsShrunk(frame_size, settings.working_height) ? Fsr3::ShrunkSize(frame_size, settings.working_height) : frame_size;
+			const uint32_t      depth_flags = kfd_depth_.Settled(kGuides.depth_flags(), kfd_engine_ != nullptr);
+			const uint32_t      gw          = std::max(guides.capacity_w, guides.depth.width);
+			const uint32_t      gh          = std::max(guides.capacity_h, guides.depth.height);
+			if (EnsureKfdEngine(work, gw, gh, depth_flags, ten_bit, pq)) {
+				const bool pair_follows = follows && guide_gen == kfd_guide_gen_ && !kfd_reset_;
+				kfd_guide_gen_          = guide_gen;
+				const auto curr_surf    = kfd_surfaces_.UseLent(b.loan_address, frame_size.w, frame_size.h, bgra);
+				const auto prev_surf    = pair_follows ? kfd_surfaces_.UseLent(a.loan_address, a.image.extent.width, a.image.extent.height, bgra)
+				                                       : std::optional<Kfd::Surface> {Kfd::Surface {}};
+				if (curr_surf && prev_surf &&
+				    kfd_engine_->Advance(*prev_surf, *curr_surf, guides, guide_va, pair_follows, b.IsLinear())) {
+					kGuides.release(guides.set);
+					kfd_reset_      = false;
+					kfd_dyn_active_ = true;
+					kfd_dyn_prime_  = !pair_follows;
+					return true;
+				}
+				ResetKfd();
+				kfd_failed_ = true;
+			}
+		}
+	}
 	b.Transit(command, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
 	a.Transit(command, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 	const auto previous = Real(a);
@@ -549,6 +629,24 @@ bool Fsr3Driver::Give(vk::CommandBuffer command, Frame& a, Frame& b, const Pictu
 }
 
 bool Fsr3Driver::GenerateAt(vk::CommandBuffer command, Frame& b, Frame& generated, float phase) {
+	if (kfd_dyn_active_ && kfd_engine_ != nullptr) {
+		if (!CanBeOutput(generated)) return false;
+		if (kfd_blit_tick_ != 0) {
+			parts_.scheduler.Wait(kfd_blit_tick_);
+			kfd_blit_tick_ = 0;
+		}
+		if (!kfd_engine_->Interpolate(phase, kfd_dyn_prime_, b.IsLinear())) {
+			ResetKfd();
+			kfd_failed_ = true;
+			return false;
+		}
+		const bool shown = !kfd_dyn_prime_;
+		kfd_dyn_prime_   = false;
+		if (!shown) return false;
+		if (!RecordBlitKfdOutput(command, generated, kfd_w_, kfd_h_)) return false;
+		kfd_dyn_blitted_ = true;
+		return true;
+	}
 	b.Transit(command, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 	const auto real = Real(b), output = Output(generated);
 	const bool made = CanBeOutput(generated) && generator_.Generate(command, real, output, phase);
@@ -557,6 +655,7 @@ bool Fsr3Driver::GenerateAt(vk::CommandBuffer command, Frame& b, Frame& generate
 }
 
 void Fsr3Driver::Submitted(uint64_t tick) {
+	if (std::exchange(kfd_dyn_blitted_, false)) kfd_blit_tick_ = tick;
 	generator_.Submitted(tick);
 	if (!std::exchange(dumping_, false)) return;
 	parts_.scheduler.Wait(tick);

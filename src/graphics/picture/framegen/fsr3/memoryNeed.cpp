@@ -19,4 +19,14 @@ uint64_t BytesFor(const Settings& settings, Size frame, Size guides, bool withou
 	return bytes;
 }
 
+uint64_t KfdBytesFor(const Settings& settings, Size frame, Size guides) {
+	const bool shrunk = IsShrunk(frame, settings.working_height);
+	const Size made   = shrunk ? ShrunkSize(frame, settings.working_height) : frame;
+	const Size flow   = {made.w / 2, made.h / 2};
+
+	constexpr uint64_t kArenaBytes = 4ull << 20u;
+	return kArenaBytes + OpticalFlowBytes(flow) + InterpolationBytes(made, guides) +
+	       3 * ImageBytes(made, 4) + ImageBytes(flow, 4); // input_buf + output_buf + scene + small
+}
+
 } // namespace Picture::FrameGen::Fsr3

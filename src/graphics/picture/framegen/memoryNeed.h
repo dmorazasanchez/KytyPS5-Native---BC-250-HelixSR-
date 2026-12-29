@@ -11,6 +11,7 @@ namespace Picture::FrameGen {
 struct GeneratorAsk {
 	Choice choice;
 	bool   program = false;     // MAKO FG's own program, not Kyty's runtime for its model
+	bool   kfd     = false;     // FSR 3 running natively on KFD compute (lower memory footprint than Vulkan FSR 3)
 	Size   output {};           // of the pictures
 	Size   guides {};           // the largest plane of depth and motion; 0 x 0: it reads none
 	bool   without_hud = false; // the title's frames come without their HUD too

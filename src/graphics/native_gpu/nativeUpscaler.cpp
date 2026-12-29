@@ -192,6 +192,11 @@ constexpr Emulator kEmulator {
 	                return Libs::Graphics::NativeGpu::NativeQssr::Emit(in, out_ib);
                 },
         },
+    .kfd_fg_available =
+        []() -> bool {
+	        auto* gem = GetGemBacking();
+	        return gem != nullptr && gem->KfdFd() >= 0;
+        },
     .call_began     = LedgerCallBegan,
     .output_written = [](const uint32_t (&output)[8]) { LedgerOutputWritten(output), StampMade(output); },
     .picture_made   = [](const Adapters::CapturedFrame& frame) { StampMade(frame); },

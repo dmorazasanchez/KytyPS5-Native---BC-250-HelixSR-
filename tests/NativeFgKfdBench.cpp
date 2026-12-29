@@ -86,6 +86,53 @@ int main(int argc,char** argv){
             if(n>=3&&(count<bar_w/2||cx<expected_mid-8.0||cx>expected_mid+8.0))return 9;
         }
     }
+    // 3. 10-bit HDR PQ check (A2B10G10R10_UNORM, format 50) verifying sub-8-bit 10-bit precision + motion midpoint
+    {
+        Kfd::Engine engine;
+        if(!engine.Start(w,h,w/2,h/2,1,{0.5f,0.10f,0.30f},true,true))return 10;
+        auto pack10=[](uint32_t r,uint32_t g,uint32_t b){return (3u<<30)|(b<<20)|(g<<10)|r;};
+        // Odd 10-bit values (513, 257, 769) cannot be represented in 8-bit UNORM; verifies full 10-bit path.
+        const uint32_t c_even=pack10(513,257,769), c_odd=pack10(641,385,897);
+        for(unsigned n=0;n<4;n++){
+            for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++)
+                data[y*w+x]=((x/32+y/32)%2)?c_odd:c_even;
+            for(unsigned i=0;i<(w/2)*(h/2);i++){data[w*h*2+i]=0x3f000000u;data[w*h*3+i]=0;}
+            auto start=std::chrono::steady_clock::now();
+            if(!engine.Run({va,w,h,false},{va+plane,w,h,false},f,va,n==0,false))return 11;
+            double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            unsigned errors=0;
+            for(unsigned i=0;i<w*h;i++)errors+=((data[i]^data[w*h+i])&0x3fffffffu)!=0;
+            std::fprintf(stderr,"hdr10-static %u %.3f ms, in=%08x out=%08x, mismatches %u/%u\n",n,ms,data[0],data[w*h],errors,w*h);
+            if(n>=2&&errors>w*h/100)return 12;
+        }
+        const unsigned dx=32, bar_w=128;
+        const uint32_t mv_bar=0x0000cc00u;
+        const uint32_t c_bar=pack10(900,900,900), c_bg=pack10(120,180,240);
+        for(unsigned n=0;n<6;n++){
+            const unsigned bx=320+n*dx;
+            for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++)
+                data[y*w+x]=(x>=bx&&x<bx+bar_w)?c_bar:c_bg;
+            for(unsigned y=0;y<h/2;y++)for(unsigned x=0;x<w/2;x++){
+                bool in_bar=(x*2>=bx&&x*2<bx+bar_w);
+                data[w*h*2+y*(w/2)+x]=in_bar?0x3f4ccccdu:0x3e4ccccdu;
+                data[w*h*3+y*(w/2)+x]=in_bar?mv_bar:0u;
+            }
+            auto start=std::chrono::steady_clock::now();
+            if(!engine.Run({va,w,h,false},{va+plane,w,h,false},f,va,n==0,false))return 13;
+            double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            double sum_x=0; unsigned count=0;
+            const unsigned row=h/2;
+            for(unsigned x=0;x<w;x++){
+                uint32_t r10=data[w*h+row*w+x]&0x3ffu;
+                if(r10>700){sum_x+=x;count++;}
+            }
+            double cx=count?sum_x/count:-1.0;
+            double expected_mid=(bx-dx/2.0)+(bar_w-1)/2.0;
+            std::fprintf(stderr,"hdr10-motion %u %.3f ms, bar_curr=[%u..%u) gen_cx=%.1f expected_mid=%.1f (count=%u)\n",
+                         n,ms,bx,bx+bar_w,cx,expected_mid,count);
+            if(n>=3&&(count<bar_w/2||cx<expected_mid-8.0||cx>expected_mid+8.0))return 14;
+        }
+    }
     munmap(data,plane*4);gem->FreeKfdBuffer(handle,fd,id);
     return 0;
 }

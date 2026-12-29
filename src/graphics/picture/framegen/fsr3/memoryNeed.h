@@ -10,5 +10,7 @@ namespace Picture::FrameGen::Fsr3 {
 // (the presenter's), shader code and what the driver adds to an image. The frames' format makes no difference: every one that is taken has 4
 // bytes a pixel.
 uint64_t BytesFor(const Settings& settings, Size frame, Size guides, bool without_hud, bool dynamic);
+// Native KFD compute FSR 3.1.4 path: reads guides and HUD-less frames directly from guest/KFD VA (no Vulkan backend/FrameInputs/WorkingSize/4K hudless).
+uint64_t KfdBytesFor(const Settings& settings, Size frame, Size guides);
 
 } // namespace Picture::FrameGen::Fsr3

@@ -56,6 +56,11 @@ PICTURE_TEST(GeneratorMemoryOfAStart) {
 	auto small                = ask({Maker::Fsr3}, true); // with the player's settings, not the usual ones
 	small.fsr3.working_height = 1080;
 	CHECK(GeneratorBytes(small) == frame + Fsr3::BytesFor(small.fsr3, {3840, 2160}, kGuides, true, false) && GeneratorBytes(small) != GeneratorBytes(ask({Maker::Fsr3}, true)));
+	auto kfd_small                = small;
+	kfd_small.kfd                 = true;
+	kfd_small.fsr3.working_height = 720;
+	CHECK(GeneratorBytes(kfd_small) == frame + Fsr3::KfdBytesFor(kfd_small.fsr3, {3840, 2160}, kGuides) &&
+	      GeneratorBytes(kfd_small) < GeneratorBytes(ask({Maker::Fsr3}, true)));
 	auto title              = ask({Maker::Mako}, true);
 	title.mako.optical_flow = false;
 	CHECK(GeneratorBytes(title) == frame + Mako::RuntimeBytesFor(title.mako, {3840, 2160}, kGuides, true));

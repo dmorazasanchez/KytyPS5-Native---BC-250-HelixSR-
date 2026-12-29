@@ -78,6 +78,9 @@ struct Emulator {
 		bool (*emit)(const QssrFrame& in, std::vector<uint32_t>& out_ib)       = nullptr;
 	} qssr;
 
+	// ---- Native KFD FSR 3.1.4 frame generation ----
+	bool (*kfd_fg_available)() = nullptr;
+
 	// ---- The frame ledger (KYTY_FRAME_LEDGER, native_gpu/frameLedgerHooks.h) ----
 	void (*call_began)(uint64_t packet)                             = nullptr; // the game's own upscaling begins here
 	void (*output_written)(const uint32_t (&output)[8])             = nullptr; // the output image (its T#) of a PSSR packet

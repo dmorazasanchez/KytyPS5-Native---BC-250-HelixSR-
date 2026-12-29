@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <utility>
@@ -88,7 +89,13 @@ FrameGen::Stage::Plan Guides::PlanFor(const FrameGen::Choice& choice, Size seen)
 	p.generator.program     = choice.maker == Maker::Mako && !local;
 	p.generator.output      = output;
 	p.generator.without_hud = hud;
-	if (choice.maker == Maker::Fsr3) p.generator.fsr3 = Control::ReadFsr3Settings(); // (as the presenter will for the generator)
+	if (choice.maker == Maker::Fsr3) {
+		p.generator.fsr3    = Control::ReadFsr3Settings(); // (as the presenter will for the generator)
+		const char* kfd_env = std::getenv("KYTY_FRAMEGEN_KFD");
+		const bool  kfd_on  = kfd_env == nullptr || kfd_env[0] == '\0' || kfd_env[0] != '0';
+		p.generator.kfd     = kfd_on && p.generator.fsr3.dump.dir.empty() &&
+		                      emulator_.kfd_fg_available != nullptr && emulator_.kfd_fg_available();
+	}
 	if (choice.maker == Maker::Mako && !p.generator.program) p.generator.mako = Control::Mako::ReadRuntimeSettings();
 	if (hud && Hud::WaysFor(title, {.upscaler_draws = choices_.UpscalesAtLastPass(), .hdr = title_.LastPassIsHdr(), .display_copies = true}).hdr) {
 		p.more = Hud::BufferBytes(output); // (HdrHud's copy)
