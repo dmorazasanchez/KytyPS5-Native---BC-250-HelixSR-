@@ -122,10 +122,11 @@ Presenter::Frame* FramePool::Acquire(vk::Extent2D extent, vk::Format format) {
 	frame->last_acquire = ++m_acquisitions;
 	frame->serial       = ++m_serial;
 	// Idle frames of another size or format (the startup's blank frames in the swapchain's format, a mode the
-	// title left) give their image back after ~2 s unused: each is a whole frame of GPU memory, which is RAM here.
+	// title left) give their image back after ~2 s unused — or immediately if Direct Present's VRAM budget is tight.
+	const bool tight_scanout = m_display != nullptr && m_display->Takes(extent, format) && !m_display->HasRoom(extent);
 	std::vector<Presenter::Frame*> stale;
 	for (auto* f: m_free) {
-		if (f->image.image != nullptr && m_acquisitions - f->last_acquire > 120 &&
+		if (f->image.image != nullptr && (tight_scanout || m_acquisitions - f->last_acquire > 120) &&
 		    (f->image.format != format || f->image.extent.width != extent.width || f->image.extent.height != extent.height) &&
 		    m_scheduler.IsFree(f->present_tick)) {
 			stale.push_back(f);

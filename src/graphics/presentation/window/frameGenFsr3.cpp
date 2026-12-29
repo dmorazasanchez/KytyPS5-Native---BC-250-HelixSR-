@@ -12,6 +12,7 @@
 #include "graphics/picture/framegen/fsr3/generatorRules.h"
 #include "graphics/picture/framegen/kfd/engine.h"
 #include "graphics/presentation/window/directPresent.h"
+#include "graphics/presentation/window/frameDisplay.h"
 #include "graphics/presentation/window/frameGenGuides.h"
 #include "graphics/presentation/window/presentGpuTimes.h"
 #include "graphics/presentation/window/scanOutImage.h"
@@ -461,6 +462,15 @@ bool Fsr3Driver::TryKfdGenerate(Frame& real, Between* out) {
 	Kfd::Surface in_surf {};
 	double       in_blit_ms = 0.0;
 	const bool   lent_in    = real.lender != nullptr && real.loan_address != 0 && real.loan_size != 0;
+	if (!lent_in && real.screen != nullptr && real.screen->Failed()) {
+		// Direct Present fell back to the Vulkan FIFO swapchain: synchronous BlitKfdInput Wait(tick) would stall
+		// behind vkAcquireNextImageKHR VSync. Yield cleanly to the async Vulkan FSR 3 queue instead.
+		release_guides();
+		ResetKfd();
+		kfd_failed_ = true;
+		std::fprintf(stderr, "[KFD FG] Direct Present fell back to Vulkan swapchain; yielding to async Vulkan FSR 3\n");
+		return false;
+	}
 	if (lent_in) {
 		auto lent = kfd_surfaces_.UseLent(real.loan_address, frame_size.w, frame_size.h, bgra);
 		if (!lent) {
