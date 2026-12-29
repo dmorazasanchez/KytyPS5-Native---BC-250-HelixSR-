@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -51,6 +52,8 @@ public:
 	// Maps them. Nothing: one was refused, and none is kept. Waits up to 2 s for a former server's images, whose memory would be there twice, and then
 	// goes to other addresses. `keep_output`: OutputFile is wanted. `marks`: Idle will be asked.
 	std::optional<Textures> Import(ImageFiles&& files, const ImageLayout& layout, bool keep_output, bool marks = false);
+	// Tracks an inline native upscaler's GPU resources (QSSR) in a set slot so Drop/Reap calls `on_free` only once the GPU has passed every frame that used them.
+	bool                    TrackInline(uint64_t bytes, std::function<void()> on_free);
 	// The output image, to ask the kernel for the fence of the job that writes it; -1: not kept.
 	[[nodiscard]] int OutputFile() const { return output_.Get(); }
 	bool              Drop(); // of a server that stops: freed now (true), or once the GPU is done with them, also with work that nobody waits for any more
@@ -86,6 +89,7 @@ private:
 	struct Set { // of images, at addresses of its own
 		State                 state = State::Free;
 		std::vector<uint64_t> handles;
+		std::function<void()> on_free;
 		uint64_t              bytes = 0; // of them all
 		double                since = 0; // Left
 	};

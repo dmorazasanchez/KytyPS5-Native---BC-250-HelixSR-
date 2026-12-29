@@ -3,9 +3,12 @@
 // but for LentMemory's two.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "graphics/picture/adapters/capturedFrame.h"
 #include "graphics/picture/adapters/pssr/packetCheck.h"
@@ -46,6 +49,34 @@ struct Emulator {
 	void (*wake_held)()                   = nullptr; // look at the gates again (Upscale::FrameWorker::Hooks, as the next)
 	bool (*graphics_waits_for)(int fence) = nullptr;
 	Memory::LentMemory::Ops lend;
+
+	// ---- Native inline QSSR (native_gpu/nativeQssr.h) ----
+	struct QssrStart {
+		uint32_t max_render_w = 0, max_render_h = 0, output_w = 0, output_h = 0;
+		uint32_t color_format = 71, depth_format = 22, motion_format = 29, output_format = 36, color_space = 0;
+		bool     scratch_color = false, scratch_depth = false, scratch_motion = false, scratch_output = false;
+	};
+	struct QssrStarted {
+		bool                    ok = false, no_room = false;
+		uint64_t                total_bytes = 0;
+		uint32_t                ctx_w = 0, ctx_h = 0;
+		std::array<uint32_t, 8> color_t {}, depth_t {}, motion_t {}, output_t {};
+		std::function<void()>   release;
+	};
+	struct QssrFrame {
+		std::array<uint32_t, 8> color {}, depth {}, motion {}, output {}, exposure {};
+		bool                    has_exposure = false;
+		uint32_t                render_x = 0, render_y = 0, render_w = 0, render_h = 0;
+		float                   jitter[2] {}, mv_scale[2] {1.0f, 1.0f}, mv_offset[2] {};
+		float                   pre_exposure = 1.0f, near_z = 0.1f, far_z = 10000.0f, sharpness = 0.0f;
+		bool                    reset = false, reverse_depth = true, auto_exposure = false, perceptual_srgb = false, compute_ring = false;
+	};
+	struct QssrOps {
+		bool (*available)()                                                    = nullptr;
+		bool (*output_format_ok)(uint32_t format)                              = nullptr;
+		QssrStarted (*start)(const QssrStart& cfg)                             = nullptr;
+		bool (*emit)(const QssrFrame& in, std::vector<uint32_t>& out_ib)       = nullptr;
+	} qssr;
 
 	// ---- The frame ledger (KYTY_FRAME_LEDGER, native_gpu/frameLedgerHooks.h) ----
 	void (*call_began)(uint64_t packet)                             = nullptr; // the game's own upscaling begins here

@@ -21,6 +21,7 @@ struct Boundary {
 	std::vector<uint32_t> before;           // PM4: images copied, or the whole work without a gate
 	std::vector<uint32_t> after;            // PM4: the upscaler's picture copied back, if it has made one; may be empty
 	bool                  skip_dispatch = false; // the game's pass is dropped
+	bool                  upscaled      = false; // the upscaler (gated or inline) produced this frame's picture
 	bool                  reads_later   = false; // the draw that follows reads the upscaler's image itself (TakeComposite)
 	uint64_t              retire_id     = 0;     // not 0: OutputComplete(retire_id) is wanted once the GPU has passed `after`
 	bool                  reads_images  = false; // without a gate, but `before` reads the upscaler's images

@@ -229,9 +229,92 @@ void Frames::InsertUpscaling(const FramePtr& s, const WriterChoice& choice, cons
 		}
 	}
 	out->skip_dispatch = choice.drop_pass;
+	out->upscaled      = true;
 	s->compute_ring    = at.compute_ring;
 	upscaler_.UsesImages(Upscale::ImageWork::Frame, s->id);
 	flight_.Owe(s);
+}
+Emulator::QssrFrame Frames::BuildQssrFrame(const Frame& s, const UpscalerImages& imgs, bool compute_ring) const {
+	Emulator::QssrFrame qf {};
+	auto copy_role = [&](std::array<uint32_t, 8>& dst, unsigned role) {
+		const auto& tex = imgs.image[role].Base40() != 0 ? imgs.image[role] : s.res[role].t;
+		std::memcpy(dst.data(), tex.fields, sizeof(dst));
+	};
+	copy_role(qf.color, kColor);
+	copy_role(qf.depth, kDepth);
+	copy_role(qf.motion, kMotion);
+	copy_role(qf.output, kOutput);
+	if (s.stage == kPssrStage && !s.pssr_raw_exposure.IsNull()) {
+		std::memcpy(qf.exposure.data(), s.pssr_raw_exposure.fields, sizeof(qf.exposure));
+		qf.has_exposure = true;
+	} else if (s.res[kExposure].present && !s.res[kExposure].t.IsNull()) {
+		std::memcpy(qf.exposure.data(), s.res[kExposure].t.fields, sizeof(qf.exposure));
+		qf.has_exposure = true;
+	}
+	Upscale::FrameNumbers n = upscaler_.NumbersOf(s);
+	upscaler_.Sharpen(n);
+	const uint32_t flags = upscaler_.Flags();
+	const bool     rev   = (flags & Upscale::kInverted) != 0;
+	const bool     hdr   = (flags & Upscale::kHdr) != 0;
+	qf.render_w          = n.render.w;
+	qf.render_h          = n.render.h;
+	qf.jitter[0]         = n.jitter[0];
+	qf.jitter[1]         = n.jitter[1];
+	qf.mv_scale[0]       = n.motion_scale[0];
+	qf.mv_scale[1]       = n.motion_scale[1];
+	qf.pre_exposure      = n.pre_exposure;
+	if (s.stage == kPssrStage && s.pssr_range[0] > 0.0f && s.pssr_range[1] > s.pssr_range[0]) {
+		qf.near_z = s.pssr_range[0];
+		qf.far_z  = s.pssr_range[1];
+	} else {
+		qf.near_z = rev ? std::min(n.near_plane, n.far_plane) : n.near_plane;
+		qf.far_z  = rev ? std::max(n.near_plane, n.far_plane) : n.far_plane;
+	}
+	qf.sharpness       = n.sharpen != 0 ? n.sharpness : 0.0f;
+	qf.reset           = n.reset != 0;
+	qf.reverse_depth   = rev;
+	qf.auto_exposure   = (flags & Upscale::kAutoExposure) != 0;
+	qf.perceptual_srgb = !hdr;
+	qf.compute_ring    = compute_ring;
+	return qf;
+}
+void Frames::InsertInline(const FramePtr& s, const WriterChoice& choice, const FrameFit& fit, FrameTables& at, Boundary* out) {
+	const bool packet = s->stage == kPssrStage;
+	if (!packet && s->stage != kLastPassStage && missed_.Taken(s->n.render, s->n.output)) s->n.reset = 1;
+	std::erase(withdrawn_, s->id);
+	if (std::exchange(history_ends_, false) || upscaler_.TakeHistoryBegins()) s->n.reset = 1;
+	idle_.Taken();
+	choices_.OutputIs({s->dims[kOutput][0], s->dims[kOutput][1]});
+
+	out->gate     = 0;
+	out->gate_ref = 0;
+	s->gated      = false;
+	const auto imgs = upscaler_.ImagesForCommands();
+	if (EmitInlinePre(out->before, at, *s, imgs, InputsOf(*s))) {
+		Gpu::WaitForWrites(out->before, at.compute_ring);
+	}
+	const Emulator::QssrFrame qf = BuildQssrFrame(*s, imgs, at.compute_ring);
+	const bool                ok = emulator_.qssr.emit != nullptr && emulator_.qssr.emit(qf, out->before);
+	if (ok) {
+		out->upscaled      = true;
+		out->skip_dispatch = choice.drop_pass;
+		out->reads_images  = s->stage != kLastPassStage;
+		if (s->stage != kLastPassStage && imgs.image[kOutput].Base40() != 0) {
+			Gpu::WaitForWrites(out->before, at.compute_ring);
+			EmitInlinePost(out->before, at, *s, imgs, OutputOf(*s, fit));
+		}
+		upscaler_.UsesImages(Upscale::ImageWork::Frame, s->id);
+		upscaler_.Session().FrameOk();
+		upscaler_.Served(*s, upscaler_.InlineOutput(), 0.0f);
+		if (s->fg_set >= 0) flight_.Owe(s);
+		return;
+	}
+	// Clean fallback: stretch scene into output so the frame is never blank.
+	if (packet || choice.drop_pass) {
+		out->skip_dispatch = choice.drop_pass;
+		EmitPlainScale(out->before, at, at.Take(2), s->res[kColor].t, s->n, s->res[kOutput].t, {s->dims[kOutput][0], s->dims[kOutput][1]});
+	}
+	if (s->fg_set >= 0) flight_.Owe(s);
 }
 void Frames::InsertTestMode(const FramePtr& s, Mode mode, FrameTables& at, Boundary* out) {
 	const TestMode test = mode == Mode::Probe ? TestMode::Probe : mode == Mode::Roundtrip ? TestMode::Roundtrip : TestMode::Passthrough;
@@ -279,7 +362,9 @@ bool Frames::Insert(const FramePtr& s, bool compute_ring, bool reader, Boundary*
 	out->gate_ref = static_cast<uint32_t>(s->id);
 	if (choice.guides) guides_.Emit(*s, at.slot, at.used, compute_ring, out->before);
 	if (choice.writer != Writer::Upscaler) return InsertGuidesOnly(s, out);
-	if (mode == Mode::Hlx) {
+	if (mode == Mode::Hlx && upscaler_.IsInline()) {
+		InsertInline(s, choice, fit, at, out);
+	} else if (mode == Mode::Hlx) {
 		InsertUpscaling(s, choice, fit, at, out);
 	} else {
 		InsertTestMode(s, mode, at, out);
@@ -351,7 +436,8 @@ bool Frames::LastPassCanTake(const Frame& s) {
 }
 // Depth, motion and the mask into the upscaler's images now.
 Composite::Copies Frames::EarlyCopies(const Frame& s, const FrameTables& at, Boundary* out) {
-	const auto copies = title_.Switches().taa.early_guides ? Composite::PossibleCopies(s, upscaler_.Images().region, title_.ExactInputs() != nullptr) : Composite::Copies {};
+	const bool want_mask = title_.ExactInputs() != nullptr && upscaler_.Images().image[kReactive].Base40() != 0;
+	const auto copies = title_.Switches().taa.early_guides ? Composite::PossibleCopies(s, upscaler_.Images().region, want_mask) : Composite::Copies {};
 	if (!copies.guides) return copies;
 	EmitEarlyGuides(out->before, at, s, upscaler_.ImagesForCommands(), InputsOf(s));
 	if (copies.mask) EmitEarlyMask(out->before, at, s, upscaler_.ImagesForCommands());

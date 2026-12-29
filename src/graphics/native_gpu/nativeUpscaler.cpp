@@ -14,6 +14,7 @@
 #include "graphics/native_gpu/frameLedgerHooks.h"
 #include "graphics/native_gpu/frameLedgerStamp.h"
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeQssr.h"
 #include "graphics/native_gpu/nativeShaderPatches.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/picture/adapters/composite/lastPassDraw.h"
@@ -127,6 +128,69 @@ constexpr Emulator kEmulator {
 	            const uint32_t blocks = gem->PromoteGuestRange(va, bytes);
 	            return {blocks, gem->GuestRangeResident(va, bytes)};
             },
+        },
+    .qssr =
+        {
+            .available        = Libs::Graphics::NativeGpu::NativeQssr::Available,
+            .output_format_ok = Libs::Graphics::NativeGpu::NativeQssr::OutputFormatSupported,
+            .start =
+                [](const Emulator::QssrStart& c) -> Emulator::QssrStarted {
+	                Libs::Graphics::NativeGpu::QssrStartConfig cfg {};
+	                cfg.max_render_w   = c.max_render_w;
+	                cfg.max_render_h   = c.max_render_h;
+	                cfg.output_w       = c.output_w;
+	                cfg.output_h       = c.output_h;
+	                cfg.color_format   = c.color_format;
+	                cfg.depth_format   = c.depth_format;
+	                cfg.motion_format  = c.motion_format;
+	                cfg.output_format  = c.output_format;
+	                cfg.color_space    = c.color_space;
+	                cfg.scratch_color  = c.scratch_color;
+	                cfg.scratch_depth  = c.scratch_depth;
+	                cfg.scratch_motion = c.scratch_motion;
+	                cfg.scratch_output = c.scratch_output;
+	                auto r = Libs::Graphics::NativeGpu::NativeQssr::Start(cfg);
+	                return {.ok          = r.ok,
+	                        .no_room     = r.no_room,
+	                        .total_bytes = r.total_bytes,
+	                        .ctx_w       = r.ctx_w,
+	                        .ctx_h       = r.ctx_h,
+	                        .color_t     = r.color_t,
+	                        .depth_t     = r.depth_t,
+	                        .motion_t    = r.motion_t,
+	                        .output_t    = r.output_t,
+	                        .release     = std::move(r.release)};
+                },
+            .emit =
+                [](const Emulator::QssrFrame& f, std::vector<uint32_t>& out_ib) -> bool {
+	                Libs::Graphics::NativeGpu::QssrDispatchInput in {};
+	                in.color           = f.color;
+	                in.depth           = f.depth;
+	                in.motion          = f.motion;
+	                in.output          = f.output;
+	                in.exposure        = f.exposure;
+	                in.has_exposure    = f.has_exposure;
+	                in.render_x        = f.render_x;
+	                in.render_y        = f.render_y;
+	                in.render_w        = f.render_w;
+	                in.render_h        = f.render_h;
+	                in.jitter[0]       = f.jitter[0];
+	                in.jitter[1]       = f.jitter[1];
+	                in.mv_scale[0]     = f.mv_scale[0];
+	                in.mv_scale[1]     = f.mv_scale[1];
+	                in.mv_offset[0]    = f.mv_offset[0];
+	                in.mv_offset[1]    = f.mv_offset[1];
+	                in.pre_exposure    = f.pre_exposure;
+	                in.near_z          = f.near_z;
+	                in.far_z           = f.far_z;
+	                in.sharpness       = f.sharpness;
+	                in.reset           = f.reset;
+	                in.reverse_depth   = f.reverse_depth;
+	                in.auto_exposure   = f.auto_exposure;
+	                in.perceptual_srgb = f.perceptual_srgb;
+	                in.compute_ring    = f.compute_ring;
+	                return Libs::Graphics::NativeGpu::NativeQssr::Emit(in, out_ib);
+                },
         },
     .call_began     = LedgerCallBegan,
     .output_written = [](const uint32_t (&output)[8]) { LedgerOutputWritten(output), StampMade(output); },

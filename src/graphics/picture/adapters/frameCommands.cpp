@@ -193,5 +193,65 @@ void EmitLastPassStandIn(Gpu::Words& out, FrameTables& at, const CapturedFrame& 
 	Gpu::RunIf(out, at.page.TableVa(at.Own(SetId::FailFlags)), work, at.compute_ring);
 }
 
+bool EmitInlinePre(Gpu::Words& out, FrameTables& at, const CapturedFrame& s, const UpscalerImages& to, const InputPlan& plan) {
+	bool any = false;
+	for (unsigned i: {kColor, kDepth, kMotion}) {
+		if (!s.res[i].present || to.image[i].Base40() == 0 || s.res[i].t.Base40() == to.image[i].Base40()) continue;
+		const TableRef table = at.Take();
+		const auto&    plane = to.plane[i];
+		if (i == kMotion) {
+			Motion(out, at, s, to, plan, table, SetId::Mv, Extent(s, i));
+			any = true;
+			continue;
+		}
+		ProgramId program = Gpu::CopyFor(plane.format);
+		if (i == kColor && s.pssr_pack != 0 && program == ProgramId::Copy4) {
+			EmitPackedColour(out, at, s, to);
+			any = true;
+			continue;
+		}
+		if (i == kColor) program = ColourProgram(plan.filter, program);
+		if (i == kDepth && plan.view_depth) program = ProgramId::Copy1Rz;
+		Copy(out, at, program, table, s.res[i].t, to.image[i], plane.pitch, Extent(s, i));
+		any = true;
+	}
+	return any;
+}
+
+void EmitInlinePost(Gpu::Words& out, FrameTables& at, const CapturedFrame& s, const UpscalerImages& from, OutputWay way) {
+	const auto&     plane   = from.plane[kOutput];
+	const auto&     picture = from.image[kOutput];
+	const auto&     output  = s.res[kOutput].t;
+	const Size      size    = Extent(s, kOutput);
+	const bool      stretch = way == OutputWay::Stretch || way == OutputWay::StretchTimesExposure;
+	const bool      exposed = way == OutputWay::TimesExposure || way == OutputWay::StretchTimesExposure;
+	const TableRef  table   = at.Take(stretch || exposed ? 2 : 1);
+	const Stretched whole {picture, {plane.w, plane.h}, {}};
+	switch (way) {
+		case OutputWay::Copy: Copy(out, at, ProgramId::Copy4A0, table, picture, output, plane.pitch, size); break;
+		case OutputWay::Stretch: Scale(out, at, table, whole, output, size, plane.pitch); break;
+		case OutputWay::StretchTimesExposure:
+			ScaleExposed(out, at, table, whole, output, size, plane.pitch, s.n.output_scale);
+			break;
+		case OutputWay::TimesExposure:
+			at.page.Table(table)[16] = std::bit_cast<uint32_t>(s.n.output_scale);
+			Copy(out, at, ProgramId::Copy4Scale, table, picture, output, plane.pitch, size);
+			break;
+		case OutputWay::Expand: {
+			const TableRef own = at.Own(SetId::PssrTm);
+			Gpu::WriteImages(at.page.Table(own), {&picture, &output, &s.pssr_exposure});
+			Run(out, at, ProgramId::PssrTmUnpackA0, own, plane.pitch, size);
+			break;
+		}
+	}
+	if (s.raster_history.present) {
+		if (stretch) {
+			ScaleExposed(out, at, at.Own(SetId::HistoryScale), whole, s.raster_history.t, size, plane.pitch, 1.0f);
+		} else {
+			Copy(out, at, ProgramId::Copy4A1, at.Take(), picture, s.raster_history.t, plane.pitch, size);
+		}
+	}
+}
+
 } // namespace Picture::Adapters
 #endif

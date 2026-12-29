@@ -1928,7 +1928,7 @@ void RuntimeLinker::UnloadProgram(Program* program) {
 }
 
 RuntimeLinker::RuntimeLinker(): m_symbols(std::make_unique<SymbolDatabase>()) {
-	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	// EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 }
 
 RuntimeLinker::~RuntimeLinker() {

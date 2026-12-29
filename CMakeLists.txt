@@ -898,6 +898,7 @@ add_kyty_full_emulator_test(host_gpu_tests "${KYTY_TESTS_DIR}/HostGpuTests.cpp")
 add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
 # libs/agc.cpp's builders against words a PS5 wrote, and the queue numbers of the submit calls.
 add_kyty_full_emulator_test(agc_builders_tests "${KYTY_TESTS_DIR}/AgcBuildersTests.cpp")
+add_kyty_full_emulator_test(native_qssr_bench "${KYTY_TESTS_DIR}/NativeQssrBench.cpp")
 
 add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp" OWN_OBJECTS)
 add_library(kyty_test_gtest STATIC EXCLUDE_FROM_ALL

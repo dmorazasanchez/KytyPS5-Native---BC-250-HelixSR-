@@ -57,6 +57,7 @@ struct CapturedFrame {
 	uint32_t                   pssr_flags = 0;   // the flags an upscaler for it is made with (Pssr::UpscalerFlags)
 	uint32_t                   pssr_pack  = 0;   // what the copy of its colours does besides copying (Pssr::PackMode)
 	Gpu::Texture               pssr_exposure {}; // its exposure image, where that copy compresses
+	Gpu::Texture               pssr_raw_exposure {}; // its exposure image whenever present, for native QSSR
 
 	std::array<Resource, kResCount> res {};
 	std::array<std::array<uint32_t, 2>, kResCount> dims {}; // the part of each image that this frame uses

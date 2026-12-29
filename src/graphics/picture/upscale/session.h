@@ -120,6 +120,8 @@ public:
 	// Starts the server, sends it the layout, maps its images and lets it make a trial over them. Nothing: that failed; the log says why, and nothing is
 	// left of it.
 	std::optional<SharedImages::Textures> Connect(const StartPlan& plan);
+	// Tracks an inline native upscaler (QSSR) in this session without a socket server or imported DMA-BUFs.
+	bool                                  ConnectInline(uint64_t bytes, std::function<void()> on_free);
 	void                                  RefuseForMemory(); // there is too little memory for it
 
 	// ---- The frame worker ----

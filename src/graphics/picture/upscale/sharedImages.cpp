@@ -72,9 +72,23 @@ std::optional<SharedImages::Textures> SharedImages::Import(ImageFiles&& files, c
 	return out; // (the other files are closed: the mapping holds the memory)
 }
 
+bool SharedImages::TrackInline(uint64_t bytes, std::function<void()> on_free) {
+	const auto place = TakePlace();
+	if (!place) return false;
+	marks_.store(true);
+	std::lock_guard lock(sets_mutex_);
+	Set&            set = sets_[*place];
+	set.handles.clear();
+	set.on_free = std::move(on_free);
+	set.bytes   = bytes;
+	return true;
+}
+
 // Its handles are this thread's while its state is Freeing.
 void SharedImages::Free(Set& set) {
-	ops_.free(set.handles);
+	if (!set.handles.empty()) ops_.free(set.handles);
+	auto release = std::move(set.on_free);
+	if (release) release();
 	std::lock_guard lock(sets_mutex_);
 	set = {};
 }

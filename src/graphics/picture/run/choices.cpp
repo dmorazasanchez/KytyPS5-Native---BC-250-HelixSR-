@@ -80,6 +80,10 @@ bool Choices::Offered() {
 	return title_.Running() == Title::Code::Profiled;
 }
 bool Choices::LibraryMissing(UpscalerKind upscaler) const {
+	if (Upscale::Of(upscaler).server == Upscale::Server::Inline) {
+		return library_missing_[static_cast<size_t>(upscaler)].Get(
+		    [&] { return emulator_.qssr.available == nullptr || !emulator_.qssr.available(); });
+	}
 	return library_missing_[static_cast<size_t>(upscaler)].Get([&] { return Upscale::LibraryMissing(title_.Switches().helper.paths, upscaler); });
 }
 

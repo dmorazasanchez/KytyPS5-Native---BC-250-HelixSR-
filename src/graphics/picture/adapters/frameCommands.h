@@ -85,4 +85,9 @@ void EmitLastPassStandIn(Gpu::Words& out, FrameTables& at, const CapturedFrame& 
 void EmitPlainScale(Gpu::Words& out, const FrameTables& at, Gpu::TableRef table, const Gpu::Texture& scene, const Upscale::FrameNumbers& n, const Gpu::Texture& output,
                     Size size);
 
+// Inline native upscaler (QSSR): converts only the input roles that have a scratch target in `to.image` (zero-copy roles are skipped). True if any dispatch ran.
+bool EmitInlinePre(Gpu::Words& out, FrameTables& at, const CapturedFrame& s, const UpscalerImages& to, const InputPlan& plan);
+// Inline native upscaler (QSSR): unconditionally copies/scales/exposes `from.image[kOutput]` into the game's output (and raster history if present).
+void EmitInlinePost(Gpu::Words& out, FrameTables& at, const CapturedFrame& s, const UpscalerImages& from, OutputWay way);
+
 } // namespace Picture::Adapters

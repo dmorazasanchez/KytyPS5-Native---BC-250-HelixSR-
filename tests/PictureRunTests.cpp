@@ -77,6 +77,15 @@ std::atomic<int>      g_sharpen {-1};
 std::atomic<bool>     g_filter_sharpens {false}; // the filter after the picture, and not the upscaler
 std::atomic<const char*> g_title {"PPSA38500"};
 std::atomic<bool>     g_pssr {false}; // the loader has opened the game's PSSR
+struct FakeQssr {
+	std::atomic<bool>     available {false};
+	std::atomic<int>      starts {0};
+	std::atomic<int>      emits {0};
+	std::atomic<int>      released {0};
+	std::mutex            mu;
+	Run::Emulator::QssrStart last_start {};
+	Run::Emulator::QssrFrame last_frame {};
+} g_qssr;
 std::atomic<Run::GameRun*> g_shares {nullptr}; // what the frame generation of this one holds is missing in the system
 thread_local int      t_looks = 0;    // how often this thread has read what memory there is
 std::atomic<int>      g_looks {0};    // how often anybody has read what memory there is
@@ -139,6 +148,36 @@ constexpr Run::Emulator kEmulator {
     .graphics_waits_for  = [](int) { return false; },
     .lend                = {.give = [](uint64_t, uint64_t) { g_own_there = false; return uint64_t {224} << 20u; }, // (14 of its blocks: PPSA26344's 253 MiB)
                             .take = [](uint64_t, uint64_t) { g_own_there = true; return Memory::LentMemory::Ops::Taken {1, true}; }},
+    .qssr                = {.available = [] { return g_qssr.available.load(); },
+                            .output_format_ok = [](uint32_t fmt) { return fmt == 30u || fmt == 36u || fmt == 50u || fmt == 56u || fmt == 65u || fmt == 71u; },
+                            .start = [](const Run::Emulator::QssrStart& cfg) {
+                                {
+                                    std::lock_guard lock(g_qssr.mu);
+                                    g_qssr.last_start = cfg;
+                                }
+                                g_qssr.starts++;
+                                Run::Emulator::QssrStarted s {};
+                                s.ok          = true;
+                                s.total_bytes = uint64_t {164} << 20u;
+                                s.ctx_w       = (cfg.output_w + 7u) & ~7u;
+                                s.ctx_h       = (cfg.output_h + 7u) & ~7u;
+                                auto cp = [](std::array<uint32_t, 8>& dst, const Gpu::Texture& t) { std::memcpy(dst.data(), t.fields, sizeof(t.fields)); };
+                                if (cfg.scratch_color) cp(s.color_t, Gpu::LinearTexture(0x6100000000ull, cfg.max_render_w, cfg.max_render_h, cfg.color_format));
+                                if (cfg.scratch_depth) cp(s.depth_t, Gpu::LinearTexture(0x6200000000ull, cfg.max_render_w, cfg.max_render_h, cfg.depth_format));
+                                if (cfg.scratch_motion) cp(s.motion_t, Gpu::LinearTexture(0x6300000000ull, cfg.max_render_w, cfg.max_render_h, cfg.motion_format));
+                                if (cfg.scratch_output) cp(s.output_t, Gpu::LinearTexture(0x6400000000ull, s.ctx_w, s.ctx_h, cfg.output_format));
+                                s.release = [] { g_qssr.released++; };
+                                return s;
+                            },
+                            .emit = [](const Run::Emulator::QssrFrame& in, std::vector<uint32_t>& out_ib) {
+                                {
+                                    std::lock_guard lock(g_qssr.mu);
+                                    g_qssr.last_frame = in;
+                                }
+                                g_qssr.emits++;
+                                out_ib.push_back(0xc0001000u); // valid 1-dword Type-3 NOP marker representing inline QSSR PM4
+                                return true;
+                            }},
     .call_began          = [](uint64_t) {},
     .output_written      = [](const uint32_t (&)[8]) {},
     .picture_made        = [](const Adapters::CapturedFrame&) {},
@@ -171,6 +210,8 @@ Run::GameRun& NewRun(const Env& more, const char* title = "PPSA38500", bool load
 	g_own_takes = 0;
 	g_own_there = true;
 	g_shares    = nullptr;
+	g_qssr.available = false;
+	g_qssr.starts = g_qssr.emits = g_qssr.released = 0;
 	Control::ClearFallback("upscaler");
 	g_sharpen = -1;
 	MemoryIs(kPlenty);
@@ -2046,4 +2087,105 @@ PICTURE_TEST(RunAllThreads) {
 	});
 	for (auto& t: threads) t.join();
 	CHECK(run.choices.Now().despeckle >= 0);
+}
+
+// Native inline QSSR on the PSSR route: zero scratch textures on GTA VI's 4K R11G11B10F target, zero CPU-GPU gate, unswapped near/far,
+// raw exposure forwarded, and GPU-proven deferred release via SharedImages::TrackInline.
+PICTURE_TEST(RunQssrInlinePssrLifecycle) {
+	g_pssr = true;
+	auto& no_prx = NewRun({{"KYTY_NATIVE_PSSR", "hlx-hdr"}, {"KYTY_UPSCALER", "game"}});
+	CHECK(!no_prx.changes.Available(UpscalerKind::Qssr));
+	no_prx.changes.Apply({.upscaler = UpscalerKind::Qssr});
+	CHECK(no_prx.changes.Refused() && no_prx.changes.Refused()->why == Control::kNotInTheFiles);
+
+	auto& run = NewRun({{"KYTY_NATIVE_PSSR", "hlx-hdr"}, {"KYTY_UPSCALER", "qssr"}}, "PPSA38500", false);
+	g_qssr.available = true;
+	run.choices.Load();
+	run.frames.Prepare();
+	run.frames.StartWorker();
+	CHECK(run.changes.Available(UpscalerKind::Qssr) && run.choices.Now().upscaler == UpscalerKind::Qssr);
+	auto& session = run.upscaler.Session();
+
+	namespace P = Libs::Graphics::Pssr;
+	auto send_packet = [&](uint64_t seq, bool mark_gpu_done, Run::Boundary* out_b) {
+		P::Request   r {};
+		P::Extension e {};
+		const auto   image = [](uint32_t (&to)[8], uint64_t at, uint32_t w, uint32_t h, uint32_t format) {
+			const auto t = Gpu::LinearTexture(at, w, h, format);
+			std::memcpy(to, t.fields, sizeof(to));
+		};
+		image(r.output, 0x5000000000ull, 3840, 2160, 36 /* R11G11B10F */);
+		image(r.input, 0x4000000000ull, 2560, 1440, Gpu::kRgba16f);
+		image(r.depth, 0x4100000000ull, 2560, 1440, Gpu::kR32f);
+		image(r.motion, 0x4200000000ull, 2560, 1440, Gpu::kRg16f);
+		image(r.exposure, 0x4300000000ull, 1, 1, Gpu::kR32f);
+		r.width           = 1920;
+		r.height          = 1080;
+		r.context         = 42;
+		r.motion_scale[0] = r.motion_scale[1] = r.pre_exposure = 1.0f;
+		r.flags = e.title_flags = P::kReverseDepth;
+		e.magic              = P::ExtensionMagic;
+		e.dwords             = P::ExtensionDwords;
+		e.source             = static_cast<uint32_t>(P::Source::Mfsr2);
+		e.present            = P::kHasColorSpace | P::kHasDepthRange;
+		e.depth_range[0]     = 0.125f;
+		e.depth_range[1]     = 1024.0f;
+		e.context_width      = 3840;
+		e.context_height     = 2160;
+		e.context_generation = 1;
+		e.dispatch_id        = static_cast<uint32_t>(200 + seq);
+		uint32_t body[P::PacketBodyV2];
+		std::memcpy(body, &r, sizeof(r));
+		std::memcpy(body + P::RequestDwords, &e, sizeof(e));
+		Run::Boundary                 local {};
+		Run::Boundary&                out = out_b ? *out_b : local;
+		std::shared_ptr<Run::Written> written;
+		CHECK(run.frames.TakePacket(0xa000 + seq, body, static_cast<uint32_t>(std::size(body)), {}, &out, Run::WrittenNow(&written)));
+		if (mark_gpu_done) {
+			if (out.id != 0) run.frames.InputsPassed(out.id, true);
+			PassesTheImages(run, out);
+			if (out.retire_id != 0) run.frames.OutputPassed(out.retire_id, true);
+		}
+		run.guides.Stage().FlipPassed();
+	};
+
+	uint64_t seq = 0;
+	CHECK(Soon([&] {
+		send_packet(++seq, true, nullptr);
+		return session.Running();
+	}));
+	CHECK(session.Now().kind == UpscalerKind::Qssr && run.upscaler.IsInline() && g_qssr.starts.load() == 1);
+	{
+		std::lock_guard lock(g_qssr.mu);
+		CHECK(g_qssr.last_start.output_w == 3840 && g_qssr.last_start.output_h == 2160 && g_qssr.last_start.output_format == 36);
+		CHECK(!g_qssr.last_start.scratch_color && !g_qssr.last_start.scratch_depth && !g_qssr.last_start.scratch_motion && !g_qssr.last_start.scratch_output);
+	}
+
+	// Send one inline QSSR frame WITHOUT marking GPU EOP done yet, to verify GPU-proven deferred release.
+	Run::Boundary in_flight {};
+	send_packet(++seq, false, &in_flight);
+	CHECK(in_flight.upscaled && in_flight.gate == 0 && in_flight.reads_images && !in_flight.before.empty() && g_qssr.emits.load() >= 1);
+	{
+		std::lock_guard lock(g_qssr.mu);
+		CHECK(g_qssr.last_frame.render_w == 1920 && g_qssr.last_frame.render_h == 1080);
+		CHECK(g_qssr.last_frame.near_z == 0.125f && g_qssr.last_frame.far_z == 1024.0f && g_qssr.last_frame.reverse_depth);
+		CHECK(g_qssr.last_frame.has_exposure);
+	}
+
+	// AskStop must NOT invoke release() while in_flight is still owed / GPU hasn't marked Frame work done!
+	run.upscaler.AskStop();
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	CHECK(g_qssr.released.load() == 0);
+
+	// Complete the owed frame's OutputPassed (still holding back GPU Frame EOP mark -> SharedImages holds release).
+	if (in_flight.retire_id != 0) run.frames.OutputPassed(in_flight.retire_id, true);
+	CHECK(Soon([&] { return session.Off(); }));
+	CHECK(g_qssr.released.load() == 0);
+
+	// Now GPU EOP finishes the in-flight frame -> FrameWorker's Reap() frees the QSSR session safely!
+	GpuMarks(run, Upscale::ImageWork::Frame, in_flight.id);
+	CHECK(Soon([&] { return g_qssr.released.load() == 1; }));
+
+	g_pssr           = false;
+	g_qssr.available = false;
 }

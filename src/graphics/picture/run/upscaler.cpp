@@ -261,6 +261,67 @@ Upscale::FrameNumbers Upscaler::TrialOf(CapturedFrame s) const {
 	(void)Upscale::UsableNumbers().Mend(n);
 	return n;
 }
+bool Upscaler::SetUpInline(const CapturedFrame& s, const Upscale::LayoutFacts& facts, const Upscale::ImageLayout& layout) {
+	if (emulator_.qssr.start == nullptr) return false;
+	(void)CreateFlags(facts.packet ? s.pssr_flags : 0u);
+	const auto&    color_p      = layout.At(Upscale::Role::Colour);
+	const auto&    depth_p      = layout.At(Upscale::Role::Depth);
+	const auto&    motion_p     = layout.At(Upscale::Role::Motion);
+	const auto&    out_p        = layout.At(Upscale::Role::Output);
+	const auto&    P            = title_.Profile();
+	const bool     taa_route    = !facts.packet;
+	const bool     last         = taa_route && choices_.UpscalesAtLastPass();
+	const bool     exposed      = taa_route && P.taa && (P.taa->IsDraw() || P.taa->numbers.output_scale.Valid() || title_.AppliesExposure());
+	const uint32_t game_out_fmt = s.res[kOutput].present ? Gpu::FormatOf(s.res[kOutput].t) : out_p.format;
+	const bool     out_fmt_ok   = emulator_.qssr.output_format_ok != nullptr && emulator_.qssr.output_format_ok(game_out_fmt);
+	const bool     out_align_ok = (out_p.w & 7u) == 0 && (out_p.h & 7u) == 0;
+	const bool     need_stretch = out_p.w != s.n.output.w || out_p.h != s.n.output.h;
+	const auto     needs_copy   = [](const Adapters::Resource& b) {
+        if (!b.present) return false;
+        const auto&    f      = b.t.fields;
+        const uint32_t last_m = (f[3] >> 16u) & 0xfu;
+        const uint32_t base_s = (f[4] >> 16u) & 0x1fffu;
+        const uint32_t depth  = f[4] & 0x1fffu;
+        return b.t.BaseLevel() != 0 || last_m != 0 || base_s != 0 || depth != 0;
+	};
+
+	Emulator::QssrStart cfg {};
+	cfg.max_render_w   = color_p.w;
+	cfg.max_render_h   = color_p.h;
+	cfg.output_w       = out_p.w;
+	cfg.output_h       = out_p.h;
+	cfg.color_format   = color_p.format;
+	cfg.depth_format   = depth_p.format;
+	cfg.motion_format  = motion_p.format;
+	cfg.scratch_color  = needs_copy(s.res[kColor]) || last || s.pssr_pack != 0 || (taa_route && P.LastPassHasTable() && choices_.Now().despeckle != 0);
+	cfg.scratch_depth  = needs_copy(s.res[kDepth]) || last || (taa_route && P.ViewDepth());
+	cfg.scratch_motion = needs_copy(s.res[kMotion]) || last || (taa_route && (P.RebuildsMotion() || P.TaaIsDraw()));
+	cfg.scratch_output = needs_copy(s.res[kOutput]) || last || exposed || need_stretch || !out_fmt_ok || !out_align_ok ||
+	                     (s.pssr_pack & Adapters::Pssr::kPackTonemap) != 0 || (taa_route && s.raster_history.present);
+	cfg.output_format  = cfg.scratch_output ? out_p.format : game_out_fmt;
+
+	auto started = emulator_.qssr.start(cfg);
+	if (!started.ok) {
+		if (started.no_room) session_.RefuseForMemory();
+		LogJson("{\"event\":\"error\",\"what\":\"qssr start\",\"no_room\":%d}", started.no_room ? 1 : 0);
+		return false;
+	}
+	layout_.image = {};
+	auto copy_t = [](Gpu::Texture& dst, const std::array<uint32_t, 8>& src) { std::memcpy(dst.fields, src.data(), sizeof(dst.fields)); };
+	copy_t(layout_.image[kColor], started.color_t);
+	copy_t(layout_.image[kDepth], started.depth_t);
+	copy_t(layout_.image[kMotion], started.motion_t);
+	copy_t(layout_.image[kOutput], started.output_t);
+	inline_output_w_.store(started.ctx_w);
+	inline_output_h_.store(started.ctx_h);
+	if (!session_.ConnectInline(started.total_bytes, std::move(started.release))) {
+		if (started.release) started.release();
+		return false;
+	}
+	BeginHistory();
+	return true;
+}
+
 // Once there is room: the shared images laid out for this frame's kind, and the server that makes them.
 bool Upscaler::SetUp(const CapturedFrame& s) {
 	if (!page_.Open()) return false;
@@ -278,6 +339,8 @@ bool Upscaler::SetUp(const CapturedFrame& s) {
 	uint64_t   bytes = layout.bytes;
 	if (mode == Control::Mode::Off) {
 		bytes = 0; // (the choice went back to the title's own upscaler during the start: a stop follows)
+	} else if (mode == Control::Mode::Hlx && Upscale::Of(session_.Now().kind).server == Upscale::Server::Inline) {
+		if (!SetUpInline(s, facts, layout)) return false;
 	} else if (mode == Control::Mode::Hlx) {
 		const auto images = bytes == 0 ? std::nullopt
 		                               : session_.Connect({.layout       = layout,
@@ -314,6 +377,8 @@ bool Upscaler::SetUpStaging(uint64_t bytes) { // (a diagnostic mode, or dumps. O
 void Upscaler::ImagesGone() {
 	layout_.image            = {};
 	layout_.output_as_target = false;
+	inline_output_w_         = 0;
+	inline_output_h_         = 0;
 	made_lines_              = 0;
 }
 

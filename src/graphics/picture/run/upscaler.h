@@ -77,6 +77,8 @@ public:
 	// uses them, which the frame worker takes before it lets them go.
 	[[nodiscard]] const Layout&             Images() const { return session_.ImagesThere() ? layout_ : kNoLayout; }
 	[[nodiscard]] Adapters::UpscalerImages  ImagesForCommands() const { return {Images().region, Images().image}; }
+	[[nodiscard]] bool                      IsInline() const { return Upscale::Of(session_.Now().kind).server == Upscale::Server::Inline; }
+	[[nodiscard]] Size                      InlineOutput() const { return {inline_output_w_.load(), inline_output_h_.load()}; }
 	[[nodiscard]] uint32_t                  Flags() const { return flags_.load(std::memory_order_acquire); } // the network's creation flags; 0: none ran yet
 	[[nodiscard]] Adapters::Composite::LastPass LastPass() const { return last_pass_.load(); } // the colours are this one's; None: none ran yet
 	// The output of the game's PSSR context. Its own output image is smaller with an "Upscale to" below 4K, so packets are compared with this.
@@ -146,6 +148,7 @@ private:
 	void                               BroughtBack(long mib, bool short_of_memory);
 	[[nodiscard]] bool                 GameMemoryFits() const;
 	bool                               SetUp(const Adapters::CapturedFrame& s);
+	bool                               SetUpInline(const Adapters::CapturedFrame& s, const Upscale::LayoutFacts& facts, const Upscale::ImageLayout& layout);
 	[[nodiscard]] Upscale::FrameNumbers TrialOf(Adapters::CapturedFrame s) const;
 	bool                               SetUpStaging(uint64_t bytes);
 
@@ -162,6 +165,7 @@ private:
 
 	std::atomic<Adapters::Composite::LastPass> last_pass_ {Adapters::Composite::LastPass::None};
 	std::atomic<uint32_t>                      packet_output_w_ {0}, packet_output_h_ {0};
+	std::atomic<uint32_t>                      inline_output_w_ {0}, inline_output_h_ {0};
 	std::atomic<uint32_t>                      flags_ {0};
 	Gpu::OwnedBuffer                           staging_;
 	Layout                                     layout_;

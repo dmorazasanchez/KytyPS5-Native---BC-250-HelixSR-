@@ -166,6 +166,8 @@ private:
 	[[nodiscard]] Adapters::InputPlan  InputsOf(const Frame& s) const;
 	[[nodiscard]] Adapters::OutputWay  OutputOf(const Frame& s, const Adapters::FrameFit& fit) const;
 	void                               InsertUpscaling(const FramePtr& s, const Adapters::WriterChoice& choice, const Adapters::FrameFit& fit, Adapters::FrameTables& at, Boundary* out);
+	Emulator::QssrFrame                BuildQssrFrame(const Frame& s, const Adapters::UpscalerImages& imgs, bool compute_ring) const;
+	void                               InsertInline(const FramePtr& s, const Adapters::WriterChoice& choice, const Adapters::FrameFit& fit, Adapters::FrameTables& at, Boundary* out);
 	void                               InsertTestMode(const FramePtr& s, Control::Mode mode, Adapters::FrameTables& at, Boundary* out);
 	bool                               Insert(const FramePtr& s, bool compute_ring, bool reader, Boundary* out);
 	void                               Queue(FramePtr s);

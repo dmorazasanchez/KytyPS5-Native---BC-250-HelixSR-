@@ -7362,6 +7362,13 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			}
 		}
 		restore_touched_sh();
+		if (upscaler.upscaled && upscaler.gate == 0) {
+			// Inline native QSSR (libScePsmlMfsr2b) additionally writes COMPUTE_PGM_RSRC3/ctrl (0x22a) and USER_DATA_6..8 (0x246..0x248).
+			for (const uint32_t off: {0x22Au, 0x246u, 0x247u, 0x248u}) {
+				const uint32_t* v = sh.Find(off);
+				EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+			}
+		}
 	};
 #endif
 	// SetDisplayCopies: the pass that fills the plain copy of the video-out buffer a flip shows: the buffer (by its

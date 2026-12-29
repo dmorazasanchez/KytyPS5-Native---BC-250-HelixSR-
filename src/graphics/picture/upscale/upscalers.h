@@ -15,6 +15,7 @@ namespace Picture::Upscale {
 enum class Kind : uint8_t {
 	Game,    // none of Kyty's: the game's own
 	Fsr3,    // FidelityFX FSR 3.1
+	Qssr,    // Sony QSSR (libScePsmlMfsr2b.prx, native BC-250 compute)
 	Hlx,     // HLX FSR 4
 	HlxFull, // the same with its larger network
 	HlxDlss, // HLX DLSS
@@ -24,6 +25,7 @@ enum class Kind : uint8_t {
 enum class Server : uint8_t {
 	None,
 	Here,   // a thread of this process (fsr31/host.h)
+	Inline, // native GPU compute inserted directly into the game's commands (nativeQssr)
 	Helper, // a program of its own (helperProcess.h)
 };
 // Where the library of one in the helper comes from, which says what it means when it is not there.
@@ -54,6 +56,7 @@ struct Description {
 inline constexpr Description kUpscalers[] = {
     {.kind = Kind::Game, .key = "game"},
     {.kind = Kind::Fsr3, .key = "fsr3", .server = Server::Here, .backend = Wire::kBackendFsr3},
+    {.kind = Kind::Qssr, .key = "qssr", .server = Server::Inline, .comes = Library::InSomeReleases},
     {.kind         = Kind::Hlx,
      .key          = "hlx_fsr4",
      .server       = Server::Helper,

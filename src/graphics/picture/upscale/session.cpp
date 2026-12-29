@@ -136,6 +136,17 @@ std::optional<SharedImages::Textures> Session::Connect(const StartPlan& plan) {
 	return images;
 }
 
+bool Session::ConnectInline(uint64_t bytes, std::function<void()> on_free) {
+	if (!parts_.images.TrackInline(bytes, std::move(on_free))) return false;
+	{
+		std::lock_guard lock(mutex_);
+		runs_ = {Wire::kRunsUnknown, ""};
+	}
+	NoteUse();
+	LogJson("{\"event\":\"qssr_connected\",\"bytes\":%llu}", static_cast<unsigned long long>(bytes));
+	return true;
+}
+
 std::optional<SharedImages::Textures> Session::TryConnect(const StartPlan& plan, Attempt& a) {
 	OwnedFd socket = Reach(a);
 	a.reached      = socket || a.end.known;
@@ -319,9 +330,10 @@ void Session::EndServer() {
 }
 
 void Session::Stop(bool keep_images) {
-	const auto before = Memory::ReadSystemMemory(false);
-	const bool first  = std::exchange(server_gone_, false);
-	bool       whole  = first || (link_ != nullptr && ServedInARow() != 0); // (else its server has gone already, or was not whole)
+	const auto before    = Memory::ReadSystemMemory(false);
+	const bool first     = std::exchange(server_gone_, false);
+	const bool inline_up = Of(Now().kind).server == Server::Inline;
+	bool       whole     = first || ((link_ != nullptr || inline_up) && ServedInARow() != 0); // (else its server has gone already, or was not whole)
 	link_.reset(); // (the server ends on it)
 	built_for_.store(0);
 	if (keep_images) {

@@ -86,6 +86,8 @@ extern GameRun& g_run; // (nativeUpscaler.cpp)
 } // namespace Picture::Run
 namespace NU = NativeUpscaler;
 
+#include "graphics/native_gpu/nativeQssr.h"
+
 namespace Golden {
 
 [[noreturn]] inline void Die(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -227,6 +229,15 @@ bool NativePatchedShaderHash(uint64_t address, uint64_t* hash) { // every shader
 	*hash = it->second;
 	return true;
 }
+namespace NativeQssr {
+std::string PrxPath() { return {}; }
+bool        Available() { return false; }
+bool        OutputFormatSupported(uint32_t fmt) {
+	return fmt == 30u || fmt == 36u || fmt == 50u || fmt == 56u || fmt == 65u || fmt == 71u;
+}
+QssrStarted Start(const QssrStartConfig&) { return {}; }
+bool        Emit(const QssrDispatchInput&, std::vector<uint32_t>&) { return false; }
+} // namespace NativeQssr
 } // namespace Libs::Graphics::NativeGpu
 namespace Libs::Graphics::PostFx {
 int SharpenStep() {
