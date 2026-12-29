@@ -54,7 +54,7 @@ class MainCoreEnvTest(unittest.TestCase):
 
     def test_gta_route_in_the_cores_names(self):
         profile = self.root / "PPSA01547-01.003.001-c6ffaa504ac5.tested.json"
-        profile.write_text((BETA / "title-profiles/PPSA01547-01.003.001-c6ffaa504ac5.json").read_text())
+        profile.write_text((HERE / "taa-core/title-profiles/PPSA01547-01.003.001-c6ffaa504ac5.json").read_text())
         got = self.run_step(GTA | {"KYTY_UPSCALER_PROFILE": str(profile)})
         self.assertEqual((got["KYTY_PSSR_BASE"], got["KYTY_NATIVE_PSSR"], got["KYTY_LIVE_RENDER_SCALE"]), ("1", "hlx-hdr", "menu"))
         self.assertEqual(got["KYTY_FRAMEGEN_WORKING_HEIGHT"], "1440")
@@ -100,7 +100,7 @@ class MainCoreEnvTest(unittest.TestCase):
 
     def test_render_plan_is_for_helixsr(self):
         profile = self.root / "PPSA01547-01.003.001-c6ffaa504ac5.tested.json"
-        profile.write_text((BETA / "title-profiles/PPSA01547-01.003.001-c6ffaa504ac5.json").read_text())
+        profile.write_text((HERE / "taa-core/title-profiles/PPSA01547-01.003.001-c6ffaa504ac5.json").read_text())
         got = self.run_step(GTA | {"KYTY_UPSCALER": "game", "KYTY_UPSCALER_PROFILE": str(profile)}, pssr=False)
         self.assertNotIn("KYTY_RENDER_PRESET_PATCH", got)
 

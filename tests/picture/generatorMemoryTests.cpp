@@ -3,6 +3,7 @@
 #include "graphics/picture/framegen/fsr3/memoryNeed.h"
 #include "graphics/picture/framegen/guideLayout.h"
 #include "graphics/picture/framegen/mako/memoryNeed.h"
+#include "graphics/picture/framegen/native/memoryNeed.h"
 #include "graphics/picture/framegen/memoryNeed.h"
 #include "picture/check.h"
 
@@ -50,6 +51,8 @@ PICTURE_TEST(GeneratorMemoryOfAStart) {
 	CHECK(GeneratorBytes(ask({Maker::Fsr3}, true)) == frame + Fsr3::BytesFor({}, {3840, 2160}, kGuides, true, false));
 	CHECK(GeneratorBytes(ask({Maker::Fsr3, true}, false)) == 2 * frame + Fsr3::BytesFor({}, {3840, 2160}, kGuides, false, true));
 	CHECK(GeneratorBytes(ask({Maker::Mako}, false, true)) == frame + Mako::ProgramBytesFor({3840, 2160}));
+	CHECK(GeneratorBytes(ask({Maker::NativeMotion}, true)) == frame + NativeMotion::BytesFor({3840, 2160}, kGuides));
+	CHECK(GeneratorBytes(ask({Maker::NativeMotion}, true)) < GeneratorBytes(ask({Maker::Fsr3}, true))); // (as its description says)
 	auto small                = ask({Maker::Fsr3}, true); // with the player's settings, not the usual ones
 	small.fsr3.working_height = 1080;
 	CHECK(GeneratorBytes(small) == frame + Fsr3::BytesFor(small.fsr3, {3840, 2160}, kGuides, true, false) && GeneratorBytes(small) != GeneratorBytes(ask({Maker::Fsr3}, true)));

@@ -10,7 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "../../src/graphics/native_gpu/upscaler/hlxLayout.h"
+#include "hlx_layout.h"
 constexpr uint32_t kFrameMagic  = 0x3146484bu; // "KHF1"
 constexpr uint32_t kPrepMagic   = 0x3150484bu; // "KHP1"
 constexpr uint32_t kGoMagic     = 0x3147484bu; // "KHG1"

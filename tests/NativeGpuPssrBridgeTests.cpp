@@ -300,6 +300,11 @@ void TestPssrFiles() {
 		for (const auto& [key, value]: good.items()) {
 			if (key == "note") continue;
 			Json without = good, other = good;
+			if (key == "auto_exposure") { // (may be left out)
+				other[key] = 1;
+				Check(read(other).title == nullptr, key.c_str());
+				continue;
+			}
 			without.erase(key);
 			other[key] = value.is_boolean() ? Json(1) : Json(true);
 			for (const auto& bad: {read(without), read(other)}) Check(bad.title == nullptr && !bad.problem.empty(), key.c_str());

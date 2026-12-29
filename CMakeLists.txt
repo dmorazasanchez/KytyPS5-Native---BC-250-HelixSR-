@@ -256,9 +256,10 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 # What nativeUpscaler.h offers is in graphics/picture/run/ and nativeUpscaler.cpp with the upscaler, in nativeUpscalerOff.cpp for a build without it. This list is one without
 # (the tests that link the whole emulator use it as it is); kyty_emulator changes the one for the other, see KYTY_NATIVE_UPSCALER.
 list(FILTER kyty_emulator_src EXCLUDE REGEX "/graphics/picture/run/[^/]*\\.cpp$")
-# So it is with the frame generator that is built with the FidelityFX SDK, but for the memory it needs, which framegen/memoryNeed.cpp asks of each.
-list(FILTER kyty_emulator_src EXCLUDE REGEX "/graphics/picture/framegen/fsr3/[^/]*\\.(cpp|h)$")
-list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/memoryNeed.cpp")
+# So it is with the frame generator that is built with the FidelityFX SDK and the native-motion one, which uses its images, but for the memory they need, which
+# framegen/memoryNeed.cpp asks of each.
+list(FILTER kyty_emulator_src EXCLUDE REGEX "/graphics/picture/framegen/(fsr3|native)/[^/]*\\.(cpp|h)$")
+list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/memoryNeed.cpp" "${KYTY_SOURCE_DIR}/graphics/picture/framegen/native/memoryNeed.cpp")
 list(REMOVE_ITEM kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeUpscaler.cpp")
 
 find_program(KYTY_GLSLANG_VALIDATOR NAMES glslangValidator glslang REQUIRED)
@@ -317,6 +318,7 @@ function(add_gpu_blit_shader shader_name shader_file)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
+add_gpu_blit_shader(gpu_video_out_external gpu_video_out_external.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_postfx gpu_postfx.frag) # post-processing of the final frame (presentation/postFx.h)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
@@ -521,6 +523,12 @@ add_executable(video_out_vrr_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/presentation/displayVblank.cpp"
 )
 target_include_directories(video_out_vrr_tests PRIVATE ${inc_headers})
+
+add_executable(launcher_menu_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LauncherMenuTests.cpp")
+target_include_directories(launcher_menu_tests PRIVATE ${inc_headers})
+
+add_executable(external_overlay_layout_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ExternalOverlayLayoutTests.cpp")
+target_include_directories(external_overlay_layout_tests PRIVATE ${inc_headers})
 
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
@@ -955,6 +963,8 @@ if(BUILD_TESTING)
 	add_test(NAME headset_overlay COMMAND $<TARGET_FILE:headset_overlay_tests>)
 	add_test(NAME headset_link COMMAND $<TARGET_FILE:headset_link_tests>)
 	add_test(NAME video_out_vrr COMMAND $<TARGET_FILE:video_out_vrr_tests>)
+	add_test(NAME launcher_menu COMMAND $<TARGET_FILE:launcher_menu_tests>)
+	add_test(NAME external_overlay_layout COMMAND $<TARGET_FILE:external_overlay_layout_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME event_queue_lifetime_wake_all COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
@@ -1064,6 +1074,8 @@ if(BUILD_TESTING)
 		headset_overlay_tests
 		headset_link_tests
 		video_out_vrr_tests
+		external_overlay_layout_tests
+		launcher_menu_tests
 		common_tests
 		event_queue_lifetime_tests
 		pass_capture_clock_tests
@@ -1155,6 +1167,8 @@ if(KYTY_NATIVE_UPSCALER AND LINUX)
 	file(GLOB kyty_fsr3_generator_src CONFIGURE_DEPENDS
 		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/*.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/*.h"
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/native/*.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/native/*.h"
 	)
 	list(FILTER kyty_fsr3_generator_src EXCLUDE REGEX "/memoryNeed\\.cpp$") # (in every build: it needs no Vulkan, and framegen/memoryNeed.cpp asks it)
 	file(GLOB kyty_fsr31_upscaler_src CONFIGURE_DEPENDS

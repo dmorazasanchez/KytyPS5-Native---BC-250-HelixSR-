@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 KEPT = {
+    'A compute queue\'s wait and semaphore markers are recognised (header bit 2 clear)': ('src/libs/agc.cpp', 'header bit 2 set (a DCB\'s waits) or clear (an ACB\'s)'),
     'Ghost of Yotei and Wolverine on PSSR in the main core': ('src/loader/pssrUnlock.h', 'AutoExposure()'),
     'Native-motion frame generation': ('src/graphics/picture/framegen/generators.h', 'NativeMotion'),
     'TSC rate locked to the GPU clock (Wolverine, GPU deadlines)': ('src/kernel/pthread.cpp', 'TscFrequencyFromGpuClock(wall)'),

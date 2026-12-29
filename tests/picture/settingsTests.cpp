@@ -74,7 +74,7 @@ PICTURE_TEST(SettingsKeysOfOldFiles) {
 	const std::pair<const char*, UpscalerKind> upscalers[] = {{"game", UpscalerKind::Game}, {"hlx_fsr4", UpscalerKind::Hlx}, {"hlx_dlss_e", UpscalerKind::HlxDlss},
 	                                                          {"fsr3", UpscalerKind::Fsr3}, {"hlx_fsr4_full", UpscalerKind::HlxFull}};
 	const std::pair<const char*, FrameGenMode> framegens[] = {{"off", FrameGenMode::Off}, {"fsr3", FrameGenMode::Fsr3}, {"fsr3_dynamic", FrameGenMode::Fsr3Dynamic},
-	                                                          {"mako", FrameGenMode::Mako}, {"mako_dynamic", FrameGenMode::MakoDynamic}};
+	                                                          {"mako", FrameGenMode::Mako}, {"mako_dynamic", FrameGenMode::MakoDynamic}, {"native_motion", FrameGenMode::NativeMotion}};
 	CHECK(std::size(upscalers) == static_cast<size_t>(UpscalerKind::Count) && std::size(framegens) == static_cast<size_t>(FrameGenMode::Count));
 	for (const auto& [key, kind]: upscalers) {
 		CHECK(UpscalerOfKey(key) == kind && std::strcmp(UpscalerKey(kind), key) == 0 && OptionIndex(RowKey::Upscaler, key) == static_cast<int>(kind));

@@ -1,5 +1,6 @@
 // The messages between Kyty and an upscaler's server (upscale/wire.h). The helper is another build, for Windows, and keeps copies of them by hand
 // in two places. Nothing else compares them: a field moved in one is a wrong picture, or none. This reads the copies' source and does.
+#include "../../beta/hlx-helper/hlx_layout.h"
 #include "graphics/picture/upscale/wire.h"
 #include "picture/check.h"
 
@@ -134,22 +135,39 @@ PICTURE_TEST(WireNumbers) {
 // The word for too little memory is the server's in this process. The helper says 0 and -1 only: nothing of its is taken for that word.
 PICTURE_TEST(WireHelperStatus) {
 	int answers = 0;
-	for (const char* name: {"hlx_server.cpp", "vk/hlx_run_vulkan.inc", "vk/hlx_wire.h"}) {
+	for (const char* name: {"hlx_server.cpp", "hlx_d3d12_fallback.cpp", "vk/hlx_run_vulkan.inc", "vk/hlx_wire.h"}) {
 		const std::string       text = Source(name);
-		static const std::regex kSets(R"(\.status\s*=([^=;]*);)"), kDone(R"(Done done \{kDoneMagic,([^;]*), f\.id,)"), kReply(R"(LayoutReply\s+rep \{kLayoutMagic,([^,]*),)");
+		static const std::regex kSets(R"(\.status\s*=([^=;]*);)"), kDone(R"(Done done \{kDoneMagic,([^;]*), f\.id,)"), kReply(R"(LayoutReply\s+rep \{(?:kLayoutMagic|lay\.magic),([^,]*),)");
 		for (const auto& [what, value]: {std::pair {&kSets, R"(\s*-1)"}, std::pair {&kDone, R"([^?]*\? 0 : -1)"}, std::pair {&kReply, R"(\s*0)"}}) {
 			for (std::sregex_iterator i(text.begin(), text.end(), *what), end; i != end; ++i, answers++) CHECK(std::regex_match((*i)[1].str(), std::regex(value)));
 		}
 	}
-	CHECK(answers == 6); // of each route: the layout's, one it refuses, and a frame's
+	CHECK(answers == 9); // of each route: the layout's, one it refuses, and a frame's
 	CHECK(kStatusOk == 0 && kStatusFailed == -1 && kStatusNoRoom != kStatusOk && kStatusNoRoom != kStatusFailed);
 }
 
+// The helper's D3D12 programs share one header, and have a layout of seven images besides (hlx_layout.h, "KHL2"), which this Kyty does not ask for.
 PICTURE_TEST(WireHelperD3d12Copy) {
-	const std::string copy = Source("hlx_server.cpp");
-	SameInBoth(copy);
-	Same(kDone, Struct(copy, "Done"));
-	CHECK(Constant(copy, "kRunsD3d12") == kRunsD3d12);
+	const std::string copy = Source("hlx_wire.h");
+	CHECK(sizeof(HlxWire::Region) == sizeof(WireRegion) && offsetof(HlxWire::Region, pitch) == offsetof(WireRegion, pitch) &&
+	      offsetof(HlxWire::Region, format) == offsetof(WireRegion, format) && offsetof(HlxWire::Region, bpp) == offsetof(WireRegion, bpp));
+	CHECK(offsetof(HlxWire::Layout, total) == offsetof(WireLayout, total) && offsetof(HlxWire::Layout, r) == offsetof(WireLayout, r) &&
+	      offsetof(HlxWire::Layout, flags) == offsetof(WireLayout, flags) && offsetof(HlxWire::Layout, pad) == offsetof(WireLayout, pad));
+	HlxWire::Layout asked {};
+	asked.magic = kLayoutMagic, asked.count = kRegions;
+	CHECK(asked.Valid(sizeof(WireLayout)) && asked.ReplyBytes() == kLayoutReplyV1); // six images are taken, and answered in the length that ends before `runs`
+	CHECK(offsetof(HlxWire::Reply, status) == offsetof(WireLayoutReply, status) && offsetof(HlxWire::Reply, size) == offsetof(WireLayoutReply, size));
+	CHECK(copy.find("{ kColor, kDepth, kMotion, kReactive, kComposition, kOutput, kExposure, kRegions }") != std::string::npos); // (the seventh comes last)
+	Same(kFrame, Struct(copy, "Frame"));
+	Message done = Struct(copy, "Done"); // (two more fields at the end: Kyty reads as far as its own go)
+	CHECK(done.fields.size() == kDone.fields.size() + 2 && done.fields[kDone.fields.size()].offset == kDone.bytes);
+	done.fields.resize(kDone.fields.size());
+	CHECK(done.fields == kDone.fields);
+	Same(kSubmitted, Struct(copy, "Submitted"));
+	Same(kGo, Struct(copy, "GoMsg"));
+	CHECK(Constant(copy, "kFrameMagic") == kFrameMagic && Constant(copy, "kDoneMagic") == kDoneMagic && Constant(copy, "kPrepMagic") == kPrepMagic);
+	CHECK(Constant(copy, "kGoMagic") == kGoMagic && Constant(copy, "kGoFenceMagic") == kGoFenceMagic && Constant(copy, "kSubmittedMagic") == kSubmittedMagic);
+	CHECK(Constant(copy, "kLayoutWantSubmitted") == kLayoutWantSubmitted && Constant(copy, "kLayoutEarlyStart") == kLayoutEarlyStart);
 }
 
 PICTURE_TEST(WireHelperVulkanCopy) {

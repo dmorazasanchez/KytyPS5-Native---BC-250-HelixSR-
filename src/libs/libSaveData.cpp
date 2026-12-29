@@ -977,8 +977,14 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 		const bool staged = exists ? copy_directory(mount_dir, target) == OK
 		                           : (std::filesystem::create_directories(target, error), !error);
 		if (!staged) {
-			// (bc250) No private copy: the save is written in place, outside the transaction, never refused.
 			remove_transaction_stage(target);
+			if (exists) {
+				// Our 0.1.9: what kept the copy from being made (a full disk) would also cut the save short in place. Refuse this
+				// mount and leave the save as it is.
+				std::fprintf(stderr, "SaveData: no private copy of %s; the save stays as it is\n", mount_dir.string().c_str());
+				return SAVE_DATA_ERROR_INTERNAL;
+			}
+			// A new save has nothing to lose: written in place, outside the transaction, never refused.
 			std::fprintf(stderr, "SaveData: no private copy of %s; it is written in place, outside the transaction\n",
 			             mount_dir.string().c_str());
 			transaction = false;
@@ -1363,21 +1369,20 @@ int KYTY_SYSV_ABI SaveDataCancel(int32_t resource) {
 		}
 		const auto      stage = g_mount_slots.Directory(slot);
 		std::error_code error;
-		if (!std::filesystem::exists(mount->directory, error)) {
-			// A save only this transaction made: it stays made (sce_sys), its files go.
-			for (const auto& entry: std::filesystem::directory_iterator(stage, error)) {
-				if (entry.path().filename() != "sce_sys") {
-					std::error_code ignored;
-					std::filesystem::remove_all(entry.path(), ignored);
-				}
+		const bool exists = std::filesystem::exists(mount->directory, error);
+		mount->restore_failed = true;
+		if (!error && !exists) {
+			// A new transaction has no published save; retain only its original metadata.
+			for (std::filesystem::directory_iterator it(stage, error), end; !error && it != end; it.increment(error)) {
+				if (it->path().filename() != "sce_sys") std::filesystem::remove_all(it->path(), error);
 			}
-		} else {
+			mount->restore_failed = bool(error);
+		} else if (!error) {
 			std::filesystem::remove_all(stage, error);
-			if (copy_directory(mount->directory, stage) != OK) {
-				std::filesystem::create_directories(stage, error); // (the mount stays usable, but it is not prepared again)
-				mount->restore_failed = true;
-			} else {
+			if (!error && copy_directory(mount->directory, stage) == OK) {
 				mount->restore_failed = false;
+			} else {
+				std::filesystem::create_directories(stage, error);
 			}
 		}
 		mount->prepared = false;
