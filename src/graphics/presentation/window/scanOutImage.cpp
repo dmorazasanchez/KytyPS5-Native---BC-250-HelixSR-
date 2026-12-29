@@ -3,8 +3,13 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/window/directPresent.h"
 
+#include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <unistd.h>
 #include <utility>
 
@@ -34,6 +39,59 @@ vk::ImageCreateInfo InfoOf(vk::Extent2D extent, vk::Format format, vk::ImageUsag
 
 bool CanMakeScanOutImages(const GraphicContext& graphics) {
 	return graphics.drm_modifier_import_enabled && graphics.dma_buf_import_enabled;
+}
+
+uint64_t ScanOutVramSize(const GraphicContext& graphics) {
+#if defined(__linux__)
+	const uint32_t want_vendor = graphics.physical_device_properties.vendorID;
+	const uint32_t want_device = graphics.physical_device_properties.deviceID;
+	auto read_u64 = [](const std::filesystem::path& path, int base, uint64_t* out) -> bool {
+		std::ifstream in(path);
+		std::string   text;
+		if (!(in >> text)) {
+			return false;
+		}
+		char*              end   = nullptr;
+		const unsigned long long value = std::strtoull(text.c_str(), &end, base);
+		if (end == text.c_str()) {
+			return false;
+		}
+		*out = static_cast<uint64_t>(value);
+		return true;
+	};
+	std::error_code ec;
+	uint64_t        fallback = 0;
+	for (const auto& entry: std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+		const std::string name = entry.path().filename().string();
+		if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) {
+			continue;
+		}
+		const auto dev   = entry.path() / "device";
+		uint64_t   total = 0;
+		if (!read_u64(dev / "mem_info_vram_total", 10, &total) || total == 0) {
+			continue;
+		}
+		uint64_t vendor = 0, device = 0;
+		if (want_vendor != 0 && read_u64(dev / "vendor", 16, &vendor) && read_u64(dev / "device", 16, &device) &&
+		    vendor == want_vendor && device == want_device) {
+			return total;
+		}
+		if (fallback == 0) {
+			fallback = total;
+		}
+	}
+	if (fallback != 0) {
+		return fallback;
+	}
+#endif
+	const auto& heaps = graphics.physical_device_memory_properties;
+	uint64_t    vram  = 0;
+	for (uint32_t i = 0; i < heaps.memoryHeapCount; i++) {
+		if (heaps.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			vram = std::max<uint64_t>(vram, heaps.memoryHeaps[i].size);
+		}
+	}
+	return vram;
 }
 
 void FreeScanOutImage(GraphicContext& graphics, ScanOutImage* image) {
@@ -76,7 +134,8 @@ bool MakeScanOutImage(GraphicContext& graphics, vk::Extent2D extent, vk::Format 
 		FreeScanOutImage(graphics, &made);
 		return false;
 	}
-	*out = made;
+	made.bytes = requirements.size;
+	*out       = made;
 	return true;
 }
 
@@ -147,7 +206,8 @@ bool ImportScanOutImage(GraphicContext& graphics, int fd, uint64_t offset, uint6
 	if (device.bindImageMemory(made.image, made.memory, 0) != vk::Result::eSuccess) {
 		return fails("vkBindImageMemory", 0);
 	}
-	*out = made;
+	made.bytes = size;
+	*out       = made;
 	return true;
 }
 

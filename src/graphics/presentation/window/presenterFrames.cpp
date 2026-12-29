@@ -91,8 +91,10 @@ Presenter::Frame* FramePool::Acquire(vk::Extent2D extent, vk::Format format) {
 		}
 		// If every free frame's presentation is still in flight on the GPU, allocate another frame
 		// (up to kGrowCap) instead of blocking GuestGpu for 16-50 ms on m_scheduler.Wait.
-		if (chosen != m_free.end() && !m_scheduler.IsFree((*chosen)->present_tick) &&
-		    m_frames.size() < kGrowCap) {
+		// Do not speculatively grow past the display's scan-out VRAM budget: reuse an existing frame instead.
+		const bool can_grow = m_frames.size() < kGrowCap &&
+		                      (m_display == nullptr || !m_display->Takes(extent, format) || m_display->HasRoom(extent));
+		if (chosen != m_free.end() && !m_scheduler.IsFree((*chosen)->present_tick) && can_grow) {
 			chosen = m_free.end();
 		}
 		if (chosen == m_free.end()) {

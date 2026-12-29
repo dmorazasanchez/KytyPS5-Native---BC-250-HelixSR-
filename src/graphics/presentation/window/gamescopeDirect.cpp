@@ -60,14 +60,16 @@ struct Format {
 	uint32_t fourcc;
 	VkFormat vk;
 };
-constexpr std::array<Format, 5> kFormats {{
+constexpr std::array<Format, 6> kFormats {{
     {kDirect888, Fourcc('X', 'R', '2', '4'), VK_FORMAT_B8G8R8A8_UNORM},
     {kDirect888 | kDirectRedFirst, Fourcc('X', 'B', '2', '4'), VK_FORMAT_R8G8B8A8_UNORM},
     {kDirect101010, Fourcc('X', 'R', '3', '0'), VK_FORMAT_A2R10G10B10_UNORM_PACK32},
     {kDirect101010 | kDirectRedFirst, Fourcc('X', 'B', '3', '0'), VK_FORMAT_A2B10G10R10_UNORM_PACK32},
+    {kDirect888 | kDirectAlpha, Fourcc('A', 'R', '2', '4'), VK_FORMAT_B8G8R8A8_UNORM},
     {kDirect888 | kDirectRedFirst | kDirectAlpha, Fourcc('A', 'B', '2', '4'), VK_FORMAT_R8G8B8A8_UNORM},
 }};
-constexpr uint8_t kHudFormat = kDirect888 | kDirectRedFirst | kDirectAlpha;
+constexpr uint8_t kHudBgra = kDirect888 | kDirectAlpha;
+constexpr uint8_t kHudRgba = kDirect888 | kDirectRedFirst | kDirectAlpha;
 
 const Format* FormatOf(uint8_t code) {
 	const auto it = std::find_if(kFormats.begin(), kFormats.end(), [code](const Format& f) { return f.code == code; });
@@ -425,7 +427,10 @@ bool GamescopeDirect::Impl::MakeSurface(Surface& s, uint32_t window) {
 // is the overlay and not a notification) but a few lines high: Xwayland keeps a picture of every window it shows.
 bool GamescopeDirect::Impl::MakeHud() {
 	// Only the overlay of gamescope's first X server is shown (Steam's own is there too in a Steam session).
-	if (server_id != 0 || std::find(shown_formats.begin(), shown_formats.end(), FormatOf(kHudFormat)->fourcc) == shown_formats.end()) {
+	const auto has_format = [this](uint8_t code) {
+		return std::find(shown_formats.begin(), shown_formats.end(), FormatOf(code)->fourcc) != shown_formats.end();
+	};
+	if (server_id != 0 || (!has_format(kHudBgra) && !has_format(kHudRgba))) {
 		return false;
 	}
 	const auto* shape = xcb_get_extension_data(conn, &xcb_shape_id);
@@ -914,8 +919,10 @@ void GamescopeDirect::Impl::WindowEvents() {
 
 // `at_ns`: when gamescope expects the picture on the screen, a few milliseconds from now.
 void GamescopeDirect::Impl::Complete(Flip* flip, int64_t at_ns, DirectCompleteMode mode) {
-	Told told;
-	bool idle = false;
+	// callback_mutex before mutex (same order as Leave): Leave cannot finish and let a listener die while a copy of it waits here.
+	std::lock_guard cb_lock(callback_mutex);
+	Told            told;
+	bool            idle = false;
 	{
 		std::lock_guard lock(mutex);
 		flip->completed = true;
@@ -938,7 +945,6 @@ void GamescopeDirect::Impl::Complete(Flip* flip, int64_t at_ns, DirectCompleteMo
 		FlushLocked();
 	}
 	in_flight.fetch_sub(1);
-	std::lock_guard lock(callback_mutex);
 	TellCompleted(told, mode == DirectCompleteMode::Flip ? msc.load() : 0, at_ns, mode);
 	if (idle) {
 		TellIdle(told);
@@ -946,6 +952,7 @@ void GamescopeDirect::Impl::Complete(Flip* flip, int64_t at_ns, DirectCompleteMo
 }
 
 void GamescopeDirect::Impl::OnReleases() {
+	std::lock_guard   cb_lock(callback_mutex);
 	std::vector<Told> idle;
 	{
 		std::lock_guard lock(mutex);
@@ -979,7 +986,6 @@ void GamescopeDirect::Impl::OnReleases() {
 		SweepLocked();
 		FlushLocked();
 	}
-	std::lock_guard lock(callback_mutex);
 	for (const Told& told: idle) {
 		TellIdle(told);
 	}
@@ -1019,6 +1025,7 @@ void GamescopeDirect::Impl::OnTimer() {
 // What is not sent any more: pictures with newer ones behind them (Present), and all that wait here once direct presentation is over, for they come through
 // Vulkan then.
 void GamescopeDirect::Impl::DropUnsent() {
+	std::lock_guard   cb_lock(callback_mutex);
 	std::vector<Told> unsent;
 	{
 		std::lock_guard lock(mutex);
@@ -1040,7 +1047,6 @@ void GamescopeDirect::Impl::DropUnsent() {
 		SweepLocked();
 	}
 	in_flight.fetch_sub(static_cast<uint32_t>(unsent.size()));
-	std::lock_guard lock(callback_mutex);
 	for (const Told& told: unsent) {
 		TellCompleted(told, 0, 0, DirectCompleteMode::Skip);
 		TellIdle(told);
@@ -1050,6 +1056,7 @@ void GamescopeDirect::Impl::DropUnsent() {
 // VideoOut must never wait for an event that cannot come: every flip completes and every buffer is released here.
 void GamescopeDirect::Impl::OnLost() {
 	lost.store(true);
+	std::lock_guard                    cb_lock(callback_mutex);
 	std::vector<std::unique_ptr<Flip>> all;
 	{
 		std::lock_guard lock(mutex);
@@ -1060,7 +1067,6 @@ void GamescopeDirect::Impl::OnLost() {
 	std::fprintf(stderr, "direct present: the connection to gamescope ended (Wayland error %d, X error %d), %zu flips released, "
 	                     "presenting through Vulkan\n",
 	             wl_display_get_error(display), xcb_connection_has_error(conn), all.size());
-	std::lock_guard lock(callback_mutex);
 	for (const auto& f: all) {
 		if (!f->completed) {
 			TellCompleted({f->token, f->listener}, 0, 0, DirectCompleteMode::Lost);
@@ -1222,7 +1228,7 @@ void GamescopeDirect::Leave(Listener& listener) {
 bool GamescopeDirect::Present(const Picture& picture) {
 	auto&           d = *m_impl;
 	std::lock_guard lock(d.mutex);
-	if (d.lost.load() || d.broken || d.buffers.find(picture.buffer) == d.buffers.end() || // (OnLost takes the flips under the same lock)
+	if (d.disabled.load() || d.lost.load() || d.broken || d.buffers.find(picture.buffer) == d.buffers.end() || // (OnLost takes the flips under the same lock)
 	    picture.timeline > d.timelines.size()) {
 		return false;
 	}
@@ -1241,7 +1247,7 @@ bool GamescopeDirect::Present(const Picture& picture) {
 	f.listener     = picture.listener;
 	d.yielded      = false;
 	d.flips.push_back(std::move(flip));
-	const bool at_once = (d.coming == nullptr && d.plan.look == 0) || async || d.disabled.load();
+	const bool at_once = d.coming == nullptr && (d.plan.look == 0 || async);
 	if (f.listener != nullptr && !at_once) {
 		const auto waits = [](const auto& w) { return !w->sent && !w->passed && w->listener != nullptr; };
 		if (std::count_if(d.flips.begin(), d.flips.end(), waits) > 2 || d.line.TooLong()) {
@@ -1288,9 +1294,15 @@ bool GamescopeDirect::HudUsable() const {
 	return m_impl->hud.surface != nullptr && Usable();
 }
 
+bool GamescopeDirect::HudTakes(uint8_t format) const {
+	const Format* f = (format & kDirectAlpha) != 0 ? FormatOf(format) : nullptr;
+	return HudUsable() && f != nullptr &&
+	       std::find(m_impl->shown_formats.begin(), m_impl->shown_formats.end(), f->fourcc) != m_impl->shown_formats.end();
+}
+
 uint32_t GamescopeDirect::AddHudBuffer(const DirectSurface& surface) {
 	DirectSurface s = surface;
-	s.depth         = kHudFormat;
+	s.depth         = s.depth != 0 ? static_cast<uint8_t>(s.depth | kDirectAlpha) : kHudRgba;
 	return m_impl->Add(s);
 }
 
@@ -1362,6 +1374,7 @@ void     GamescopeDirect::Yield() {}
 uint64_t GamescopeDirect::LastMsc() const { return 0; }
 uint32_t GamescopeDirect::InFlight() const { return 0; }
 bool     GamescopeDirect::HudUsable() const { return false; }
+bool     GamescopeDirect::HudTakes(uint8_t /*format*/) const { return false; }
 uint32_t GamescopeDirect::AddHudBuffer(const DirectSurface& /*surface*/) { return 0; }
 void     GamescopeDirect::RemoveHudBuffer(uint32_t /*buffer*/) {}
 void     GamescopeDirect::QueueHud(uint32_t /*buffer*/) {}

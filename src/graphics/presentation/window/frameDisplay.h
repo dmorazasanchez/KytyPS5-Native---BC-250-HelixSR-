@@ -27,6 +27,10 @@ public:
 
 	// Any thread. Whether frames of this kind are to be made for it.
 	[[nodiscard]] bool Takes(vk::Extent2D extent, vk::Format format) const;
+	// Any thread. True once scan-out frame allocation failed or hit its VRAM budget.
+	[[nodiscard]] bool Failed() const { return m_failed.load(std::memory_order_relaxed); }
+	// Any thread. Whether another scan-out frame of `extent` fits within the VRAM budget.
+	[[nodiscard]] bool HasRoom(vk::Extent2D extent) const;
 	// The image of a frame that has none, whose user has it. False: there is no memory for it that the display reads, and Takes says no from now on.
 	[[nodiscard]] bool Make(Presenter::Frame& frame, vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage);
 	void               Forget(Presenter::Frame& frame); // its image goes
@@ -55,10 +59,12 @@ private:
 	GamescopeDirect&      m_display;
 	std::function<void()> m_shown;
 	uint32_t              m_timeline = 0; // the scheduler's, there
+	uint64_t              m_budget   = 0; // max scan-out VRAM bytes held by FramePool frames
 	std::atomic<bool>     m_failed {false};
 
-	Common::Mutex    m_mutex;
-	std::vector<Out> m_out;              // what the display has, in order
+	mutable Common::Mutex m_mutex;
+	uint64_t              m_bytes    = 0; // scan-out VRAM bytes reserved/held by live FramePool frames
+	std::vector<Out>      m_out;          // what the display has, in order
 	uint64_t         m_tick     = 0;     // the last submission that draws one of them
 	bool             m_answered = false; // since the last Watch, or it owed nothing
 	double           m_heard    = 0;     // the last Watch for which that was so

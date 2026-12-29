@@ -73,9 +73,10 @@ public:
 	[[nodiscard]] uint64_t LastMsc() const; // the display's count of its refreshes when the last picture appeared
 	[[nodiscard]] uint32_t InFlight() const;
 
-	// The HUD plane. Its buffers have alpha (premultiplied, red first: DRM_FORMAT_ABGR8888) and any size; the display
+	// The HUD plane. Its buffers have premultiplied alpha (DRM_FORMAT_ARGB8888 or DRM_FORMAT_ABGR8888) and any size; the display
 	// scales them to the screen. All from one thread at a time.
 	[[nodiscard]] bool HudUsable() const;
+	[[nodiscard]] bool HudTakes(uint8_t format) const; // kDirect888 [| kDirectRedFirst] | kDirectAlpha
 	uint32_t           AddHudBuffer(const DirectSurface& surface);
 	void               RemoveHudBuffer(uint32_t buffer);
 	// The GPU is done with `buffer`: it goes to the display together with the next flip, so that it never costs the

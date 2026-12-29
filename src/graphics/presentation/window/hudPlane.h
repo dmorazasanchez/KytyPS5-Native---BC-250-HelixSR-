@@ -34,11 +34,11 @@ public:
 	KYTY_CLASS_NO_COPY(HudPlane);
 
 	// Any thread. False: the overlays need the Vulkan presenter.
-	[[nodiscard]] bool Usable() const;
+	[[nodiscard]] bool Usable(vk::Format format) const;
 
 	// Every vblank while the title's own buffers are on the screen. `revision` changes with what the overlays show;
 	// `moves`: they are drawn anew every time (an animation, the menu).
-	void Tick(vk::Extent2D window, bool wanted, bool moves, uint64_t revision, const Painter& painter);
+	void Tick(vk::Extent2D window, vk::Format format, bool wanted, bool moves, uint64_t revision, const Painter& painter);
 	// The Vulkan presenter shows the next picture, with the overlays in it.
 	void Hide();
 
@@ -51,8 +51,8 @@ private:
 	};
 	static constexpr uint32_t kNone = ~0u;
 
-	bool Make(vk::Extent2D extent);
-	bool MakeCanvas(Canvas& c, vk::Extent2D extent);
+	bool Make(vk::Extent2D extent, vk::Format format);
+	bool MakeCanvas(Canvas& c, vk::Extent2D extent, vk::Format format);
 	void Free();
 	void Draw(Canvas& c, const Painter& painter);
 
@@ -61,6 +61,7 @@ private:
 	GamescopeDirect&      m_display;
 	std::array<Canvas, 2> m_canvases {};
 	vk::Extent2D          m_extent {};
+	vk::Format            m_format    = vk::Format::eUndefined;
 	uint32_t              m_drawing   = kNone; // on the GPU, or done and waiting for the next flip
 	bool                  m_queued    = false; // ... the latter
 	double                m_queued_at = 0;

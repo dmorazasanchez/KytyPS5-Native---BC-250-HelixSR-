@@ -46,6 +46,7 @@ struct World {
 	std::set<vk::Image>  images;  // that exist
 	uint64_t             next_image = 1;
 	bool                 memory     = true; // for more pictures that the display reads
+	uint64_t             vram       = 0;    // 0: default test budget (256 MiB); >0: simulated hardware VRAM
 	bool                 whole      = true; // a display buffer of the title's is one buffer object
 	std::set<uint32_t>   buffers;           // the display's own of the pool's frames
 	uint32_t             next_buffer = 100;
@@ -99,14 +100,18 @@ bool ShadowDmabufPieces(uint64_t, uint64_t size, std::vector<NativeDmabufPiece>&
 }
 } // namespace NativeGpu
 bool CanMakeScanOutImages(const GraphicContext&) { return true; }
-static bool NewScanOut(ScanOutImage* out) {
+uint64_t ScanOutVramSize(const GraphicContext&) { return g != nullptr ? g->vram : 0; }
+static bool NewScanOut(ScanOutImage* out, uint64_t bytes = 0) {
 	out->image = reinterpret_cast<VkImage>(g->next_image++);
+	out->bytes = bytes;
 	g->images.insert(out->image);
 	return true;
 }
-bool MakeScanOutImage(GraphicContext&, vk::Extent2D, vk::Format, vk::ImageUsageFlags, ScanOutImage* out) { return g->memory && NewScanOut(out); }
-bool ImportScanOutImage(GraphicContext&, int, uint64_t, uint64_t, vk::Extent2D, vk::Format, vk::ImageUsageFlags, ScanOutImage* out, ScanOutError*) {
-	return NewScanOut(out);
+bool MakeScanOutImage(GraphicContext&, vk::Extent2D extent, vk::Format, vk::ImageUsageFlags, ScanOutImage* out) {
+	return g->memory && NewScanOut(out, EstimateScanOutBytes(extent));
+}
+bool ImportScanOutImage(GraphicContext&, int, uint64_t, uint64_t size, vk::Extent2D, vk::Format, vk::ImageUsageFlags, ScanOutImage* out, ScanOutError*) {
+	return NewScanOut(out, size);
 }
 void FreeScanOutImage(GraphicContext&, ScanOutImage* image) {
 	if (image->image != nullptr) CHECK(g->images.erase(image->image) == 1);
@@ -413,6 +418,54 @@ void Gone() {
 	s.whole = true;
 	CHECK(s.Lend(5) != nullptr);
 }
+
+// On 512 MiB VRAM (BC-250), scan-out frames are capped at 128 MiB (4 x 4K): no 5th VRAM allocation is attempted,
+// FrameDisplay falls back cleanly to Vulkan, and freeing releases the budget.
+void Budget() {
+	g_seed = -5;
+	{
+		World w;
+		w.vram = 512ull << 20u; // 128 MiB FrameDisplay budget = 4 x 32,640 KiB
+		g      = &w;
+		Raw<WindowContext>    window;
+		Raw<CommandScheduler> scheduler;
+		new (&(*window).graphic_ctx) GraphicContext();
+		(void)(*scheduler).GetMasterSemaphore().NextTick();
+		auto                  display = GamescopeDirect::Create(0);
+		auto                  pool    = std::make_unique<FramePool>(*window, *scheduler);
+		pool->Initialize(4, kFormat);
+		auto screen = std::make_unique<FrameDisplay>((*window).graphic_ctx, *scheduler, *pool, *display, [] {});
+		CHECK(screen->Takes(kSize, kFormat) && screen->HasRoom(kSize));
+		std::vector<Frame*> held;
+		for (int i = 0; i < 4; i++) {
+			Frame* f = pool->Acquire(kSize, kFormat);
+			f->Configure((*window).graphic_ctx, kSize, kFormat);
+			CHECK(f->display != 0);
+			held.push_back(f);
+		}
+		CHECK(!screen->HasRoom(kSize) && !screen->Failed() && w.buffers.size() == 4);
+		// Releasing one and acquiring again with a busy tick must reuse instead of speculatively growing past 4.
+		held[0]->present_tick = w.gpu + 1;
+		pool->Release(held[0]);
+		Frame* reused = pool->Acquire(kSize, kFormat);
+		CHECK(reused == held[0] && w.buffers.size() == 4 && !screen->Failed());
+		held[0] = reused;
+		// A 5th simultaneous frame exceeds the 128 MiB budget: refused cleanly without adding a 5th scan-out buffer.
+		Frame* fifth = pool->Acquire(kSize, kFormat);
+		fifth->Configure((*window).graphic_ctx, kSize, kFormat);
+		CHECK(fifth->display == 0 && fifth->image.image != nullptr && screen->Failed() && !screen->Takes(kSize, kFormat));
+		CHECK(w.buffers.size() == 4);
+		pool->Release(fifth);
+		for (Frame* f: held) pool->Release(f);
+		pool->FreeScanOut();
+		CHECK(w.buffers.empty() && screen->HasRoom(kSize));
+		screen.reset();
+		pool.reset();
+		CHECK(w.images.empty() && w.buffers.empty());
+		(*window).graphic_ctx.~GraphicContext();
+		g = nullptr;
+	}
+}
 } // namespace
 
 int main() {
@@ -427,6 +480,7 @@ int main() {
 	NothingToAnswer();
 	TheLastOne();
 	Gone();
+	Budget();
 	std::puts("FrameDisplayTests: ok");
 	return 0;
 }

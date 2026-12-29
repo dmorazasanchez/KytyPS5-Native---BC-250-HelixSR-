@@ -1188,7 +1188,7 @@ struct SystemOverlay::Impl {
 		vulkan_initialized = true;
 	}
 
-	void DrainInput(OverlaySession session) {
+	void DrainInput(OverlaySession session, vk::Extent2D frame_extent) {
 		std::deque<InputEvent> events;
 		bool                   reset = false;
 		{
@@ -1204,6 +1204,10 @@ struct SystemOverlay::Impl {
 			io.ClearInputMouse();
 			right_stick = {};
 		}
+		const float mouse_sx =
+		    graphics.screen_width > 0 ? static_cast<float>(frame_extent.width) / static_cast<float>(graphics.screen_width) : 1.0f;
+		const float mouse_sy =
+		    graphics.screen_height > 0 ? static_cast<float>(frame_extent.height) / static_cast<float>(graphics.screen_height) : 1.0f;
 		for (const auto& event: events) {
 			if (event.session != session) {
 				continue;
@@ -1243,7 +1247,7 @@ struct SystemOverlay::Impl {
 					}
 					break;
 				}
-				case InputKind::MousePosition: io.AddMousePosEvent(event.x, event.y); break;
+				case InputKind::MousePosition: io.AddMousePosEvent(event.x * mouse_sx, event.y * mouse_sy); break;
 				case InputKind::MouseButton: {
 					int button = -1;
 					if (event.id == SDL_BUTTON_LEFT) button = 0;
@@ -1959,7 +1963,7 @@ struct SystemOverlay::Impl {
 			io.ClearInputKeys();
 			io.ClearInputMouse();
 		}
-		DrainInput(snapshot.session);
+		DrainInput(snapshot.session, frame_extent);
 
 		auto& io       = ImGui::GetIO();
 		io.DisplaySize = {static_cast<float>(frame_extent.width),

@@ -18,7 +18,19 @@ inline constexpr uint64_t kScanOutModifier = 0x0200000000801b02ull;
 struct ScanOutImage {
 	vk::Image        image  = nullptr;
 	vk::DeviceMemory memory = nullptr;
+	uint64_t         bytes  = 0;
 };
+
+// Bytes a 4-byte-per-pixel SW_64KB_R_X scan-out image takes (128x128 pixel tiles).
+[[nodiscard]] constexpr uint64_t EstimateScanOutBytes(vk::Extent2D extent) {
+	const uint64_t w = (static_cast<uint64_t>(extent.width) + 127u) & ~uint64_t {127};
+	const uint64_t h = (static_cast<uint64_t>(extent.height) + 127u) & ~uint64_t {127};
+	return w * h * 4u;
+}
+
+// Hardware VRAM available for pinned display scan-out (bytes); 0 when unknown. On APUs this is the real
+// VRAM carve-out (e.g. 512 MiB on BC-250), not the unified Vulkan DEVICE_LOCAL heap which includes GTT.
+[[nodiscard]] uint64_t ScanOutVramSize(const GraphicContext& graphics);
 
 // What went wrong, for a log line.
 struct ScanOutError {

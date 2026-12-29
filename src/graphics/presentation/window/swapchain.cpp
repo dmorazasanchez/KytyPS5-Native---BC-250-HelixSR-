@@ -218,8 +218,8 @@ struct Presenter::Impl {
 	// commits once the window has had a non-sRGB colour space, and a DRI3 pixmap carries no HDR metadata.
 	void NoteSwapchain() {
 		g_presentation_hdr.store(swapchain.HdrActive(), std::memory_order_relaxed);
-		// One set of pipelines draws the overlays into the swapchain and into the HUD plane's pictures (red first).
-		hud_format.store(swapchain.Format() == vk::Format::eR8G8B8A8Unorm, std::memory_order_relaxed);
+		// One set of pipelines draws the overlays into the swapchain and into the HUD plane's pictures: same format.
+		hud_format.store(swapchain.Format(), std::memory_order_relaxed);
 		if (swapchain.HdrActive() && !hdr_ever.exchange(true) && direct != nullptr) {
 			direct->Disable("HDR");
 		}
@@ -294,8 +294,8 @@ struct Presenter::Impl {
 	// Direct flips completed as FLIP since the last Vulkan present.
 	std::atomic<uint32_t> direct_streak {0};
 	bool                  main_direct = false; // the main layer's frame went to the display as it is
-	std::atomic_bool      hdr_ever {false};
-	std::atomic_bool      hud_format {false};
+	std::atomic_bool         hdr_ever {false};
+	std::atomic<vk::Format>  hud_format {vk::Format::eUndefined};
 	std::atomic_bool      framegen_seen {false}; // since it last held nothing (HoldsFrames)
 	FrameGenPresenter     framegen {{.graphics   = window.graphic_ctx,
 	                                 .scheduler  = present_scheduler,
@@ -2072,6 +2072,9 @@ bool Presenter::LendsBuffers() const noexcept {
 
 Presenter::Frame* Presenter::LendFrame(const ImageInfo& info, uint64_t video_out_format, uint32_t buffer, uint64_t flip) {
 	const vk::Extent2D extent {info.extent.width, info.extent.height};
+	if (info.pitch != ((extent.width + 127u) & ~127u)) {
+		return nullptr; // ImportScanOutImage expects tight 128-pixel tiled rows
+	}
 	vk::Format         format = info.pixel_format; // the bits as they are, as PrepareFrame's frames have them
 	switch (format) {
 		case vk::Format::eR8G8B8A8Srgb: format = vk::Format::eR8G8B8A8Unorm; break;
@@ -2218,6 +2221,9 @@ void Presenter::Impl::Present() {
 	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
 	                         swapchain.SetHdr(main_frame->IsHdr());
 	if (!swapchain.Exists()) {
+		if (screen != nullptr && screen->Failed()) {
+			frames.FreeScanOut(); // release scan-out VRAM before recreating the Vulkan swapchain
+		}
 		// Released while direct flips ran; this present (menu, toast, fallback flip) needs it again.
 		swapchain.Create();
 		frames.SetFormat(swapchain.Format());
@@ -2328,7 +2334,7 @@ bool Presenter::Impl::PresentDirect(const SystemOverlayVisualState& overlay) {
 		return false;
 	}
 	if ((overlay.active || overlay.external || PerformanceOverlayEnabled()) &&
-	    !(hud != nullptr && hud_format.load(std::memory_order_relaxed) && hud->Usable())) {
+	    !(hud != nullptr && hud->Usable(hud_format.load(std::memory_order_relaxed)))) {
 		return false;
 	}
 	return screen->Show(*main, main->present_tick, VideoOut::Vrr::InUseOnDisplay());
@@ -2801,6 +2807,9 @@ void Presenter::MaintainDirect() {
 	auto&              impl    = *m_impl;
 	if (impl.screen != nullptr) {
 		impl.screen->Watch(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		if (impl.screen->Failed()) {
+			impl.frames.FreeScanOut();
+		}
 	}
 	impl.lent.Tick();
 	if (!impl.ShowsDirect()) {
@@ -2827,7 +2836,7 @@ void Presenter::MaintainDirect() {
 			Common::LockGuard window_lock(impl.window.mutex);
 			return vk::Extent2D {impl.window.graphic_ctx.screen_width, impl.window.graphic_ctx.screen_height};
 		}();
-		impl.hud->Tick(window, overlays && DrawsOverDirect(), visual.active, visual.revision, painter);
+		impl.hud->Tick(window, impl.hud_format.load(std::memory_order_relaxed), overlays && DrawsOverDirect(), visual.active, visual.revision, painter);
 	}
 	if (!impl.swapchain.Exists() || streak < kStreak || KeepSwapchainForDirect() || (overlays && !DrawsOverDirect())) {
 		return;
@@ -2848,7 +2857,7 @@ void Presenter::SetMainLayer(Frame& frame) {
 }
 
 bool Presenter::DrawsOverDirect() const noexcept {
-	return m_impl->hud != nullptr && m_impl->hud_format.load(std::memory_order_relaxed) && m_impl->hud->Usable();
+	return m_impl->hud != nullptr && m_impl->hud->Usable(m_impl->hud_format.load(std::memory_order_relaxed));
 }
 
 bool Presenter::HoldsFrames() {

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <unistd.h>
 #include <utility>
 
@@ -26,6 +27,17 @@ uint64_t VideoOutFormat(vk::Format format) {
 	}
 }
 
+uint64_t BudgetBytes(const GraphicContext& graphics) {
+	if (const char* v = std::getenv("KYTY_DIRECT_PRESENT_FRAME_VRAM_MIB"); v != nullptr && v[0] != '\0') {
+		const int mib = std::atoi(v);
+		return mib > 0 ? static_cast<uint64_t>(mib) << 20u : 0u;
+	}
+	// Keep scan-out frames well under the display's pin limit (on 512 MiB BC-250: 128 MiB = up to four 4K frames,
+	// leaving contiguous VRAM headroom for the title's display buffers, HUD plane, and atomic flip pinning).
+	const uint64_t vram = ScanOutVramSize(graphics);
+	return vram == 0 ? (512ull << 20u) : std::min<uint64_t>(vram / 4u, 512ull << 20u);
+}
+
 uint64_t TokenOf(Presenter::Frame& frame) { // (the pool keeps its frames for as long as it is there)
 	return reinterpret_cast<uintptr_t>(&frame);
 }
@@ -36,7 +48,8 @@ Presenter::Frame& FrameOf(uint64_t token) {
 } // namespace
 
 FrameDisplay::FrameDisplay(GraphicContext& graphics, CommandScheduler& scheduler, FramePool& frames, GamescopeDirect& display, std::function<void()> shown)
-    : m_graphics(graphics), m_scheduler(scheduler), m_frames(frames), m_display(display), m_shown(std::move(shown)) {
+    : m_graphics(graphics), m_scheduler(scheduler), m_frames(frames), m_display(display), m_shown(std::move(shown)),
+      m_budget(BudgetBytes(graphics)) {
 	if (const int fd = m_scheduler.GetMasterSemaphore().Share(); fd >= 0) {
 		m_timeline = m_display.AddTimeline(fd);
 		::close(fd);
@@ -54,11 +67,34 @@ FrameDisplay::~FrameDisplay() {
 
 bool FrameDisplay::Takes(vk::Extent2D extent, vk::Format format) const {
 	const uint64_t pixels = VideoOutFormat(format);
-	return m_timeline != 0 && !m_failed.load(std::memory_order_relaxed) && pixels != 0 && CanMakeScanOutImages(m_graphics) && m_display.Usable() &&
-	       m_display.FormatFor(pixels) != 0 && m_display.WindowIs(extent.width, extent.height);
+	return m_timeline != 0 && m_budget != 0 && !m_failed.load(std::memory_order_relaxed) && pixels != 0 && CanMakeScanOutImages(m_graphics) &&
+	       m_display.Usable() && m_display.FormatFor(pixels) != 0 && m_display.WindowIs(extent.width, extent.height);
+}
+
+bool FrameDisplay::HasRoom(vk::Extent2D extent) const {
+	const uint64_t need = EstimateScanOutBytes(extent);
+	Common::LockGuard lock(m_mutex);
+	return m_bytes + need <= m_budget;
 }
 
 bool FrameDisplay::Make(Presenter::Frame& frame, vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage) {
+	const uint64_t need = EstimateScanOutBytes(extent);
+	uint64_t       used = 0;
+	{
+		Common::LockGuard lock(m_mutex);
+		used = m_bytes;
+		if (m_bytes + need > m_budget) {
+			if (!m_failed.exchange(true)) {
+				std::fprintf(stderr,
+				             "direct present: frame generation scan-out VRAM budget (%llu MiB) reached (%llu MiB in use, needs %llu MiB more), "
+				             "frame generation's pictures go through Vulkan\n",
+				             static_cast<unsigned long long>(m_budget >> 20u), static_cast<unsigned long long>(used >> 20u),
+				             static_cast<unsigned long long>((need + (1ull << 20u) - 1u) >> 20u));
+			}
+			return false;
+		}
+		m_bytes += need;
+	}
 	ScanOutImage made;
 	uint32_t     buffer = 0;
 	if (MakeScanOutImage(m_graphics, extent, format, usage, &made)) {
@@ -69,12 +105,22 @@ bool FrameDisplay::Make(Presenter::Frame& frame, vk::Extent2D extent, vk::Format
 		}
 	}
 	if (buffer == 0) {
+		{
+			Common::LockGuard lock(m_mutex);
+			m_bytes -= std::min(m_bytes, need);
+		}
 		FreeScanOutImage(m_graphics, &made);
 		if (!m_failed.exchange(true)) {
 			std::fprintf(stderr, "direct present: no %ux%u picture (format %d) that the display reads can be made, frame generation's go through Vulkan\n",
 			             extent.width, extent.height, static_cast<int>(format));
 		}
 		return false;
+	}
+	const uint64_t actual = made.bytes != 0 ? made.bytes : need;
+	made.bytes            = actual;
+	{
+		Common::LockGuard lock(m_mutex);
+		m_bytes = m_bytes - std::min(m_bytes, need) + actual;
 	}
 	frame.scan_out     = made;
 	frame.display      = buffer;
@@ -87,7 +133,12 @@ bool FrameDisplay::Make(Presenter::Frame& frame, vk::Extent2D extent, vk::Format
 }
 
 void FrameDisplay::Forget(Presenter::Frame& frame) {
-	m_display.RemoveBuffer(std::exchange(frame.display, 0)); // (gamescope has the memory for as long as it needs it)
+	const uint32_t buffer = std::exchange(frame.display, 0);
+	if (buffer != 0) {
+		m_display.RemoveBuffer(buffer); // (gamescope has the memory for as long as it needs it)
+		Common::LockGuard lock(m_mutex);
+		m_bytes -= std::min(m_bytes, frame.scan_out.bytes);
+	}
 }
 
 bool FrameDisplay::Show(Presenter::Frame& frame, uint64_t tick, bool varies) {
