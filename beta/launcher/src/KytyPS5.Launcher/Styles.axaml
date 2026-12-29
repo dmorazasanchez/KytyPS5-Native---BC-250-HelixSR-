@@ -65,6 +65,17 @@
     <Setter Property="CornerRadius" Value="8" />
     <Setter Property="Background" Value="#161E2B" />
   </Style>
+  <Style Selector="Button.tribute">
+    <Setter Property="CornerRadius" Value="14" />
+    <Setter Property="BorderBrush" Value="#3D4961" />
+  </Style>
+  <Style Selector="Button.tribute:focus /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="#ECF3FF" />
+    <Setter Property="Background" Value="{Binding Background, RelativeSource={RelativeSource TemplatedParent}}" />
+  </Style>
+  <Style Selector="Button.profile:focus /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="#E4F0FF" />
+  </Style>
   <Style Selector="Button.key">
     <Setter Property="HorizontalContentAlignment" Value="Center" />
     <Setter Property="FontSize" Value="24" />

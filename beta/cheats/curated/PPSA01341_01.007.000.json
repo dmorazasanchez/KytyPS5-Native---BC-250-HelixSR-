@@ -1,0 +1,64 @@
+{
+  "name": "Demon's Souls 1.007 \u2014 3 cheats (health, stamina, souls)",
+  "id": "PPSA01341",
+  "version": "01.007.000",
+  "process": "eboot.bin",
+  "credits": [
+    "Wander",
+    "Yharnam"
+  ],
+  "notes": "Exact-version game-memory cheats only; no graphics or emulator changes. Health and souls: Wander SHN. Stamina: Yharnam MC4 decrypted to SHN. Requires fresh game launch.",
+  "mods": [
+    {
+      "enabled": false,
+      "memory": [
+        {
+          "off": "000000000000000000000000000000000000000000000000000000000000000000000000",
+          "offset": "1E7BB50",
+          "on": "80BB8400000000750FC783100700000F270000E9E89D4AFE4489AB10070000E9DC9D4AFE"
+        },
+        {
+          "off": "4489AB10070000",
+          "offset": "325949",
+          "on": "E90262B5019090"
+        }
+      ],
+      "name": "Infinite Health",
+      "type": "checkbox"
+    },
+    {
+      "name": "Infinite Stamina",
+      "type": "checkbox",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "32B2A0",
+          "on": "41BCB80B0000",
+          "off": "41BC9CFFFFFF"
+        },
+        {
+          "offset": "32B2BE",
+          "on": "90909090",
+          "off": "440F4DE0"
+        }
+      ]
+    },
+    {
+      "enabled": false,
+      "memory": [
+        {
+          "off": "000000000000000000000000000000",
+          "offset": "1E7BA50",
+          "on": "C787800000007F969800E9B1A75DFE"
+        },
+        {
+          "off": "898780000000",
+          "offset": "45620A",
+          "on": "E94158A20190"
+        }
+      ],
+      "name": "9999999 Souls On Gain",
+      "type": "checkbox"
+    }
+  ]
+}

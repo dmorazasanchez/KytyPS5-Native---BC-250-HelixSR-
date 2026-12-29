@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
 		FileDirectoryEntry::Serialize(&e, 1, &e); out(&e, sizeof e); for (Node* s : n->sub) q.push(s); }
 	f.sectionFileTree.size = opos - f.sectionFileTree.offset;
 	f.sectionMetaDirectory = {opos, 0}; f.sectionMetaData = {opos, 0};
-	f.version = Footer::kVersionKYL4; f.magic = Footer::kMagic; f.totalSize = opos + sizeof(Footer);
+	f.version = 0x4b594c34u /* KYL4, as kyl4conv.cpp */; f.magic = Footer::kMagic; f.totalSize = opos + sizeof(Footer);
 	memset(f.integrityHash, 0, sizeof f.integrityHash); Footer tmp; Footer::Serialize(&f, &tmp); sha_256_write(&sha, &tmp, sizeof tmp);
 	sha_256_close(&sha); memcpy(f.integrityHash, shaHash, sizeof f.integrityHash); Footer::Serialize(&f, &tmp);
 	{ const uint8_t* p = (const uint8_t*)&tmp; size_t n = sizeof tmp; while (n) { ssize_t w = ::write(ofd, p, n); if (w < 0 && errno == EINTR) continue; if (w <= 0) fail(std::string("footer not written: ") + strerror(errno)); p += w; n -= w; opos += w; } }

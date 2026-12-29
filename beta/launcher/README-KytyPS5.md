@@ -116,7 +116,7 @@ Gaming Mode. Gaming Mode's proposed additional memory headroom remains unmeasure
 The gaming boot entry already routes to this launcher. Steam is not involved.
 
 Evidence, backups and selector routing checks:
-`/home/david/yotei-lsfg-dynamic-60-20261108/`.
+`<working-dir>/yotei-lsfg-dynamic-60`.
 
 Select Yōtei, open Game settings → Cheats, or use Settings → Cheats → Manage cheats.
 Infinite Health, One-Hit Kill and Max All Resources retain their enabled states;

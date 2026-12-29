@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
 	auto copySec = [&](Footer::OffsetInfo src, Footer::OffsetInfo& dst) { std::vector<uint8_t> v(src.size); if (src.size && !pread_all(ifd, v.data(), src.size, src.offset)) fail("cannot read a metadata section"); dst = {opos, src.size}; if (src.size) out(v.data(), v.size()); };
 	copySec(f.sectionNames, nf.sectionNames); copySec(f.sectionFileTree, nf.sectionFileTree);
 	copySec(f.sectionMetaDirectory, nf.sectionMetaDirectory); copySec(f.sectionMetaData, nf.sectionMetaData);
-	nf.version = Footer::kVersionKYL4; nf.magic = Footer::kMagic; nf.totalSize = opos + sizeof(Footer);
+	nf.version = 0x4b594c34u /* KYL4 */; nf.magic = Footer::kMagic; nf.totalSize = opos + sizeof(Footer);
 	memset(nf.integrityHash, 0, sizeof nf.integrityHash); Footer tmp; Footer::Serialize(&nf, &tmp); sha_256_write(&sha, &tmp, sizeof tmp);
 	sha_256_close(&sha); memcpy(nf.integrityHash, shaHash, sizeof nf.integrityHash);
 	Footer::Serialize(&nf, &tmp); { ssize_t w = ::write(ofd, &tmp, sizeof tmp); if (w != (ssize_t)sizeof tmp) { perror("footer"); fail("footer not written"); } opos += w; }

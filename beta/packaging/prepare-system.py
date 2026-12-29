@@ -9,7 +9,8 @@
 Supported: SteamOS (modprobe file + GRUB drop-in), CachyOS/Arch with Limine (/etc/default/limine) or GRUB
 (/etc/default/grub), and rpm-ostree systems such as Bazzite (kernel arguments). Values the user already set are
 never overwritten. Everything added is recorded in /var/lib/kyty-beta-system/prepare-system.json for --revert.
-The BIOS (512 MiB UMA/VRAM) and the GPU clock governor are reported, not changed.
+The BIOS's UMA/VRAM share (256 MiB with amdgpu.bc250_dynamic_uma=1, else 512 MiB) and the GPU clock governor are reported,
+not changed.
 """
 import argparse, glob, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
@@ -84,9 +85,46 @@ def patched_module():
     return R('/sys/module/amdgpu/parameters/bc250_gfx_queues').exists()
 
 
+def vram_share():
+    """The BIOS's UMA/VRAM share in MiB, 0 when unknown."""
+    vram = 0
+    for f in glob.glob(str(R('/sys/class/drm')) + '/card*/device/mem_info_vram_total'):
+        try:
+            vram = max(vram, int(Path(f).read_text()) >> 20)
+        except (OSError, ValueError):
+            pass
+    return vram
+
+
+def dynamic_uma():
+    """amdgpu.bc250_dynamic_uma (linux-cachyos-bc250): programs' buffers go to system memory, the share is kept for the
+    screen. '' when this kernel does not have it."""
+    return read('/sys/module/amdgpu/parameters/bc250_dynamic_uma').strip()
+
+
 def wanted():
     want = dict(PATCHED if patched_module() else STOCK)
+    # Only offer extra settings when the running patched module exposes them.
+    if patched_module():
+        for name,value in {'bc250_gfx_queues':'2','bc250_mtype_rw':'1','bc250_tlb_flush_type':'0','bc250_flush_by_runlist':'3','bc250_fault_prefault':'16'}.items():
+            if R('/sys/module/amdgpu/parameters/'+name).exists(): want[name]=value
+    # A share of 512 MiB fills up without it, one of 256 MiB at once; with a larger one it is not needed.
+    if dynamic_uma() and 0 < vram_share() <= 512:
+        want['bc250_dynamic_uma'] = '1'
     return want
+
+
+def vram_verdict(mib, dynamic):
+    """(OK, RECOMMENDED or CHECK; what to say) for a share: 256 MiB where the kernel keeps it for the screen, else 512. The same rule is in doctor.py, packaging/appimage/doctor.sh, the Decky plugin's
+    _vram_check and nativeDefaults.cpp."""
+    if mib <= 0:
+        return 'CHECK', 'unknown'
+    if mib < 512 and dynamic != '1':
+        return 'CHECK', f'{mib} MiB is too small without amdgpu.bc250_dynamic_uma=1 (linux-cachyos-bc250): add it, or set 512 MiB'
+    want = 256 if dynamic == '1' else 512
+    if mib <= want:
+        return 'OK', f'{mib} MiB'
+    return 'RECOMMENDED' if mib <= 512 else 'CHECK', f'{mib} MiB: set {want} MiB, games get the rest'
 
 
 def active(name):
@@ -169,17 +207,12 @@ def status():
         it['ok'] = it['active'] == it['want']
         it['pending'] = not it['ok'] and it['configured'] == it['want']
         it['conflict'] = bool(it['configured']) and it['configured'] != it['want']
-    vram = 0
-    for f in glob.glob(str(R('/sys/class/drm')) + '/card*/device/mem_info_vram_total'):
-        try:
-            vram = max(vram, int(Path(f).read_text()) >> 20)
-        except (OSError, ValueError):
-            pass
+    vram = vram_share()
     governors = [g for g in ('cyan-skillfish-governor-smu', 'cyan-skillfish-governor', 'cyan-skillfish-governor-tt', 'oberon-governor')
                  if ROOT == Path('/') and subprocess.run(['systemctl', 'is-active', '--quiet', g + '.service']).returncode == 0]
     helper = R('/run/kyty-lodhw.sock').is_socket() if ROOT == Path('/') else False
     return {'method': m, 'os': os_release().get('PRETTY_NAME', 'unknown'), 'patched_amdgpu': patched_module(),
-            'items': items, 'vram_mib': vram, 'governor': governors, 'helper_running': helper,
+            'items': items, 'vram_mib': vram, 'dynamic_uma': dynamic_uma(), 'governor': governors, 'helper_running': helper,
             'reboot_needed': any(i['pending'] for i in items), 'all_ok': all(i['ok'] for i in items)}
 
 
@@ -369,7 +402,8 @@ def print_status(s):
     for i in s['items']:
         state = 'OK' if i['ok'] else ('after reboot' if i['pending'] else ('CONFLICT' if i['conflict'] else 'MISSING'))
         print(f"  {state:12} {i['label']:34} active={i['active'] or '-'} configured={i['configured'] or '-'}")
-    print(f"  {'OK' if s['vram_mib'] == 512 else 'CHECK':12} {'UMA/VRAM 512 MiB (BIOS)':34} {s['vram_mib']} MiB")
+    vram_state, vram_text = vram_verdict(s['vram_mib'], s['dynamic_uma'])
+    print(f"  {vram_state:12} {'UMA/VRAM share (BIOS)':34} {vram_text}")
     print(f"  {'OK' if s['governor'] else 'RECOMMENDED':12} {'GPU clock governor':34} {', '.join(s['governor']) or 'none running'}")
     print(f"  {'OK' if s['helper_running'] else 'MISSING':12} {'kyty-lodhw GPU helper':34}")
     if not s['all_ok']:

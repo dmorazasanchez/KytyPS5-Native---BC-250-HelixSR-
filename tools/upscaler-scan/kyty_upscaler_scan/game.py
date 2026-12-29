@@ -48,7 +48,7 @@ def _stamp(path: Path) -> str:
 def quick_stamp(path) -> str | None:
     """The change detector for `path` without reading the executable (None: not a game path)."""
     path = Path(path).expanduser().resolve()
-    if path.suffix.lower() == '.zar' and path.is_file():
+    if path.suffix.lower() in ('.zar', '.lz4') and path.is_file():
         return _stamp(path)
     eboot = path / 'eboot.bin' if path.is_dir() else path
     if eboot.is_file():
@@ -59,7 +59,7 @@ def quick_stamp(path) -> str | None:
 def load(path) -> GameInput:
     raw_path = str(path)
     path = Path(path).expanduser().resolve()
-    if path.suffix.lower() == '.zar' and path.is_file():
+    if path.suffix.lower() in ('.zar', '.lz4') and path.is_file():
         archive = gamefs.Zar(path)
         try:
             members = [p for p, is_file in archive.paths() if is_file and p.rsplit('/', 1)[-1].lower() == 'eboot.bin']

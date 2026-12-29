@@ -1,3 +1,5 @@
 {
-  "upscale_preset": "performance"
+  "upscale_preset": "quality",
+  "upscaler": "hlx_fsr4",
+  "framegen": "off"
 }

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.20)
+project(kyty-lsfg LANGUAGES CXX)
+# libkyty-lsfg.so: MAKO Renderer's frame generation backend behind a C interface, for Kyty's LSFG frame generation
+# (dlopened). Built on its own, against MAKO's source: cmake -S tools/kyty-lsfg -B build-lsfg -DMAKO_SOURCE=<MAKO>/engine
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(MAKO_SOURCE "" CACHE PATH "MAKO Renderer's engine directory (https://github.com/eugeniosegala/MAKO, engine/)")
+if(NOT EXISTS "${MAKO_SOURCE}/CMakeLists.txt")
+	message(FATAL_ERROR "Set MAKO_SOURCE to MAKO Renderer's engine directory")
+endif()
+set(MAKO_BUILD_VK_LAYER OFF CACHE BOOL "" FORCE)
+set(MAKO_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(MAKO_BUILD_UI OFF CACHE BOOL "" FORCE)
+set(MAKO_INSTALL_DEVELOP ON CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+add_subdirectory(${MAKO_SOURCE} mako EXCLUDE_FROM_ALL)
+add_library(kyty-lsfg SHARED kyty_lsfg.cpp)
+target_link_libraries(kyty-lsfg PRIVATE mako-backend mako-common)
+set_target_properties(kyty-lsfg PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_link_options(kyty-lsfg PRIVATE -Wl,--exclude-libs,ALL -Wl,-Bsymbolic -Wl,--no-undefined)
+install(TARGETS kyty-lsfg LIBRARY DESTINATION lib/kyty-lsfg)

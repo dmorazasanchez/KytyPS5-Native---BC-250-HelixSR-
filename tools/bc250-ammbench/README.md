@@ -44,7 +44,8 @@ One operation per line, hex with or without `0x`; lines that do not parse are sk
     # pool base size      direct memory given to the AMM pool (any other # line is a comment)
 
 `t_us` is the time of the line in microseconds, decimal. This is what Kyty writes with
-`KYTY_AMM_TRACE_FILE=<path>` (bound `KYTY_AMM_TRACE_MAX_LINES`, default 4000000; logging only): one `M` per
+`KYTY_AMM_TRACE_FILE=<path>` (bound `KYTY_AMM_TRACE_MAX_LINES`, default 4000000; logging only; MastaG's and
+Etisare's builds, not the direct backend's core of 0.2.0): one `M` per
 contiguous piece of direct memory mapped inside the AMM window, one `U` per direct view unmapped there, one `B`
 per completed command buffer. A map over mapped addresses has no `U` line in that trace.
 

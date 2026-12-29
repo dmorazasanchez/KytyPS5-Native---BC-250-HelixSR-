@@ -12,7 +12,8 @@ internal static class GameArchive
         "pic1.png", "pic0.png", "pic1.jpg", "pic0.jpg", "snd0.at9"
     ];
 
-    public static bool IsArchive(string path) => path.EndsWith(".zar", StringComparison.OrdinalIgnoreCase);
+    public static bool IsArchive(string path) => path.EndsWith(".zar", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".lz4", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsGameFile(string path) => IsArchive(path) ||
         System.IO.Path.GetFileName(path).Equals("eboot.bin", StringComparison.OrdinalIgnoreCase);
@@ -52,12 +53,14 @@ internal static class GameArchive
         path = System.IO.Path.GetFullPath(path);
         var info = new FileInfo(path);
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path))).ToLowerInvariant();
-        var folder = System.IO.Path.Combine(Preferences.Root, "archive-cache", key);
+        var folder = System.IO.Path.Combine(Environment.GetEnvironmentVariable("KYTYPS5_CACHE_ROOT") ?? Preferences.Root, "archive-cache", key);
         var stampPath = System.IO.Path.Combine(folder, ".archive-stamp");
         var stamp = $"2|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
         if (File.Exists(stampPath) && File.ReadAllText(stampPath) == stamp) return folder;
 
         using var archive = ZArchive.Open(path) ?? throw new InvalidDataException("Unreadable game archive: " + path);
+        if (path.EndsWith(".lz4", StringComparison.OrdinalIgnoreCase) && !archive.IsKyl4)
+            throw new InvalidDataException("A .lz4 game archive must use KYL4: " + path);
         var gameRoot = FindGameRoot(archive);
         if (Directory.Exists(folder)) Directory.Delete(folder, true);
         Directory.CreateDirectory(System.IO.Path.Combine(folder, "sce_sys"));

@@ -1,148 +1,99 @@
-# Streamed DCBs: the GPU starts while the translation goes on
+# Streamed DCBs: the GPU starts while the scan goes on
 
-How the native backend (`src/graphics/native_gpu`) gets a title's graphics command buffer (DCB) onto
-the gfx ring before the whole of it is translated, why it matters, and what each part does. On by
-default in primary mode.
+The native backend (`src/graphics/native_gpu`) puts a title's graphics command buffer (DCB) on the gfx
+ring in parts, before the whole of it is scanned. This page describes the parts and the rules that keep
+them from hanging the ring.
 
-## Why
+## What runs
 
-On the PS5 a title hands its DCB to the GPU and the CP starts on it at once. Here every DCB is
-translated first (`Pm4Translator::Translate`), and until this change the whole result went to the GPU
-as one CS only after the translation ended. In Gran Turismo 7 a DCB is ~100K dwords; its translation
-took 2-3.5 ms a frame, during which the gfx ring idled.
+A title's buffer runs from the title's own memory. `SafeForms::BufferScan` walks its packet headers,
+follows INDIRECT_BUFFER calls and chains, and builds a plan. The plan holds the segments the CP runs as
+written, each an IB2, and the cuts between them: an interrupt, a wait on a word the CPU writes, a register
+table the CP cannot load as written. `Pm4Forwarder` writes the packets of the cuts and the calls of the
+segments. A form the plan has no cut for stops the session, and the log names the form and its address.
 
-That delay is what made GT7 stutter. The flip trace (`KYTY_NATIVE_GPU_FLIP_TRACE`, columns
-`dcb_latency_ms`, `game_gap_ms`, `acb_gap_ms`) and the guest wait log (`KYTY_LONG_WAITS`,
-`KYTY_LOG_SUBMITS`) show GT7's frame loop:
+## Where a DCB is cut into parts
 
-1. the GPU finishes the DCB; the title's `PGL Event` thread gets the end-of-pipe event (filter -14);
-2. it wakes `GPUex`, which flips (`Flipx`) and submits the next DCB and its ACBs;
-3. `PGL Event` also runs two high-resolution timers (~8 ms apart) and follows vblank (filter -13).
+A buffer is cut only when the CP has run out of work. Before the CP waits for the next part it writes
+that part's number into the scratch page (`kStreamDryOffset`), which tells the scan that everything handed
+over so far has been read (`StreamDryLocked`). The scan checks this at the entry and the exit of each IB
+of the buffer. If the CP is out of work, the plan built so far goes to the ring as a part and the scan
+goes on after it. If the CP still has work, the scan runs on, and a buffer the GPU would not start earlier
+stays in one part.
 
-When the end-of-frame event lands in the wrong window relative to vblank and those timers, the title
-does not submit the next DCB at once but waits for the next vblank: a frame is lost (an interval of
-~33 ms). The later the event, the more often that happens. Neither the CPU clock, the GPU clock, the
-thread count (8C/16T), the presenter copy nor the tracker's interrupt path changed the rate; starting
-the GPU earlier did.
-
-GT7 race on the stock amdgpu, frames over 20 ms:
-
-| | over 20 ms |
-|---|---|
-| whole DCB, one CS | 2.0-3.3 % |
-| chunks, a CS each with a full preamble | 1.19 % (GPU +2 ms a frame) |
-| streamed, 16K-dword chunks | 1.68 % |
-| streamed, the title's segments | 1.49 % |
-
-The streamed forms cost little GPU time. Stray, which turned the camera at ~50 fps before, holds
-60 fps with them (frame 16.7 ms instead of 17.9).
-
-## Where a DCB is cut
-
-`LabelPipeline::TranslateChunks` inlines the DCB's INDIRECT_BUFFER calls and chains
-(`FlattenIndirectBuffers`) and cuts the inlined stream:
-
-- **The title's segments** (`KYTY_NATIVE_GPU_CHUNK=guest`, the default): `FlattenIndirectBuffers`
-  returns `marks`, where each buffer the top level calls or chains to begins and ends. GT7's DCB is 25
-  dwords of such calls; its command buffer is the buffers libSceAgc wrote and linked. The cut goes
-  there: the title itself breaks its stream at those points, so a cut never lands inside one of its
-  sequences. Segments under 1024 dwords join the next one. A DCB without calls (ASTRO BOT's are flat) is
-  not cut at all.
-- **A fixed size** (`KYTY_NATIVE_GPU_CHUNK_DW=N`): every N dwords at a packet boundary.
-
-Neither cuts inside a COND_EXEC's range. A buffer that cannot be inlined yet (a REWIND the title has
-not validated) is not chunked: it goes the usual way, which inlines it again itself.
-
-`KYTY_NATIVE_GPU_CHUNK=off` turns chunking off.
-
-Each chunk is translated as a buffer of its own; the translator's shadow carries the register state
-from one to the next.
+A part never ends inside a COND_EXEC's range or behind a gate. What the buffer's GPU work writes is
+noted at the buffer's end, for the scans of the buffers after it.
 
 ## The stream
 
-The chunks of one DCB run as one IB (`Shadow::StreamBegin`, `StreamFlushLocked`):
+The parts of one DCB run as one IB (`Shadow::StreamBegin`, `StreamFlushLocked`):
 
 ```
-head CS:   [chunk 0] [WAIT_REG_MEM counter >= 1 (PFP)] [CHAIN -> trampoline 1, 8 dw]
-slot A:    [WRITE_DATA done = 1] [chunk 1] [WAIT counter >= 2] [CHAIN -> trampoline 2]
-slot B:    [WRITE_DATA done = 2] [chunk 2]                       (last: no wait, no chain)
-trampoline n (scratch page): [INDIRECT_BUFFER CHAIN -> slot of chunk n, exact size] [NOP]...
+head CS:   [part 0] [WRITE_DATA dry = 1 (PFP)] [WAIT_REG_MEM counter >= 1 (PFP)] [CHAIN -> trampoline 1, 8 dw]
+slot A:    [WRITE_DATA done = 1] [part 1] [WRITE_DATA dry = 2] [WAIT counter >= 2] [CHAIN -> trampoline 2]
+slot B:    [WRITE_DATA done = 2] [part 2]                        (last: no wait, no chain)
+trampoline n (scratch page): [INDIRECT_BUFFER CHAIN -> slot of part n, exact size] [NOP]...
 ```
 
-1. The first chunk goes in an ordinary CS that ends with a WAIT_REG_MEM on a counter in the scratch page
+1. The first part goes in an ordinary CS that ends with a WAIT_REG_MEM on a counter in the scratch page
    (uncached, so the CPU's store reaches the CP) and a chain to trampoline 1. The wait runs on the PFP,
    which parses nothing past it until the counter is raised.
-2. Each later chunk is copied to a free IB slot (`NativeSubmitter::WriteStreamIb`; it never waits for a
-   busy slot: the submission still running may be the very one whose CP waits for this chunk). Its
-   trampoline gets a chain to it with the exact size, then the counter is raised. The CP, already
-   waiting, goes on.
-3. The last chunk ends without a wait: its trampoline chains to it, the CP returns to the ring, and the
+2. Each later part is copied to a free IB slot by `NativeSubmitter::WriteStreamIb`. It never waits for a
+   busy slot, because the submission holding that slot may be the one whose CP waits for this part. The
+   part's trampoline gets a chain to it with the exact size, then the counter is raised and the waiting CP
+   goes on.
+3. The last part ends without a wait: its trampoline chains to it, the CP returns to the ring, and the
    head CS's fence follows.
 
-The CP thus sees one continuous stream: no preamble between chunks, no context switch, no new job.
-The slots stay taken until the head CS completes.
+The CP sees one continuous stream, with no preamble, context switch or new job between parts. The slots
+stay taken until the head CS completes.
 
-Why trampolines: an INDIRECT_BUFFER packet carries the size of its target, and the size of chunk n is
-known only once it is translated. The chain at the end of chunk n-1 goes to a fixed 8-dword
-trampoline, and the trampoline, written when chunk n is ready, carries the exact size.
+The trampolines are there because an INDIRECT_BUFFER packet carries the size of its target, and the size
+of part n is known only once the part is laid out. The chain at the end of part n-1 goes to a fixed
+8-dword trampoline. The trampoline is written when part n is ready and carries the exact size.
 
 ### Rules that keep it from hanging
 
-Each was a hang before it was a rule.
+Each of these rules was added after a hang.
 
-- **Preamble from the start state.** `Translate` builds a buffer's preamble from the committed shadow,
-  i.e. the state where the buffer *ends*. For a whole DCB that is harmless (the title sets what it needs
-  at the start of a frame); a chunk's first draws continue the previous chunk's pass and got the targets
-  and formats of its last draws. GT7 hung on its first chunked frame with vertex waves stuck exporting.
-  Chunks take their preamble from the start state (`SetPreambleFromStart`); streamed chunks after the
-  first have none at all (`SetNoPreamble`).
-- **No stale source pieces.** A buffer inlined in `TranslateChunks` and inlined again in `Submit` would
-  run its direct runs (IB2s into guest memory) against the first inlining's layout. `Submit` drops a
-  `source` once it inlines the buffer itself.
-- **A trampoline is reused only once the CP is past it.** There are 60 trampolines; the translator runs
-  far ahead of the GPU (Stray has ~20 DCBs a flip). Each streamed chunk starts with a PFP WRITE_DATA of
-  its number, and `PublishStreamLocked` waits until the CP has entered the chunk that last used the
-  trampoline it is about to rewrite.
-- **One stream at a time.** A stream still open when the next chunked DCB of the same round begins is
-  ended first. With two open chains, the first CP followed a trampoline nobody had written yet (the PFP
-  then parsed zeros).
-- **Never block while the CP waits for us.** A submission that would wait for a busy slot while a stream
-  is open ends the stream first (`NativeSubmitter::SetBeforeBlockingWait`). A compute IB took a slot of
-  the stream, waited for the stream's head to finish, and the head waited for a chunk that came only
-  after that submission.
-- **A full gfx batch during a stream is the stream's next part**, not a CS of its own queued behind it.
-- **The chain always ends.** The worker flushes once more after its pump loop if a stream is still
-  open, so the CP is never left waiting.
+- Parts take their preamble from the start state (`SetPreambleFromStart`), and streamed parts after the
+  first have none (`SetNoPreamble`). `Forward` builds a buffer's preamble from the committed shadow, which
+  is the state where the buffer *ends*. A whole DCB does not mind, since the title sets what it needs at
+  the start of a frame. The first draws of a part continue the previous part's pass, though; they got the
+  targets and formats of the part's last draws, and vertex waves stuck exporting.
+- A trampoline is reused only once the CP is past it. There are 60 trampolines, and the worker runs far
+  ahead of the GPU. Each streamed part starts with a PFP WRITE_DATA of its number, and
+  `PublishStreamLocked` waits until the CP has entered the part that last used the trampoline it is about
+  to rewrite.
+- Only one stream is open at a time. A stream still open when the next DCB in parts of the same round
+  begins is ended first. With two open chains, the first CP followed a trampoline that had not been
+  written yet, and the PFP parsed zeros.
+- The worker never blocks while the CP waits for it. A submission that would wait for a busy slot while a
+  stream is open ends the stream first (`NativeSubmitter::SetBeforeBlockingWait`). In the hang, a compute
+  IB took a slot of the stream and waited for the stream's head to finish, while the head waited for a
+  part that came only after that submission.
+- A full gfx batch during a stream becomes the stream's next part. As a CS of its own it would queue
+  behind the stream.
+- If a stream is still open after the worker's pump loop, the worker flushes once more, so the CP is never
+  left waiting.
 
-When something does not fit (no free slot, a chunk longer than a slot, a buffer created since the head
-CS and so missing from its BO list), the chain is ended there and the rest goes as ordinary CSs.
+The chain is ended early when there is no free slot, when a part is longer than a slot, or when a buffer
+was created after the head CS and so is missing from its BO list. The rest then goes as ordinary CSs.
 
-## Switches and diagnostics
+## Diagnostics
 
 | | |
 |---|---|
-| `KYTY_NATIVE_GPU_CHUNK=guest\|off` | cut at the title's segments (default in primary mode) or not at all |
-| `KYTY_NATIVE_GPU_CHUNK_DW=N` | cut every N dwords instead (title default Gran Turismo 7: 16384) |
-| `KYTY_NATIVE_GPU_CHUNK_STREAM=0` | a CS per chunk, each with a preamble, instead of the stream (title default Gran Turismo 7) |
-| `KYTY_NATIVE_GPU_ACB_AHEAD=0` | the title's compute buffers wait for the rest of the DCB instead of being translated between its chunks |
-| `KYTY_NATIVE_GPU_ACB_THREAD=1` | a separate thread translates the title's compute buffers (off by default: the DCB worker translates them between chunks) |
-| `KYTY_NATIVE_GPU_CHUNK_COMPARE=1` | dumps the first chunked DCB translated whole and in chunks to `KYTY_NATIVE_GPU_DUMP_DIR` |
-| `KYTY_NATIVE_GPU_FLIP_STATS=1` | per-flip report: `graphics buffers per flip` (guest size, chunked, queued), `streamed DCB chunks so far` (chains ended early, waits for a trampoline, chains ended for a slot wait) |
+| `KYTY_NATIVE_GPU_ACB_AHEAD=0` | the title's compute buffers wait for the rest of the DCB instead of going between its parts |
+| `KYTY_NATIVE_GPU_FLIP_STATS=1` | per-flip report: `direct path per flip` (DCBs, parts, IB2s, waits, scan and layout time), `streamed DCB chunks so far` |
 | `KYTY_NATIVE_GPU_FLIP_TRACE=1` | `flips.csv` with `dcb_latency_ms` (title's submission to the GPU's end), `game_gap_ms` (that to its next DCB), `acb_gap_ms`, `acb_latency_max_ms`, `irq_timeouts` |
 | `KYTY_LOG_SUBMITS=1`, `KYTY_LONG_WAITS=<ms>` | the title's DCB/ACB submissions and blocking waits with thread names and CLOCK_MONOTONIC times |
 
-`KYTY_NATIVE_GPU_FLIP_TRACE=gpu` reads the GPU clock with COPY_DATA around each span. With GFXOFF on,
-such a read on a ring that idles stops the CP, and a stream idles while it waits for the next chunk:
-use `=1` with the stream.
+Use `KYTY_NATIVE_GPU_FLIP_TRACE=1` with the stream. The other value, `gpu`, reads the GPU clock with
+COPY_DATA around each span. With GFXOFF on, such a read on an idle ring stops the CP, and a stream idles
+while it waits for the next part.
 
 A hang in a stream shows in the CP registers (see `native-gpu-hang-debugging.md`; `umr -f navi10`
-reads them on the BC-250): `CP_IB1_BASE` at `0x400003fef840 + 32 * (n % 60)` is trampoline n
+reads them on the BC-250): `CP_IB1_BASE` at `0x400003fd7840 + 32 * (n % 60)` is trampoline n
 (`kIbVa + kIbSize - kScratchSize + 2112`), and a PFP header of `0xc0053c00` followed by `0xc0023f00`
 is the stream's wait and chain.
-
-## What it does not do yet
-
-Each chunk is a call of the translator of its own: inlining, residency, a pump. With GT7's ~15
-segments a frame the translation went from 2.6 to 3.8 ms. A translator that hands its output to the
-stream as it goes, in one pass over the DCB, would start the GPU after the first packets with no
-per-chunk cost. The mechanism above is what it would feed.

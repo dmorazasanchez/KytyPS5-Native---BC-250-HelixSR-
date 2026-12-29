@@ -1,0 +1,95 @@
+{
+  "credits": [
+    "Yharnam"
+  ],
+  "id": "PPSA26344",
+  "mods": [
+    {
+      "enabled": false,
+      "memory": [
+        {
+          "off": "0000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "offset": "17E8E00",
+          "on": "813F58C60D02751183BF28010000007508C5FA108714180000C5FA118718180000E9EC9CCCFF"
+        },
+        {
+          "off": "C5FA118718180000",
+          "offset": "14B2B0A",
+          "on": "E9F1623300909090"
+        }
+      ],
+      "name": "Infinite Health",
+      "type": "checkbox"
+    },
+    {
+      "enabled": false,
+      "memory": [
+        {
+          "off": "000000000000000000000000000000000000000000000000",
+          "offset": "17E9E00",
+          "on": "664181FEF8B575030F57C0C5FA108F18180000E9F28CCCFF"
+        },
+        {
+          "off": "C5FA108F18180000",
+          "offset": "14B2B02",
+          "on": "E9F9723300909090"
+        }
+      ],
+      "name": "One-Hit Kill",
+      "type": "checkbox"
+    },
+    {
+      "enabled": false,
+      "memory": [
+        {
+          "off": "00000000000000000000000000000000",
+          "offset": "17E9F00",
+          "on": "41BE9F860100478974BD20E9F3CE5AFF"
+        },
+        {
+          "off": "478974BD20",
+          "offset": "D96DFE",
+          "on": "E9FD30A500"
+        }
+      ],
+      "name": "Max All Resources",
+      "type": "checkbox"
+    },
+    {
+      "enabled": false,
+      "memory": [
+        {
+          "off": "0FB6B3E7EA3200",
+          "offset": "DE0723",
+          "on": "BEFFFFFFFF9090"
+        },
+        {
+          "off": "8D740001",
+          "offset": "DE0782",
+          "on": "31F69090"
+        },
+        {
+          "off": "BE01000000",
+          "offset": "DE0790",
+          "on": "BE00000000"
+        },
+        {
+          "off": "BE02000000",
+          "offset": "DE079F",
+          "on": "BE00000000"
+        },
+        {
+          "off": "0FB6B3E7EA3200",
+          "offset": "DE07AE",
+          "on": "31F69090909090"
+        }
+      ],
+      "name": "Uncapped FPS (Quality/Performance, 60 Hz)",
+      "type": "checkbox"
+    }
+  ],
+  "name": "Ghost of Y\u014dtei 02.002.000 \u2014 3 cheats (MC4 port)",
+  "notes": "Source: HEN-Cheats-Collection MC4 bb231811; converted to Kyty GoldHEN-style memory JSON. Section 0 executable writes. All off by default; not runtime tested on BC-250. Requires game restart to apply. Do not mix versions or execute all at once without validation. Uncapped FPS: tested against exact EBOOT bytes only; runtime validation pending. Makes rate selection request flip_rate 0 in all recognized original branches, no VRR mode changes; restart needed for multi-write patch.",
+  "process": "eboot.bin",
+  "version": "02.002.000"
+}

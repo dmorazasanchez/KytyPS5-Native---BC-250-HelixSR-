@@ -1,0 +1,139 @@
+{
+  "name": "Demon's Souls 01.007.000: 8 cheats and patches (all off)",
+  "id": "PPSA01341",
+  "version": "01.007.000",
+  "process": "eboot.bin",
+  "credits": [
+    "Wander",
+    "Yharnam"
+  ],
+  "notes": "Exact-version game-memory cheats only; no graphics or emulator changes. Health and souls: Wander SHN. Stamina: Yharnam MC4 decrypted to SHN. Requires fresh game launch. Bundled with KytyPS5 Native BC-250. Every entry starts off; turn entries on in the launcher's Cheats tab or with PS / F10 in game, then restart the game. Entries with a \"conflicts\" list write the same bytes: enable only one of them. Entries marked with an author come from the community collections listed in \"sources\".",
+  "verified_executable_sha256": "d499226cdc4b074eb8ec72ac03ad469bb80f48e580164c08157e6fd0c608c2c5",
+  "sources": [
+    {
+      "file": "curated/PPSA01341_01.007.000.json",
+      "author": "Wander, Yharnam",
+      "mods_kept": 3,
+      "sha256": "e607c044a52c1acc27ff129758ef4666ff62909ba37647bb0cfa91a753c6eb28"
+    },
+    {
+      "file": "hen-cheats-collection/PPSA01341_01.007.000_2894708b.mc4",
+      "author": "Yharnam",
+      "mods_kept": 5,
+      "sha256": "06c6087f9b932e58a71fd6a5250126e6ab0067def9bd654ec2587677c99196e6",
+      "source": "https://github.com/TeeKay87/HEN-Cheats-Collection/tree/master/cheats"
+    },
+    {
+      "file": "hen-cheats-collection/PPSA01341_01.007.000_a0e88510.shn",
+      "author": "Wander",
+      "mods_kept": 0,
+      "sha256": "fa10a1f885327d9f75c0b76e4dbaed54b5e8bb910396ff650c5650256dc44754",
+      "source": "https://github.com/TeeKay87/HEN-Cheats-Collection/tree/master/cheats"
+    }
+  ],
+  "mods": [
+    {
+      "name": "Infinite Health",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "1E7BB50",
+          "on": "80BB8400000000750FC783100700000F270000E9E89D4AFE4489AB10070000E9DC9D4AFE",
+          "off": "000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "325949",
+          "on": "E90262B5019090",
+          "off": "4489AB10070000"
+        }
+      ]
+    },
+    {
+      "name": "Infinite Stamina",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "32B2A0",
+          "on": "41BCB80B0000",
+          "off": "41BC9CFFFFFF"
+        },
+        {
+          "offset": "32B2BE",
+          "on": "90909090",
+          "off": "440F4DE0"
+        }
+      ]
+    },
+    {
+      "name": "9999999 Souls On Gain",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "1E7BA50",
+          "on": "C787800000007F969800E9B1A75DFE",
+          "off": "000000000000000000000000000000"
+        },
+        {
+          "offset": "45620A",
+          "on": "E94158A20190",
+          "off": "898780000000"
+        }
+      ]
+    },
+    {
+      "name": "Untouchable (Yharnam)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "378DC9",
+          "on": "90909090909090",
+          "off": "41FF9090030000"
+        }
+      ]
+    },
+    {
+      "name": "Infi MP (Yharnam)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "3259F2",
+          "on": "909090",
+          "off": "0F4CC6"
+        }
+      ]
+    },
+    {
+      "name": "Infi Items (Yharnam)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "4343C4",
+          "on": "9090909090",
+          "off": "E8979A0000"
+        }
+      ]
+    },
+    {
+      "name": "Infi Weapons & Armor Durability (Yharnam)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "44471D",
+          "on": "9090",
+          "off": "FFCF"
+        }
+      ]
+    },
+    {
+      "name": "Max Souls (Yharnam)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "456200",
+          "on": "909090",
+          "off": "0F42D1"
+        }
+      ]
+    }
+  ]
+}

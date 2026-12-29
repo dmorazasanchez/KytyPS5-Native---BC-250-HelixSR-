@@ -1,0 +1,7 @@
+# Native offline trainer
+
+A BC-250 native story-mode trainer adapter. The library uses the loader's original file-backed executable reader after exact profile and executable verification. A bounded scan locally reconstructs the native handler map, verifies its fingerprint, and independently checks the live mapped image before installing the existing guarded script lease. No executable dump, generated instruction table, proprietary patch file or game asset is needed to build this library. Nothing is written to the game archive. The existing external all-weapons patch is not included; its action remains unavailable if the compatible patch is missing. Offline mode and the exact supported executable are mandatory.
+
+Build: `make -C trainer`. CPU-only local fixture tests: `make -C trainer check ELF=/path/to/your/own/supported.elf`. The optional integration fixture needs locally prepared patch data via stdin; it is not distributed.
+
+Attribution: Kerosene by ACDevkit and contributors, MIT, https://github.com/ACDevkit/Kerosene, commit a4721fd9c3dfb6765d0f4fc1e4c337f1d3a93914 (vehicle names and typed SDK adaptation). Numeric native IDs from ScriptHook VI NativeDB by modpapi and contributors, CC BY 4.0, https://github.com/modpapi/scripthook-vi, commit d19b57468378d7272b20da71fdc5cc53b72175fc; transformed to a sorted ID-only list. Licence texts included. No ScriptHook engine code or third-party PRX is included. Original emulator integration and local scanner are distributed under the repository GPL-2.0-or-later terms.

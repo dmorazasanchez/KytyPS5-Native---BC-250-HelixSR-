@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using System.Runtime.InteropServices;
 using ZstdSharp;
 
 namespace KytyPS5;
@@ -53,10 +54,28 @@ internal static class GameArchiveVerification
             "Archives containing a game subfolder pass the native virtual directory without extraction");
         check(Game.Scan(new Preferences { GameFolders = [extracted] }).Count == 2,
             "Archives beside an extracted executable remain discoverable");
+        var lz = Path.Combine(library, "LZ4 nested.zar");
+        WriteArchive(lz, "LZ4 game", "05.000.000", nestedRoot: true, lz4: true);
+        var lzGame = Game.Read(lz);
+        check(lzGame.Name == "LZ4 game" && lzGame.Version == "05.000.000", "KYL4 compressed metadata loads");
+        check(Game.Scan(new Preferences { GameFolders = [lz] }).Single().Path == lz, "KYL4 appears in game library");
+        check(KytyBridge.Build(lz, lzGame.TitleId).Arguments[1] == lz + "!/Game folder", "KYL4 nested root passes through to native runtime");
+        var renamed = Path.Combine(library, "ゲーム archive.lz4");
+        File.Move(lz, renamed);
+        check(Game.Scan(new Preferences { GameFolders = [renamed] }).Single().Name == "LZ4 game" &&
+            KytyBridge.Build(renamed, lzGame.TitleId).Arguments[1] == renamed + "!/Game folder",
+            "A valid KYL4 archive can use the .lz4 extension");
+        var wrongCodec = Path.Combine(library, "standard.lz4");
+        File.Copy(archive, wrongCodec);
+        check(Game.Scan(new Preferences { GameFolders = [wrongCodec] }).Count == 0,
+            "The .lz4 extension requires the KYL4 archive structure");
     }
 
+    [DllImport("liblz4.so.1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int LZ4_compress_default(byte[] source, byte[] destination, int sourceSize, int destinationCapacity);
+
     // A small, independently laid out version-1 ZArchive with one compressed 64 KiB block.
-    private static void WriteArchive(string path, string title, string version, bool withIcon = true, bool withEboot = true, bool nestedRoot = false)
+    private static void WriteArchive(string path, string title, string version, bool withIcon = true, bool withEboot = true, bool nestedRoot = false, bool lz4 = false)
     {
         var param = Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(new {
             titleId = "PPSATEST1", contentVersion = version,
@@ -67,6 +86,13 @@ internal static class GameArchiveVerification
         param.CopyTo(block, 8); icon.CopyTo(block, 8 + param.Length);
         using var compressor = new Compressor();
         var compressed = compressor.Wrap(block).ToArray();
+        if (lz4)
+        {
+            var temp = new byte[block.Length + 1024];
+            var size = LZ4_compress_default(block, temp, block.Length, temp.Length);
+            if (size <= 0 || size >= block.Length) throw new InvalidDataException("Fixture compression failed");
+            compressed = temp[..size];
+        }
         using var output = new FileStream(path, FileMode.Create, FileAccess.Write);
         void U32(uint value) { Span<byte> bytes = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(bytes, value); output.Write(bytes); }
         void U64(ulong value) { Span<byte> bytes = stackalloc byte[8]; BinaryPrimitives.WriteUInt64BigEndian(bytes, value); output.Write(bytes); }
@@ -78,7 +104,7 @@ internal static class GameArchiveVerification
         var namesOffset = (ulong)output.Position;
         var names = new MemoryStream();
         uint Name(string name) { var offset = (uint)names.Position; var bytes = Encoding.UTF8.GetBytes(name); names.WriteByte((byte)bytes.Length); names.Write(bytes); return offset; }
-        var rootName = Name(""); var ebootName = Name("eboot.bin"); var sysName = Name("sce_sys"); var paramName = Name("param.json"); var iconName = Name("icon0.png");
+        const uint rootName = 0x7FFFFFFF; var ebootName = Name("eboot.bin"); var sysName = Name("sce_sys"); var paramName = Name("param.json"); var iconName = Name("icon0.png");
         var folderName = Name("Game folder");
         output.Write(names.ToArray());
         var treeOffset = (ulong)output.Position;
@@ -92,6 +118,7 @@ internal static class GameArchiveVerification
         var total = (ulong)output.Position + 144;
         U64(0); U64((ulong)compressed.Length); U64(recordsOffset); U64(40);
         U64(namesOffset); U64((ulong)names.Length); U64(treeOffset); U64(treeSize);
-        output.Write(new byte[64]); U64(total); U32(0x61BF3A01); U32(0x169F52D6);
+        U64(total - 144); U64(0); U64(total - 144); U64(0);
+        output.Write(new byte[32]); U64(total); U32(lz4 ? 0x4B594C34u : 0x61BF3A01u); U32(0x169F52D6);
     }
 }

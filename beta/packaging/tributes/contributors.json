@@ -1,0 +1,26 @@
+[
+  {
+    "id": "superkeka",
+    "name": "Superkeka",
+    "title": "The Architect of Worlds",
+    "file": "superkeka.md",
+    "description": "Led the upstream KytyPS5-Native project and its native PS5 emulation work on the BC-250.",
+    "repository": "https://github.com/superkeka/KytyPS5-Native"
+  },
+  {
+    "id": "mastag",
+    "name": "MastaG",
+    "title": "The Smith of Silicon",
+    "file": "mastag.md",
+    "description": "Developed BC-250 memory allocation, GPU mapping and APR streaming changes tracked in the Beta 16 integration.",
+    "repository": "https://github.com/MastaG/KytyPS5-Native"
+  },
+  {
+    "id": "lonewolf0622",
+    "name": "Lonewolf0622",
+    "title": "The Weaver of Light",
+    "file": "lonewolf0622.md",
+    "description": "Created HelixSR, the temporal reconstruction project used by the launcher’s optional Helix integration.",
+    "repository": "https://github.com/lonewolf0622/HelixSR"
+  }
+]

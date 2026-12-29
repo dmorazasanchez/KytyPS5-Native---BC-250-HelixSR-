@@ -1,0 +1,410 @@
+{
+  "name": "Marvel's Wolverine 01.001.005: 12 cheats and patches (all off)",
+  "id": "PPSA03671",
+  "version": "01.001.005",
+  "process": "eboot.bin",
+  "credits": [
+    "zer0day",
+    "Celogamez",
+    "Wander"
+  ],
+  "notes": "Bundled with KytyPS5 Native BC-250. Every entry starts off; turn entries on in the launcher's Cheats tab or with PS / F10 in game, then restart the game. Entries with a \"conflicts\" list write the same bytes: enable only one of them. Entries marked with an author come from the community collections listed in \"sources\".",
+  "verified_executable_sha256": "3f15c99ec93aaf827b2d0338ee730400be12ebc7c20ebfe76773597d015f5497",
+  "sources": [
+    {
+      "file": "hen-cheats-collection/PPSA03671_01.001.005_50d8b46b.json",
+      "author": "zer0day",
+      "mods_kept": 8,
+      "sha256": "24e781b97eb7aa179098a4a1d8c506f487d97f06b0028b2b1152d3189d884b78",
+      "source": "https://github.com/TeeKay87/HEN-Cheats-Collection/tree/master/cheats"
+    },
+    {
+      "file": "hen-cheats-collection/PPSA03671_01.001.005_8154f2e0.mc4",
+      "author": "Celogamez",
+      "mods_kept": 3,
+      "sha256": "8e0ead41c4552a1e3860bb4c2d55bbb21d0185a1f18404c646965ef20fad8826",
+      "source": "https://github.com/TeeKay87/HEN-Cheats-Collection/tree/master/cheats"
+    },
+    {
+      "file": "hen-cheats-collection/PPSA03671_01.001.005_d02e93c8.mc4",
+      "author": "Wander",
+      "mods_kept": 1,
+      "sha256": "d05b7944a9282a2e07dd1a335aded1336b94ebd7ec298bd80811d8110f2b2120",
+      "source": "https://github.com/TeeKay87/HEN-Cheats-Collection/tree/master/cheats"
+    }
+  ],
+  "mods": [
+    {
+      "name": "60 FPS (60 Hz) (zer0day)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "9B7C0C8",
+          "on": "00007042",
+          "off": "0000F041"
+        },
+        {
+          "offset": "BEAAFF0",
+          "on": "00000000",
+          "off": "00000000"
+        },
+        {
+          "offset": "3F773C0",
+          "on": "75",
+          "off": "75"
+        },
+        {
+          "offset": "3F846FC",
+          "on": "75",
+          "off": "75"
+        },
+        {
+          "offset": "3F84B56",
+          "on": "75",
+          "off": "75"
+        }
+      ]
+    },
+    {
+      "name": "God Mode (zer0day)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "1BAD908",
+          "on": "909090909090909090",
+          "off": "C4E2719D8FF0010000"
+        },
+        {
+          "offset": "1BAD911",
+          "on": "C5F828C1",
+          "off": "C5F25DC0"
+        }
+      ]
+    },
+    {
+      "name": "One Hit Kill - BotHealth runtime (zer0day)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "48038A1",
+          "on": "4C8D1D908F87044C39D8E941000000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "48038F1",
+          "on": "0F845CFFFFFFC5F25CC0E9A2020000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "4803853",
+          "on": "C5F857C0E946030000",
+          "off": "CCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "4803BA2",
+          "on": "C5FA114DF4E921FDFFFF",
+          "off": "CCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "48038C4",
+          "on": "E9D8FFFFFF90909090",
+          "off": "C5F25CC0C5FA114DF4"
+        }
+      ]
+    },
+    {
+      "name": "Infinite Item Charges (zer0day)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "4C4F486",
+          "on": "E9C600000090909090",
+          "off": "8B4748483D00001000"
+        }
+      ]
+    },
+    {
+      "name": "Max Resources / XP (zer0day)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "5CC0A91",
+          "on": "4C8B184D8B5B30E9E4060000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC1181",
+          "on": "4D85DB0F84D72D0000E932060000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC17C1",
+          "on": "450FB65370E9F6050000",
+          "off": "CCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC1DC1",
+          "on": "4584D20F8497210000E942010000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC1F11",
+          "on": "837808000F8E46200000E9111E0000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC3D31",
+          "on": "C740089F860100C3",
+          "off": "CCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC3F61",
+          "on": "C3",
+          "off": "CC"
+        },
+        {
+          "offset": "5CC4091",
+          "on": "E8FBC9FFFF8B4808E97D7F0100",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CDC014",
+          "on": "E97880FEFF",
+          "off": "8B4808EB02"
+        },
+        {
+          "offset": "5CC5041",
+          "on": "E84BBAFFFF8B4808E99D700100",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CDC0E4",
+          "on": "E9588FFEFF",
+          "off": "8B4808EB02"
+        },
+        {
+          "offset": "5CC50A1",
+          "on": "E8EBB9FFFF8B7008E91E710100",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CDC1C5",
+          "on": "E9D78EFEFF",
+          "off": "8B7008EB02"
+        },
+        {
+          "offset": "5CC7A81",
+          "on": "4C8B5B30E907000000",
+          "off": "CCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC7A91",
+          "on": "4D85DB0F84570F0000E922020000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC7CC1",
+          "on": "450FB65370E926030000",
+          "off": "CCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC7FF1",
+          "on": "4584D20F84F7090000E952000000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC8051",
+          "on": "41BD9F860100E995090000",
+          "off": "CCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CC89F1",
+          "on": "4489EB45896F08E9F73F0100",
+          "off": "CCCCCCCCCCCCCCCCCCCCCCCC"
+        },
+        {
+          "offset": "5CDC9ED",
+          "on": "E98FB0FEFF9090",
+          "off": "4489EB45896F08"
+        }
+      ]
+    },
+    {
+      "name": "Infinite Rage (zer0day)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "1E7B070",
+          "on": "90909090",
+          "off": "C5F25DCB"
+        },
+        {
+          "offset": "1E7BEE1",
+          "on": "90909090",
+          "off": "C5FA5DC1"
+        },
+        {
+          "offset": "1E7C20F",
+          "on": "90909090",
+          "off": "C5FA5DC1"
+        },
+        {
+          "offset": "1E7C2FD",
+          "on": "90909090",
+          "off": "C5FA5DC1"
+        },
+        {
+          "offset": "1E7C5D0",
+          "on": "90909090",
+          "off": "C5FA5DC1"
+        },
+        {
+          "offset": "1E7DAEA",
+          "on": "C5FA1001",
+          "off": "C5FA5D01"
+        },
+        {
+          "offset": "1E80265",
+          "on": "90909090",
+          "off": "C5FA5DC1"
+        },
+        {
+          "offset": "1E8042C",
+          "on": "C5F828C3",
+          "off": "C5E25DC1"
+        },
+        {
+          "offset": "1E80A01",
+          "on": "90909090",
+          "off": "C5FA5DC2"
+        },
+        {
+          "offset": "1E81241",
+          "on": "C5FA1001",
+          "off": "C5FA5D01"
+        },
+        {
+          "offset": "1E8500C",
+          "on": "90909090",
+          "off": "C5FA5DC1"
+        }
+      ]
+    },
+    {
+      "name": "Infinite Special Techniques (zer0day)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "1F88C6D",
+          "on": "C5F857C09090909090",
+          "off": "C5FA588402C8000000"
+        },
+        {
+          "offset": "1F8429A",
+          "on": "C5F057C99090909090",
+          "off": "C5FA104DACC5F25CC8"
+        }
+      ]
+    },
+    {
+      "name": "Unlock All Suits (zer0day)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "1A4BB16",
+          "on": "B801000000",
+          "off": "E875C05200"
+        },
+        {
+          "offset": "1A4BB32",
+          "on": "48B80103030303050403",
+          "off": "48B80102020202050403"
+        },
+        {
+          "offset": "1A4BB56",
+          "on": "C6433803",
+          "off": "C6433802"
+        },
+        {
+          "offset": "1A7656C",
+          "on": "48B80103030303050403",
+          "off": "48B80102020202050403"
+        },
+        {
+          "offset": "223F1C5",
+          "on": "9090",
+          "off": "7434"
+        },
+        {
+          "offset": "223F1E1",
+          "on": "9090",
+          "off": "741C"
+        },
+        {
+          "offset": "223F1D5",
+          "on": "9090",
+          "off": "7428"
+        }
+      ]
+    },
+    {
+      "name": "God Mode (Celogamez)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "1BAD268",
+          "on": "9090909090",
+          "off": "E84369C502"
+        }
+      ]
+    },
+    {
+      "name": "Infinite Health (Celogamez)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "5F23DB0",
+          "on": "4983FC087505C5FA104360C5FA1183D0000000E9A8F78DFE",
+          "off": "000000000000000000000000000000000000000000000000"
+        },
+        {
+          "offset": "4803568",
+          "on": "E943087201909090",
+          "off": "C5FA1183D0000000"
+        }
+      ]
+    },
+    {
+      "name": "Infinite Special Attacks (Celogamez)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "5F23880",
+          "on": "C783C800000000000000E91C0A06FC",
+          "off": "000000000000000000000000000000"
+        },
+        {
+          "offset": "1F842A3",
+          "on": "E9D8F5F903909090",
+          "off": "C5FA118BC8000000"
+        }
+      ]
+    },
+    {
+      "name": "Instant Rage after receiving damage (Wander)",
+      "enabled": false,
+      "memory": [
+        {
+          "offset": "5F23980",
+          "on": "C7839801000000C07944E9ADCAF5FB",
+          "off": "000000000000000000000000000000"
+        },
+        {
+          "offset": "1E80434",
+          "on": "E947350A04909090",
+          "off": "C5FA118398010000"
+        }
+      ]
+    }
+  ]
+}
