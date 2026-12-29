@@ -2,10 +2,25 @@
 
 All notable changes to **KytyPS5 Native BC-250** are documented in this file.
 
-## [Unreleased]
+## [0.2.1] - 2026-12-30
 
-- Two PS5 library functions from MastaG's line that the merge for 0.2.0 had left out: `sceAmprAmmCommandBufferRemapIntoPrt` and the second name of the wait-on-address size query (both by nmzik). 0.1.9 did not have them either; no game we tested asks for them.
-- `virtual_memory_allocation_tests` compiles again (it stopped GitHub's build of 0.2.0).
+### Native inline QSSR upscaler (user-supplied PRX)
+- Added native inline QSSR upscaler (`KYTY_UPSCALER=qssr`, live-switchable in the PS menu and selectable in the launcher): runs a user-supplied `libScePsmlMfsr2b.prx` directly on BC-250 KFD compute with zero staging copies and no Wine/Proton helper (`~164 MiB` at 4K, `~2.9 ms`/frame; `~395 MiB` lighter than HLX DLSS).
+- Clean-room user-supplied setup (zero proprietary PRX bundled, enforced automatically by `check-package.py`):
+  - Launcher GUI: **Settings → Updates → QSSR (Native ML — User-Supplied PRX)** status and **Add / Manage QSSR PRX** modal.
+  - CLI: `AppRun --setup-qssr <prx | .lz4.zar | .zar | folder>` and `--import-upscalers --qssr <path>`.
+  - Bundled self-contained `tools/qssr/extract-qssr.py` with direct `.prx` verification and pure-Python LZ4 / Python 3.14 `compression.zstd` fallbacks.
+  - `doctor.py` reports `optional.qssr`, `updater.py` supports `import-qssr` / `remove-qssr` / `status`, and `selector-relocated.sh` falls back cleanly to game-native upscaling with setup guidance when no PRX is installed.
+
+### Native KFD FSR 3.1.4 Frame Generation (no Vulkan bridge on Direct Present)
+- Added native BC-250 KFD compute FSR 3.1.4 Frame Generation backend (`Fsr3Driver`) for Direct Present without a Vulkan bridge.
+- Expanded KFD FG to support 8-bit `BGRA8`, 10-bit `A2B10G10R10` SDR and HDR PQ, fixed 2x and dynamic-phase (`Give`/`GenerateAt`) generation, and accurate KFD memory budgeting (`Fsr3::KfdBytesFor`).
+- Fixed DRM handle close, KFD eviction stalls, arena coherency, stale scan-out frame reaping under VRAM pressure, and automatic async Vulkan FSR 3 handoff if Direct Present falls back to a Vulkan FIFO swapchain.
+
+### Direct presentation & upstream MastaG `bc250` sync
+- Integrated Direct presentation through Gamescope with `WaitUntilSafeForRendering` hold, HUD plane, 1080p HUD scaling, zero-copy frame generation, listener race fixes, and scan-out VRAM budget guard (`KYTY_DIRECT_PRESENT=1` enabled by default for GTA VI).
+- Rebased on MastaG `bc250` (`af1d316f2`) + PRs `#91`–`#96`: `KYTY_NATIVE_GPU_EMIT_STOP` on compute buffers (`#96`), settled vblank length & stall recovery for dynamic FG (`#95`), multi-pad DualSense audio (`#94`) and 3.5 mm headphone routing (`#92`), light bar restore (`#93`), and MAKO HUD-less scaling (`#79`/`#91`).
+- Added AMPR `SCE_KERNEL_ERROR_EBUSY`/`EPERM` handling, lazy ZArchive cache initialization (`KYTY_ZAR_ONE_READ`), AJM sound memory table live switch, APR/AMM targeted worker wakeups, and `main-core-env.py` JSON `game.version` fallback.
 
 ## [0.2.0] - 2026-12-22
 

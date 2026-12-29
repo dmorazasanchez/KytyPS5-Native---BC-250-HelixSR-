@@ -1,3 +1,38 @@
+# KytyPS5 Native BC-250 0.2.1
+
+## Highlights
+
+- **Native inline QSSR upscaler (`KYTY_UPSCALER=qssr`, user-supplied PRX).** Runs Sony's QSSR (`libScePsmlMfsr2b.prx`) directly on BC-250 KFD compute inside the game's command stream with zero staging copies and no Wine/Proton helper (`~164 MiB` at 4K, `~2.9 ms`/frame — `~395 MiB` lighter than HLX DLSS). Switchable live in the PS button menu alongside HLX FSR 4 and DLSS.
+- **Clean-room user-supplied QSSR PRX import.** Because `libScePsmlMfsr2b.prx` cannot be redistributed for licensing reasons, KytyPS5 never bundles it. Add your own `libScePsmlMfsr2b.prx` (or extract it from your Control Resonant `.lz4.zar`/`.zar` archive or folder) via **Settings → Updates → Add QSSR PRX**, `./KytyPS5-Native-BC-250-0.2.1-x86_64.AppImage --setup-qssr <path>`, or `--import-upscalers --qssr <path>`. If not installed, selecting QSSR falls back cleanly to the game's own upscaler with setup instructions.
+- **Native KFD FSR 3.1.4 Frame Generation (no Vulkan bridge on Direct Present).** Runs FSR 3.1.4 optical flow and interpolation directly on KFD compute with support for 8-bit `BGRA8`, 10-bit `A2B10G10R10` SDR/HDR PQ, fixed 2x and dynamic-phase generation, accurate KFD memory budgeting (`Fsr3::KfdBytesFor`), stale scan-out frame reaping under VRAM pressure, and automatic async Vulkan FSR 3 handoff if Direct Present falls back to a Vulkan FIFO swapchain.
+- **Direct presentation through Gamescope & MastaG `bc250` sync.** Direct display presentation (`KYTY_DIRECT_PRESENT=1` for GTA VI), `WaitUntilSafeForRendering` hold, HUD plane, zero-copy frame generation, scan-out VRAM budget guard, and upstream fixes through MastaG `#91`–`#96` (`KYTY_NATIVE_GPU_EMIT_STOP` on compute buffers, DualSense multi-pad & 3.5 mm headphone routing, light-bar restore, dynamic cadence stall recovery, AMPR `EBUSY`/`EPERM` handling, lazy ZArchive cache init, and AJM sound memory live switch).
+- **Runs on glibc 2.38+.** Main core and launcher stay at glibc 2.38 with zero external `libstdc++` requirement; the v0.1.9 TAA core stays included for non-PSSR TAA / FSR 3 inputs.
+
+## Install or update
+
+- **AppImage:** `chmod +x KytyPS5-Native-BC-250-0.2.1-x86_64.AppImage` and start it. Without FUSE, add `--appimage-extract-and-run`.
+- **Portable:** extract `KytyPS5-Native-BC-250-0.2.1-x86_64.tar.gz` and run `./AppRun`.
+- **From 0.2.0 / 0.1.x:** the built-in updater (**Settings → Updates**) offers 0.2.1 with SHA-256 verification and automatic rollback backup. Saves, settings, and imported HelixSR files stay intact.
+- **Optional QSSR setup (bring your own PRX):** open **Settings → Updates → Add QSSR PRX** or run:
+  ```bash
+  ./KytyPS5-Native-BC-250-0.2.1-x86_64.AppImage --setup-qssr /path/to/libScePsmlMfsr2b.prx
+  # or extract directly from your Control Resonant .lz4.zar / .zar / folder:
+  ./KytyPS5-Native-BC-250-0.2.1-x86_64.AppImage --setup-qssr /path/to/ControlResonant.lz4.zar
+  ```
+- For the per-game zswap shrinker, install the optional helper once: `--install-zswap-helper`.
+
+## Good to know
+
+- **No proprietary files bundled:** No games, keys, firmware, Sony `libScePsmlMfsr2b.prx`, HelixSR files, DLSS models, or Lossless Scaling files are included. Package checks automatically enforce zero `.prx` files in the release.
+- **PPSA38500 (01.002.001)** stays on 0.1.9's core and settings unless Native-motion, MAKO, LSFG, or QSSR is selected.
+- See [VALIDATION-0.2.1.md](VALIDATION-0.2.1.md) for what was measured on BC-250 hardware and what was not tested.
+
+## Credits
+
+Superkeka, MastaG, Etisare / erewego, Lonewolf0622 (HelixSR), nmzik and the KytyPS5 contributors, humdrum725, Teo, Cralant, txjc06, Sferralove, huntyh, onlinermm, moi952, Kim Hagen, kalpak, addigaz, ebowwa, Antonio Maglione, Connor Howell, Eugenio Segala (MAKO), and everyone named in the changelog and commit history.
+
+---
+
 # KytyPS5 Native BC-250 0.2.0
 
 ## Highlights

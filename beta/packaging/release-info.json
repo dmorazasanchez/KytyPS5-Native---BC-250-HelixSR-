@@ -1,12 +1,13 @@
 {
-  "version": "0.2.0-qssr-kfd-20261230",
-  "validation_status": "Core unit tests (picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests), packaging tests, launcher --verify, package/ABI/hash/anti-PRX checks, BC-250 hardware bench (8-bit + bit-exact 10-bit PQ), and live BC-250 gameplay (GTA VI 4K QSSR+KFD FG 60 FPS, ASTRO BOT 10-bit KFD FG, Ghost of Yotei 4K zero-copy QSSR) passed",
+  "version": "0.2.1",
+  "validation_status": "Core unit tests (picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests), 65 packaging tests, 300 launcher self-tests, 250 package/ABI/hash/anti-PRX checks, BC-250 hardware bench (8-bit + bit-exact 10-bit PQ), and live BC-250 gameplay (PPSA01547 4K QSSR+KFD FG 60 FPS, ASTRO BOT 10-bit KFD FG, Ghost of Yotei 4K zero-copy QSSR) passed; see VALIDATION-0.2.1.md",
   "changes": [
     "Native inline QSSR upscaler (KYTY_UPSCALER=qssr, live-switchable in PS menu): runs user-supplied libScePsmlMfsr2b.prx directly on BC-250 KFD compute with zero staging copies (~164 MiB at 4K, ~2.9 ms/frame; ~395 MiB lighter than HLX DLSS)",
-    "User-supplied QSSR PRX import (clean-room, zero proprietary PRX bundled): Settings > Updates GUI modal, AppRun --setup-qssr <prx | .zar | folder>, --import-upscalers --qssr, and pure-Python LZ4/Zstd fallback in tools/qssr/extract-qssr.py",
+    "Clean-room user-supplied QSSR PRX import (zero proprietary PRX bundled): Settings > Updates GUI modal, AppRun --setup-qssr <prx | .zar | folder>, --import-upscalers --qssr, and pure-Python LZ4/Zstd fallback in tools/qssr/extract-qssr.py",
     "Native KFD FSR 3.1.4 Frame Generation (no Vulkan bridge on Direct Present): supports 8-bit BGRA8, 10-bit A2B10G10R10 SDR/HDR PQ, fixed 2x and dynamic-phase generation, accurate KFD memory budgeting (Fsr3::KfdBytesFor), stale scan-out frame reaping, and automatic async Vulkan FSR 3 handoff on FIFO swapchain fallback",
-    "Main core: Superkeka's direct GPU backend merged with MastaG bc250 #96, AMPR EBUSY/EPERM fix, Direct Present, and Cralant's LSFG backend",
-    "Second core (kyty_emulator_taa): v0.1.9 with its GPU lock-up fixed, for HelixSR and FSR 3 frame generation on a game's own TAA / FSR 3 inputs, and for PPSA38500",
+    "Direct presentation through Gamescope with WaitUntilSafeForRendering hold, HUD plane, zero-copy frame generation, and scan-out VRAM budget guard (rebased on mastag/bc250 through #91/#92/#93/#94/#95/#96)",
+    "AMPR EBUSY/EPERM fixes, compute-buffer KYTY_NATIVE_GPU_EMIT_STOP (#96), DualSense multi-pad & 3.5 mm headphone fixes (#92/#94), lazy ZArchive cache init, AJM sound memory live switch, and APR/AMM worker wakeup fixes",
+    "Second core (kyty_emulator_taa): unchanged v0.1.9 TAA core for HelixSR and FSR 3 frame generation on non-PSSR TAA / FSR 3 inputs, and for PPSA38500",
     "Default routes need glibc 2.38 and no particular libstdc++; Zswap shrinker Auto on only for Ghost of Yotei, Demon's Souls and Marvel's Wolverine"
   ],
   "limitations": [
@@ -18,11 +19,11 @@
     "The per-game zswap shrinker needs the optional helper (--install-zswap-helper)."
   ],
   "validation": {
-    "core_tests": "picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests passed",
-    "packaging_tests": "all beta/packaging unit test files (selector, main-core-env, updater+QSSR, doctor, pacing, WinMap, MastaG defaults, skip-guard) passed",
-    "launcher_verify": "launcher --verify passed with QSSR UI and updater status checks",
-    "package_audit": "check-package.py (including zero bundled PRX enforcement and --setup-qssr test), check-native-abi.py, file hashes, and path-leak scan passed",
-    "games": "GTA VI PPSA01547 4K QSSR+KFD FG (locked 60.00 FPS, 316 MiB), ASTRO BOT 10-bit KFD FG (50.5 MiB), Ghost of Yotei TAA 4K zero-copy QSSR (163 MiB)",
+    "core_tests": "6/6 core test suites (picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests) passed",
+    "packaging_tests": "65/65 tests across all beta/packaging test files passed",
+    "launcher_verify": "300 checks passed; 145 native settings retained",
+    "package_audit": "250/250 checks in check-package.py (including zero bundled PRX enforcement and --setup-qssr test), check-native-abi.py, file hashes, and path-leak scan passed",
+    "games": "see VALIDATION-0.2.1.md",
     "trainer": "integrated offline trainer unchanged from v0.1.9 (local in-memory guard derivation)",
     "external_weapon_patch": "not bundled"
   }

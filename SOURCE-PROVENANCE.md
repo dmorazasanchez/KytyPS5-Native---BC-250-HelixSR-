@@ -1,3 +1,10 @@
+# v0.2.1 public release
+
+- **Main core** (`emulator/elf/kyty_emulator_native` and `kyty_emulator_gta_vi`, the same file) and **launcher**: built cleanly from the tagged `v0.2.1` source (`Clang/lld` Release with `-ffile-prefix-map`, `KYTY_PORTABLE_LIBM=ON`, `KYTY_STATIC_CXX_RUNTIME=ON`; max `GLIBC_2.38`, zero `GLIBCXX`). Includes Direct presentation through Gamescope, MastaG `bc250` sync (`af1d316f2` + `#91`–`#96`), native inline QSSR runtime, and native KFD FSR 3.1.4 Frame Generation (8-bit + 10-bit PQ).
+- **Clean-room QSSR extractor** (`tools/qssr/extract-qssr.py`): original Python script with pure-Python LZ4 and stdlib Zstd fallbacks. **Zero proprietary Sony PRX files (`libScePsmlMfsr2b.prx`) are bundled**; automated `check-package.py` verifies no `.prx` or `mfsr2b` file exists in the package.
+- **TAA core** (`emulator/elf/kyty_emulator_taa`), older compatibility/reference cores, helpers, `runtime/libstdcxx`, .NET, Python, and FFmpeg: byte for byte unchanged from `v0.2.0`; hashes recorded in `BUILD-MANIFEST.json`.
+- Not included (supplied, built, or downloaded by the user): Sony `libScePsmlMfsr2b.prx` (QSSR), HelixSR and DLSS files, the MAKO model, `libkyty-lsfg.so` (source in `tools/kyty-lsfg`), and Lossless Scaling DLLs.
+
 # v0.2.0 public release
 
 - **Main core** (`emulator/elf/kyty_emulator_native` and `kyty_emulator_gta_vi`, the same file) and **launcher**: built from the tagged source. The commit is in `BUILD-MANIFEST.json` and in the core's version string (`v0.2.0-<commit>`). Merged upstreams: Superkeka dev `bb7f645c3` (with the direct backend of 2026-12-18), MastaG bc250 `b902c6b7c`, Etisare dev `9a73f127a`, Cralant's LSFG backend (PR 68).

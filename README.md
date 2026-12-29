@@ -6,7 +6,19 @@ A free, open-source community fork of **[Superkeka's KytyPS5-Native](https://git
 
 Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural models are included.
 
-[**Download v0.2.0**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.2.0) · [Latest release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
+[**Download v0.2.1**](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/tag/v0.2.1) · [Latest release](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases/latest) · [All releases](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/releases) · [Report an issue](https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-/issues)
+
+## What is new in v0.2.1
+
+- **Native inline QSSR upscaler (`KYTY_UPSCALER=qssr`, user-supplied PRX).** Runs Sony's QSSR (`libScePsmlMfsr2b.prx`) natively on BC-250 KFD compute with zero staging copies and no Wine/Proton helper (`~164 MiB` at 4K, `~2.9 ms`/frame — `~395 MiB` lighter than HLX DLSS). Live-switchable in the PS menu.
+- **Clean-room QSSR PRX import (never bundled).** Add your own `libScePsmlMfsr2b.prx` (or extract directly from your Control Resonant `.lz4.zar`/`.zar`/folder) in **Settings → Updates → Add QSSR PRX** or with `--setup-qssr <path>`.
+- **Native KFD FSR 3.1.4 Frame Generation.** Runs FSR 3.1.4 directly on KFD compute on Direct Present (no Vulkan bridge), supporting 8-bit `BGRA8`, 10-bit `A2B10G10R10` SDR/HDR PQ, fixed 2x and dynamic-phase generation, accurate KFD memory budgeting, stale scan-out frame reaping, and automatic async Vulkan FSR 3 handoff on FIFO swapchain fallback.
+- **Direct presentation through Gamescope & MastaG `bc250` sync.** Direct presentation (`KYTY_DIRECT_PRESENT=1` for GTA VI), HUD plane, zero-copy frame generation, `KYTY_NATIVE_GPU_EMIT_STOP` on compute buffers (`#96`), AMPR `EBUSY`/`EPERM` fixes, DualSense multi-pad & headphone fixes (`#92`/`#94`), and dynamic FG stall recovery (`#95`).
+
+What was tested, and what was not, is in the [validation report](VALIDATION-0.2.1.md). Details are in the [changelog](CHANGELOG.md). No universal FPS improvement is claimed.
+
+<details>
+<summary><strong>Earlier versions</strong></summary>
 
 ## What is new in v0.2.0
 
@@ -19,10 +31,7 @@ Built for AMD BC-250 on Linux. No games, firmware, keys, or proprietary neural m
 - **Memory:** Auto turns the zswap shrinker on only for the games that need it: Ghost of Yōtei, Demon's Souls and Marvel's Wolverine.
 - **Privacy:** games are isolated from the network by default (`KYTY_NET_OFFLINE_ISOLATE=0` turns that off).
 
-What was tested, and what was not, is in the [validation report](VALIDATION-0.2.0.md). Details are in the [changelog](CHANGELOG.md). No universal FPS improvement is claimed.
-
-<details>
-<summary><strong>Earlier versions</strong></summary>
+See the [v0.2.0 validation report](VALIDATION-0.2.0.md).
 
 ## What is new in v0.1.9
 
