@@ -12,6 +12,7 @@
 #include <numeric>
 #include <semaphore>
 #include <thread>
+#include <map>
 #include <vector>
 
 namespace {
@@ -56,6 +57,8 @@ std::binary_semaphore                 write_started {0}, allow_write {0};
 SDL_AudioStream*                      default_stream      = nullptr;
 bool                                  fail_default_resume = false;
 bool                                  headphones_connected = false;
+std::map<int, int>                    pad_cards;    // pad -> its sound card
+std::map<SDL_AudioDeviceID, int>      device_cards; // sound device -> its card
 int                                   active_controller   = 1;
 float                                 speaker_scale = 1.0f, vibration_scale = 1.0f;
 } // namespace
@@ -166,6 +169,14 @@ const char* GetGamepadSerial(SDL_Gamepad* pad) {
 }
 const char* GetGamepadPath(SDL_Gamepad*) {
 	return nullptr;
+}
+int PadSoundCard(int controller) {
+	const auto it = pad_cards.find(controller);
+	return it != pad_cards.end() ? it->second : -1;
+}
+int DeviceCard(SDL_AudioDeviceID device) {
+	const auto it = device_cards.find(device);
+	return it != device_cards.end() ? it->second : -1;
 }
 bool HeadphonesConnected(int) {
 	return headphones_connected;
@@ -300,6 +311,8 @@ void OpenXrVibrateSound(const HandTouch& left, const HandTouch& right) {
 #define SDL_GetGamepadSerial           Fake::GetGamepadSerial
 #define SDL_GetGamepadPath             Fake::GetGamepadPath
 #define KYTY_TEST_HEADPHONES_CONNECTED Fake::HeadphonesConnected
+#define KYTY_TEST_PAD_SOUND_CARD       Fake::PadSoundCard
+#define KYTY_TEST_DEVICE_CARD          Fake::DeviceCard
 #define SDL_GetTicksNS              Fake::GetTicksNS
 #undef SDL_CreateThread
 #define SDL_CreateThread              Fake::CreateThread
@@ -424,6 +437,8 @@ struct Fixture {
 		default_stream      = nullptr;
 		fail_default_resume  = false;
 		headphones_connected = false;
+		pad_cards.clear();
+		device_cards.clear();
 		active_controller   = 1;
 		speaker_scale = vibration_scale = 1.0f;
 		now                 = 1000;
@@ -878,6 +893,38 @@ void TestSpeakerRequiresUnambiguousUsbDevice() {
 	wireless = true;
 	Check(queue() == 0 && streams.empty() && effects[1][7] == 0,
 	      "USB to Bluetooth change retained the USB speaker");
+}
+
+// Several wired DualSenses (#94): player 1's plays on its own sound device, and nowhere while that is not known.
+void TestSeveralUsbPads() {
+	Fixture f;
+	auto    speaker = Open(true);
+	auto    haptics = Open();
+	auto    queue   = [&](auto& stream) {
+		return Haptics::Queue(stream.get(), active_controller, pcm.data(), 2, 2, true, unity.data());
+	};
+	const auto first = devices.at(0).id;
+	devices.push_back({20, "DualSense Wireless Controller", 4});
+	connected_pads = {1, 3};
+	device_cards   = {{first, 2}, {20, 1}};
+	pad_cards      = {{3, 1}};
+	Check(queue(speaker) == 0 && streams.empty(), "a pad without a known sound card played on some device");
+	pad_cards = {{1, 1}, {3, 2}};
+	now += 2001;
+	Check(queue(speaker) != 0 && opened_device == 20 && effects[1][7] == 0x30, "the speaker did not play on the pad's own device");
+	Check(queue(haptics) != 0 && opened_device == 20, "the haptics did not play on the pad's own device");
+	// The player goes on with the other pad.
+	active_controller = 3;
+	Check(queue(speaker) != 0 && opened_device == first && effects[3][7] == 0x30 && effects[1][7] == 0, "the speaker did not follow the player's pad");
+	// The second pad is taken off: the one that is left needs no card.
+	pad_cards.clear();
+	device_cards.clear();
+	devices        = {{20, "DualSense Wireless Controller", 4}};
+	connected_pads = {1};
+	active_controller = 1;
+	now += 2001;
+	const int before = opens;
+	Check(queue(haptics) != 0 && opens == before, "the pad that was left lost its haptics, or they were opened anew");
 }
 
 void TestBluetoothAudioAndIdentity() {
@@ -1490,6 +1537,7 @@ int main() {
 	TestSpeakerWithHeadphones();
 	TestSpeakerSwitchAndFailures();
 	TestSpeakerRequiresUnambiguousUsbDevice();
+	TestSeveralUsbPads();
 	TestBluetoothAudioAndIdentity();
 	TestBluetoothFailureFallsBack();
 	TestBluetoothFormatsAndRoutingFailure();
