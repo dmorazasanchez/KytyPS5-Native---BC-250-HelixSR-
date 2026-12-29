@@ -214,9 +214,15 @@ def main():
     p.add_argument("--dry-run", type=int, default=0)
     a = p.parse_args()
     version = a.version
-    if not version:  # (the profile's file name: <title id>-<version>-<hash>)
-        m = re.match(r"[A-Z]{4}\d{5}-(\d+(?:\.\d+)+)-", os.path.basename(os.environ.get("KYTY_UPSCALER_PROFILE", "")))
-        version = m.group(1) if m else ""
+    if not version:  # (the profile's file name: <title id>-<version>-<hash>, or its game.version field)
+        prof_path = os.environ.get("KYTY_UPSCALER_PROFILE", "")
+        m = re.match(r"[A-Z]{4}\d{5}-(\d+(?:\.\d+)+)-", os.path.basename(prof_path))
+        if m:
+            version = m.group(1)
+        elif prof_path:
+            prof = load(prof_path)
+            if isinstance(prof, dict) and isinstance(prof.get("game"), dict):
+                version = str(prof["game"].get("version") or "")
     title = a.title if re.fullmatch(r"[A-Z]{4}\d{5}", a.title) else ""
     changes = translate(dict(os.environ), title, version, a.pssr == 1, a.profiles, a.defaults, a.menu_dir, a.menu_json, a.dry_run == 1, a.hdr == 1)
     for name, value in sorted(changes.items()):

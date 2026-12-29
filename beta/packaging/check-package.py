@@ -162,7 +162,11 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
           ['KYTY_FRAMEGEN=fsr3'], ['KYTY_FRAMEGEN_BACKEND='])
     route(dict(extra, KYTY_UPSCALER='game', KYTY_FRAMEGEN='auto'), 'Automatic FG with the game\'s own upscaler', 'kyty_emulator_native', ['KYTY_FRAMEGEN=off'])
     route(dict(extra, KYTY_UPSCALER='game', KYTY_FRAMEGEN='off'), 'The game\'s own upscaler', 'kyty_emulator_native', ['KYTY_UPSCALER=game'])
-    route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA26344'), 'Yotei on PSSR', 'kyty_emulator_native', ['KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_PSSR_UNLOCK=1', 'KYTY_FRAMEGEN_LIVE=1'])
+    profile.write_text(json.dumps({'game': {'title_id': 'PPSA26344', 'version': '02.002.000'},
+                                   'capabilities': {'upscaler': {'state': 'available'}, 'frame_generation': {'state': 'available'}},
+                                   'runtime': {'adapter': 'taa_paths_v1'}}))
+    route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA26344'), 'Yotei on PSSR', 'kyty_emulator_native',
+          ['KYTY_PSSR_BASE=1', 'KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_IMAGE_SOURCE=pssr', 'KYTY_FRAMEGEN_WORKING_HEIGHT=1440'])
     route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA26344', KYTY_NATIVE_PSSR='taa'), 'Yotei on its FSR 3 inputs', 'kyty_emulator_taa', absent=['KYTY_PSSR_UNLOCK=', 'KYTY_FRAMEGEN_LIVE='])
     route(dict(hlx, KYTY_BC250_TITLE_ID='PPSA01341', KYTY_UPSCALE_OUTPUT='1440'), "Demon's Souls with HelixSR", 'kyty_emulator_taa', absent=['KYTY_DIRECT_MEMORY_SHRINK_MB='])
     route({'KYTY_BC250_TITLE_ID': 'PPSA01341'}, "Demon's Souls keeps its memory", 'kyty_emulator_native', absent=['KYTY_DIRECT_MEMORY_SHRINK_MB='])
@@ -203,7 +207,7 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
           ['KYTY_UPSCALER=game', 'KYTY_FRAMEGEN=off'], ['KYTY_RENDER_PRESET_PATCH='])
     game['sha256'] = '0' * 64
     profile.write_text(json.dumps({'game': game}))
-    route(gta, 'PPSA38500 executable mismatch', 'kyty_emulator_native',
+    route(gta, 'PPSA38500 executable mismatch', 'kyty_emulator_taa',
           absent=['KYTY_RENDER_PRESET_PATCH=', 'KYTY_SAVEDATA_TRANSACTIONS='])
     route({}, 'Native ray tracing and activity', 'kyty_emulator_native',
           ['Argument: --native-rt', 'Argument: --launch-activity', 'Argument: Mission'], args=['--native-rt', '--launch-activity', 'Mission'])
@@ -249,6 +253,9 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
     check(assetlink.exists() and (assetlink.resolve() == (bundle/'assets').resolve() or (assetlink.is_dir() and not assetlink.is_symlink())),
           'Asset files refresh after AppImage remount/update')
     # User-supplied QSSR PRX workflow: missing PRX falls back cleanly; --setup-qssr verifies & installs valid PRX and rejects invalid files.
+    profile.write_text(json.dumps({'game': {'title_id': 'PPSA26344', 'version': '02.002.000'},
+                                   'capabilities': {'upscaler': {'state': 'available'}, 'frame_generation': {'state': 'available'}},
+                                   'runtime': {'adapter': 'fsr3_description_v1'}}))
     route(dict(extra, KYTY_UPSCALER='qssr', KYTY_FRAMEGEN='off'), 'QSSR without user PRX falls back cleanly to game upscaler',
           'kyty_emulator_native', ['KYTY_UPSCALER=game'])
     bad_prx = temp/'bad.prx'
@@ -269,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
           'updater.py status reports installed user-supplied QSSR PRX')
     route(dict(extra, KYTY_UPSCALER='qssr', KYTY_FRAMEGEN='fsr3', KYTY_BC250_TITLE_ID='PPSA26344'),
           'QSSR with user PRX stays on main core (never TAA core)', 'kyty_emulator_native',
-          ['KYTY_UPSCALER=qssr', 'KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_PSSR_UNLOCK=1'])
+          ['KYTY_UPSCALER=qssr', 'KYTY_PSSR_BASE=1', 'KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_IMAGE_SOURCE=pssr'])
 check(not (bundle/'upscalers/dlls').exists(), 'No generated Helix network/shader DLLs bundled')
 prx_leaks = [str(f.relative_to(bundle)) for f in bundle.rglob('*')
              if f.is_file() and (f.suffix.lower() == '.prx' or 'mfsr2b' in f.name.lower())]
