@@ -141,6 +141,14 @@ class MainCoreEnvTest(unittest.TestCase):
         self.run_step(GTA, dry_run=True)
         self.assertEqual(sorted(p.name for p in self.menu.iterdir()), ["PPSA01547"])
 
+    def test_qssr_route_and_render_plan(self):
+        profile = self.root / "PPSA01547-01.003.001-c6ffaa504ac5.tested.json"
+        profile.write_text((HERE / "taa-core/title-profiles/PPSA01547-01.003.001-c6ffaa504ac5.json").read_text())
+        got = self.run_step(GTA | {"KYTY_UPSCALER": "qssr", "KYTY_UPSCALER_PROFILE": str(profile)})
+        self.assertEqual((got["KYTY_UPSCALER"], got["KYTY_PSSR_BASE"], got["KYTY_NATIVE_PSSR"], got["KYTY_IMAGE_SOURCE"]),
+                         ("qssr", "1", "hlx-hdr", "pssr"))
+        self.assertEqual(Path(got["KYTY_RENDER_PRESET_PATCH"]).name, "PPSA38500-01.003.001-render-performance.json")
+
 
 if __name__ == "__main__":
     unittest.main()

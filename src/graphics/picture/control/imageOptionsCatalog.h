@@ -72,6 +72,7 @@ inline constexpr Option kOptions_render[] = {
 inline constexpr Option kOptions_upscaler[] = {
     {"game", "game", "Game's own", "As on a PS5.", ""},
     {"fsr31", "fsr3", "FSR 3.1.4 (Kyty)", "AMD FSR 3.1.4, run by Kyty itself.", ""},
+    {"qssr", "qssr", "QSSR (Native ML)", "Sony QSSR (Control Resonant), run natively on BC-250 compute with zero staging copies.", "missing:qssr"},
     {"fsr4_lite", "hlx_fsr4", "HLX FSR 4.1.2 Lite", "AMD FSR 4, the faster version.", ""},
     {"fsr4_full", "hlx_fsr4_full", "HLX FSR 4.1.2 Full", "AMD FSR 4, the full version: sharper and slower than Lite.", "missing:hlx_full"},
     {"dlss", "hlx_dlss_e", "HLX DLSS (Model E)", "NVIDIA DLSS, Model E.", "missing:hlx_dlss"},
@@ -149,7 +150,7 @@ inline constexpr Row kRows[] = {
     {"render", "Render resolution", nullptr, "graphics", "KYTY_RENDER_RESOLUTION", "How big the game draws its picture. Game: as on a PS5. Scale: a share of that. Fixed: one height.", kOptions_render, 3},
     {"render_value", "Scale", "Height", "graphics", "KYTY_RENDER_RESOLUTION", "Smaller runs faster and looks softer.", nullptr, 0},
     {"lowest", "Lowest", nullptr, "graphics", "KYTY_RENDER_RESOLUTION", "The smallest size the game may drop to in a heavy scene. Never above the upper limit.", nullptr, 0},
-    {"upscaler", "Upscaler", nullptr, "graphics", "KYTY_UPSCALER", "Builds the final picture from the smaller one the game draws.", kOptions_upscaler, 5},
+    {"upscaler", "Upscaler", nullptr, "graphics", "KYTY_UPSCALER", "Builds the final picture from the smaller one the game draws.", kOptions_upscaler, 6},
     {"source", "Image source", nullptr, "graphics", "KYTY_IMAGE_SOURCE", "The picture data the upscaler works from.", kOptions_source, 2},
     {"sharpen", "Sharpening", nullptr, "graphics", "KYTY_SHARPEN", "Makes edges crisper.", kOptions_sharpen, 12},
     {"despeckle", "Despeckle", nullptr, "graphics", "KYTY_HLX_DESPECKLE", "Removes black specks and sparkle, mostly on water.", kOptions_despeckle, 3},
@@ -181,6 +182,7 @@ inline constexpr Text kReasons[] = {
     {"not_with_mako_program", "Doesn't work with MAKO FG variant: Original MAKO FG program"},
     {"missing:mako_dynamic", "Not part of this version of Kyty"},
     {"missing:hlx_full", "Not part of the upscaler files on this PC"},
+    {"missing:qssr", "Extract libScePsmlMfsr2b.prx from Control Resonant using tools/qssr/extract-qssr.py"},
     {"missing:hlx_dlss", "Not set up yet. Kyty does it at the next game start: about 5 minutes, needs internet"},
     {"missing:hlx_helper", "Its files are missing on this PC"},
     {"missing:helixsr", "Its files are missing on this PC"},
@@ -211,6 +213,12 @@ inline constexpr Footprint kUpscalerMiB[] = {
     {"fsr3", 1440, 1440, 334},
     {"fsr3", 1440, 2160, 444},
     {"fsr3", 2160, 2160, 706},
+    {"qssr", 1080, 1080, 46},
+    {"qssr", 1080, 1440, 77},
+    {"qssr", 1080, 2160, 164},
+    {"qssr", 1440, 1440, 77},
+    {"qssr", 1440, 2160, 164},
+    {"qssr", 2160, 2160, 164},
     {"hlx_fsr4", 1080, 1080, 332},
     {"hlx_fsr4", 1080, 1440, 449},
     {"hlx_fsr4", 1080, 2160, 571},
@@ -256,6 +264,7 @@ inline constexpr const char* CanonicalTitle(const char* id) {
 	return id;
 }
 inline constexpr Cost kCosts[] = {
+    {"upscaler", "qssr", "PPSA38500", "2560x1440 -> 3840x2160", "", 4.13, 164, 20, "native_qssr_bench BC-250 measurement (R11G11B10F zero-copy)"},
     {"upscaler", "hlx_fsr4", "PPSA38500", "2560x1440 -> 3840x2160", "", 5.02, -1, 3, "ISSUES.md 2026-12-12 12:51 HLX FSR 4 tier series"},
     {"upscaler", "hlx_fsr4_full", "PPSA38500", "2560x1440 -> 3840x2160", "", 8.8, -1, 3, "ISSUES.md 2026-12-12 12:51 HLX FSR 4 Full first runs"},
     {"upscaler", "hlx_dlss_e", "PPSA38500", "2560x1440 -> 3840x2160", "d3d12", 4.4, -1, 2, "ISSUES.md 2026-12-11 13:47 PPSA38500 D2 series"},

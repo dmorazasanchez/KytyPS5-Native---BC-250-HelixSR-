@@ -29,7 +29,7 @@ SHARED = ("KYTY_UPSCALE_PRESET", "KYTY_UPSCALE_OUTPUT", "KYTY_FLIP_RATE")
 MENU_ONLY = ("KYTY_RENDER_RESOLUTION", "KYTY_IMAGE_SOURCE", "KYTY_SHARPEN", "KYTY_HLX_DESPECKLE", "KYTY_HLX_BACKEND",
              "KYTY_PAD_GLYPHS", "KYTY_FRAMEGEN_DRAW_AHEAD", "KYTY_FRAMEGEN_PACE_LEAD", "KYTY_MAKO_FG_HUD_MASK")
 # Decided by the launcher's own file or profile; only a value it has no name for is taken from the lines.
-IN_LAUNCHER = {"KYTY_UPSCALER": ("upscaler", {"game", "hlx_fsr4", "hlx_fsr4_full", "hlx_dlss_e"}),
+IN_LAUNCHER = {"KYTY_UPSCALER": ("upscaler", {"game", "qssr", "hlx_fsr4", "hlx_fsr4_full", "hlx_dlss_e"}),
                "KYTY_FRAMEGEN": ("framegen", FRAMEGENS)}
 VALUE = re.compile(r"[A-Za-z0-9._:,+-]{1,64}")
 
@@ -162,9 +162,9 @@ def translate(env, title, version, pssr, profiles, defaults, menu_dir, menu_json
                 if os.path.isfile(calibration) and not os.path.exists(kept):
                     shutil.copyfile(calibration, kept)
             out["KYTY_UPSCALER_PROFILE"] = dest
-        # GTA VI's render plan goes with that profile, for HelixSR only: without it the game keeps its own size, as with upstream's
+        # GTA VI's render plan goes with that profile, for HelixSR / QSSR only: without it the game keeps its own size, as with upstream's
         # launcher. (Marvel's Wolverine: the launcher's own live one stays.)
-        if found is not None and keyed == "PPSA38500" and (now("KYTY_UPSCALER") or "").startswith("hlx"):
+        if found is not None and keyed == "PPSA38500" and ((now("KYTY_UPSCALER") or "").startswith("hlx") or now("KYTY_UPSCALER") in ("qssr", "fsr3")):
             runtime = found[1].get("runtime") or {}
             plans = ((runtime.get("taa") or {}).get("startup_render_presets") or {}).get("patch", "")
             preset = now("KYTY_UPSCALE_PRESET")
@@ -188,6 +188,7 @@ def translate(env, title, version, pssr, profiles, defaults, menu_dir, menu_json
     else:
         if pssr:
             out["KYTY_NATIVE_PSSR"] = None
+            out["KYTY_HLX_EARLY_GUIDES"] = None
         out["KYTY_PSSR_BASE"] = None
     # The names only the former main core had.
     for name in ("KYTY_GTA_PSSR_BASE", "KYTY_PSSR_UNLOCK", "KYTY_PSSR_FRAMEGEN", "KYTY_FRAMEGEN_LIVE"):

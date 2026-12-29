@@ -81,6 +81,13 @@
           "description": "AMD FSR 3.1.4, run by Kyty itself."
         },
         {
+          "key": "qssr",
+          "value": "qssr",
+          "label": "QSSR (Native ML)",
+          "description": "Sony QSSR (Control Resonant), run natively on BC-250 compute with zero staging copies.",
+          "missing": "missing:qssr"
+        },
+        {
           "key": "fsr4_lite",
           "value": "hlx_fsr4",
           "label": "HLX FSR 4.1.2 Lite",
@@ -554,6 +561,10 @@
       "text": "Not part of the upscaler files on this PC"
     },
     {
+      "code": "missing:qssr",
+      "text": "Extract libScePsmlMfsr2b.prx from Control Resonant using tools/qssr/extract-qssr.py"
+    },
+    {
       "code": "missing:hlx_dlss",
       "text": "Not set up yet. Kyty does it at the next game start: about 5 minutes, needs internet"
     },
@@ -669,6 +680,42 @@
         "render": 2160,
         "output": 2160,
         "mib": 706
+      },
+      {
+        "option": "qssr",
+        "render": 1080,
+        "output": 1080,
+        "mib": 46
+      },
+      {
+        "option": "qssr",
+        "render": 1080,
+        "output": 1440,
+        "mib": 77
+      },
+      {
+        "option": "qssr",
+        "render": 1080,
+        "output": 2160,
+        "mib": 164
+      },
+      {
+        "option": "qssr",
+        "render": 1440,
+        "output": 1440,
+        "mib": 77
+      },
+      {
+        "option": "qssr",
+        "render": 1440,
+        "output": 2160,
+        "mib": 164
+      },
+      {
+        "option": "qssr",
+        "render": 2160,
+        "output": 2160,
+        "mib": 164
       },
       {
         "option": "hlx_fsr4",
@@ -798,6 +845,16 @@
     }
   ],
   "costs": [
+    {
+      "row": "upscaler",
+      "option": "qssr",
+      "title": "PPSA38500",
+      "case": "2560x1440 -> 3840x2160",
+      "ms": 4.13,
+      "mib": 164,
+      "n": 20,
+      "source": "native_qssr_bench BC-250 measurement (R11G11B10F zero-copy)"
+    },
     {
       "row": "upscaler",
       "option": "hlx_fsr4",

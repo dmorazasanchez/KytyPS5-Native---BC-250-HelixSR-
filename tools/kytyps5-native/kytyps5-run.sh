@@ -642,6 +642,7 @@ for k in FORMER_NAMES:
 UPSCALER_LABEL = {
     'game': "Game's own",
     'fsr3': 'FSR 3.1.4 (Kyty)',
+    'qssr': 'QSSR (Native ML)',
     'hlx_fsr4': 'HLX FSR 4.1.2 Lite',
     'hlx_fsr4_full': 'HLX FSR 4.1.2 Full',
     'hlx_dlss_e': 'HLX DLSS (Model E)',

@@ -205,8 +205,8 @@ void CatalogMatchesJson() {
 	// Decided labels (image-pipeline-design.md section 5).
 	CHECK(Eq(RowLabel(RowKey::Render), "Render resolution"));
 	CHECK(Eq(OptionLabel(RowKey::Upscaler, 0), "Game's own") && Eq(OptionLabel(RowKey::Upscaler, 1), "FSR 3.1.4 (Kyty)") &&
-	      Eq(OptionLabel(RowKey::Upscaler, 2), "HLX FSR 4.1.2 Lite") && Eq(OptionLabel(RowKey::Upscaler, 3), "HLX FSR 4.1.2 Full") &&
-	      Eq(OptionLabel(RowKey::Upscaler, 4), "HLX DLSS (Model E)"));
+	      Eq(OptionLabel(RowKey::Upscaler, 2), "QSSR (Native ML)") && Eq(OptionLabel(RowKey::Upscaler, 3), "HLX FSR 4.1.2 Lite") &&
+	      Eq(OptionLabel(RowKey::Upscaler, 4), "HLX FSR 4.1.2 Full") && Eq(OptionLabel(RowKey::Upscaler, 5), "HLX DLSS (Model E)"));
 	CHECK(Eq(OptionLabel(RowKey::Source, 1), "PSSR (as on PS5 Pro)"));
 	CHECK(Eq(OptionLabel(RowKey::FrameGen, 1), "FSR 3.1.4 FG (2x)") && Eq(OptionLabel(RowKey::FrameGen, 2), "FSR 3.1.4 FG (dynamic 60)") &&
 	      Eq(OptionLabel(RowKey::FrameGen, 3), "MAKO FG (2x)"));
@@ -545,6 +545,8 @@ void MemoryBlock() {
 	CHECK(UpscalerMiB(UpscalerKind::Fsr3, 1080, 2160, true) == 350);
 	CHECK(UpscalerMiB(UpscalerKind::Fsr3, 1440, 1440, true) == 334);
 	CHECK(UpscalerMiB(UpscalerKind::Fsr3, 1440, 1440, false) == 706);
+	CHECK(UpscalerMiB(UpscalerKind::Qssr, 1080, 1080, true) == 46 && UpscalerMiB(UpscalerKind::Qssr, 1080, 1440, true) == 77 &&
+	      UpscalerMiB(UpscalerKind::Qssr, 1440, 2160, true) == 164);
 	CHECK(UpscalerMiB(UpscalerKind::Hlx, 1350, 2160, true) == 600);
 	CHECK(UpscalerMiB(UpscalerKind::HlxFull, 1350, 2160, true) == -1);  // not measured
 	CHECK(UpscalerNeedMiB(UpscalerKind::HlxFull, 1350, 2160, true) == 600 && UpscalerNeedMiB(UpscalerKind::HlxFull, 1440, 1440, false) == 677); // as Lite
@@ -1022,15 +1024,23 @@ void GreyBeforehandBlock() {
 	c.hlx_missing = "missing:proton";
 	Plan p        = Resolve(c, s, DisplayState {}, MemBudget {});
 	const auto& u = p.Row(RowKey::Upscaler).options;
-	CHECK(u[0].ok && u[1].ok && !u[2].ok && u[2].reason == "missing:proton" && !u[3].ok && !u[4].ok);
+	CHECK(u[0].ok && u[1].ok && u[2].ok && !u[3].ok && u[3].reason == "missing:proton" && !u[4].ok && !u[5].ok);
 	CHECK(ReasonText("missing:proton") == "Needs Proton 11.0: install it from Steam");
 	c.hlx_missing = "";
+	auto& qssr_miss = c.library_missing[static_cast<size_t>(UpscalerKind::Qssr)];
+	qssr_miss       = true;
+	{
+		const Plan  pq = Resolve(c, s, DisplayState {}, MemBudget {});
+		const auto& q  = pq.Row(RowKey::Upscaler).options;
+		CHECK(!q[2].ok && q[2].reason == "missing:qssr" && q[3].ok);
+	}
+	qssr_miss     = false;
 	auto& dlss    = c.library_missing[static_cast<size_t>(UpscalerKind::HlxDlss)];
 	dlss          = true; // G65: HLX DLSS not built here: greyed with when that happens, the other HLX ones offered
 	{
 		const Plan  pd = Resolve(c, s, DisplayState {}, MemBudget {});
 		const auto& d  = pd.Row(RowKey::Upscaler).options;
-		CHECK(d[2].ok && d[3].ok && !d[4].ok && d[4].reason == "missing:hlx_dlss");
+		CHECK(d[3].ok && d[4].ok && !d[5].ok && d[5].reason == "missing:hlx_dlss");
 		CHECK(ReasonText("missing:hlx_dlss").find("at the next game start") != std::string::npos);
 	}
 	dlss          = false;

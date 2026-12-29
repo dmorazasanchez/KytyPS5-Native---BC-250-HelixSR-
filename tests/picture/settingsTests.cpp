@@ -71,8 +71,9 @@ PICTURE_TEST(SettingsKeys) {
 
 // The keys every Kyty has written into its menu files, whatever number a kind had inside it; and a number is the option's place in its row.
 PICTURE_TEST(SettingsKeysOfOldFiles) {
-	const std::pair<const char*, UpscalerKind> upscalers[] = {{"game", UpscalerKind::Game}, {"hlx_fsr4", UpscalerKind::Hlx}, {"hlx_dlss_e", UpscalerKind::HlxDlss},
-	                                                          {"fsr3", UpscalerKind::Fsr3}, {"hlx_fsr4_full", UpscalerKind::HlxFull}};
+	const std::pair<const char*, UpscalerKind> upscalers[] = {{"game", UpscalerKind::Game}, {"fsr3", UpscalerKind::Fsr3},
+	                                                          {"qssr", UpscalerKind::Qssr}, {"hlx_fsr4", UpscalerKind::Hlx},
+	                                                          {"hlx_fsr4_full", UpscalerKind::HlxFull}, {"hlx_dlss_e", UpscalerKind::HlxDlss}};
 	const std::pair<const char*, FrameGenMode> framegens[] = {{"off", FrameGenMode::Off}, {"fsr3", FrameGenMode::Fsr3}, {"fsr3_dynamic", FrameGenMode::Fsr3Dynamic},
 	                                                          {"mako", FrameGenMode::Mako}, {"mako_dynamic", FrameGenMode::MakoDynamic}, {"native_motion", FrameGenMode::NativeMotion}};
 	CHECK(std::size(upscalers) == static_cast<size_t>(UpscalerKind::Count) && std::size(framegens) == static_cast<size_t>(FrameGenMode::Count));

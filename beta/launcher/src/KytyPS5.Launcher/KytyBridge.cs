@@ -74,7 +74,7 @@ internal static class KytyBridge
         // the runtime selector checks the game's profile, other titles ignore these and keep their own upscaler.
         // "auto": HLX FSR 4 once Kyty has verified the live inputs; frame generation when the title runs below 50 FPS.
         // "hlx_fsr4_full": HLX FSR 4 Full (opt-in; the selector takes HLX FSR 4 when the HelixSR import has no dlls/hlx-full).
-        new("upscaler", "Upscaler", "Upscaling", "auto", ["auto","game","hlx_fsr4","hlx_fsr4_full","hlx_dlss_e"]),
+        new("upscaler", "Upscaler", "Upscaling", "auto", ["auto","game","qssr","hlx_fsr4","hlx_fsr4_full","hlx_dlss_e"]),
         new("upscale_output", "Upscaled output resolution", "Upscaling", "display", ["display","3840x2160","3200x1800","2560x1440","1920x1080"]),
         new("upscale_preset", "Render resolution preset", "Upscaling", "dynamic",
             ["dynamic","dlaa","ultra_quality","quality","balanced","performance","ultra_performance"]),
@@ -207,7 +207,7 @@ internal static class KytyBridge
                 try
                 {
                     var choices = JsonSerializer.Deserialize<Dictionary<string,string>>(File.ReadAllText(menu));
-                    if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e") result["upscaler"] = up;
+                    if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "qssr" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e") result["upscaler"] = up;
                     if (choices?.TryGetValue("framegen", out var fg) == true &&
                         fg is "off" or "fsr3" or "fsr3_dynamic" or "native_motion" or "mako" or "mako_flow" or "mako_game" or "mako_dynamic" or "mako_program" or "lsfg")
                         result["framegen"] = fg;
@@ -375,7 +375,7 @@ internal static class KytyBridge
         try
         {
             var choices = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(menu));
-            if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e")
+            if (choices?.TryGetValue("upscaler", out var up) == true && up is "game" or "qssr" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e")
                 result["upscaler"] = up;
             if (choices?.TryGetValue("framegen", out var fg) == true &&
                 fg is "off" or "fsr3" or "fsr3_dynamic" or "native_motion" or "mako" or "mako_flow" or "mako_game" or "mako_dynamic" or "mako_program" or "lsfg")
@@ -783,7 +783,7 @@ internal static class KytyBridge
         // - When Upscaler = Game default, the chosen output resolution is applied directly to --screen-width/--screen-height.
         var upscaler = Value("upscaler");
         var preset = Value("upscale_preset");
-        var kind = upscaler is "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e" or "auto" ? upscaler : "game";
+        var kind = upscaler is "qssr" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e" or "auto" ? upscaler : "game";
         var upscaleOutput = Value("upscale_output");
         var effectiveOutput = upscaleOutput == "display" ? Value("resolution") : upscaleOutput;
         var hlxOutput = kind != "game"
@@ -803,7 +803,7 @@ internal static class KytyBridge
             if (index >= 0 && index + 3 < args.Count) args.RemoveRange(index, 4);
             args.AddRange(["--screen-width", "3840", "--screen-height", "2160"]);
         }
-        if (upscaler is "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e" or "auto" || hlxOutput.Length > 0 ||
+        if (upscaler is "qssr" or "hlx_fsr4" or "hlx_fsr4_full" or "hlx_dlss_e" or "auto" || hlxOutput.Length > 0 ||
             preset is "dlaa" or "ultra_quality" or "quality" or "balanced" or "performance" or "ultra_performance")
         {
             env["KYTY_NATIVE_UPSCALER_BUILD"] = "1";

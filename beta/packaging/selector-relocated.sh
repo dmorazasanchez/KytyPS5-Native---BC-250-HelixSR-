@@ -40,7 +40,7 @@ for name in KYTY_PRESENT_TILED_IMPORT KYTY_PRESENT_DCC_IMPORT KYTY_PRESENT_DCC_C
             KYTY_NATIVE_GPU_STREAM_SLICE_WORK KYTY_NATIVE_GPU_STREAM_SLICE_MS10 KYTY_NATIVE_GPU_STREAM_YIELD KYTY_NATIVE_GPU_PRT_NET_UNSYNC \
             KYTY_NATIVE_GPU_CTX_PRIORITY KYTY_NATIVE_GPU_GS_CUS_PER_SH KYTY_NATIVE_GPU_COND_WAITS_NATIVE KYTY_GUEST_MUTEX_FAST KYTY_DIRECT_MEMORY_SHRINK_MB \
             KYTY_FRAMEPOOL_GROW KYTY_VRR_ANCHOR KYTY_PRESENT_DIRECT_DETILE KYTY_FG_VRR_EARLY_REAL KYTY_FLIP_SUBMIT_DEPTH \
-            KYTY_GTA_LIVE_INPLACE KYTY_GTA_IMAGE_PROBE KYTY_GTA_TEMPORAL KYTY_HLX_COLOR_TRANSFER KYTY_NATIVE_PSSR \
+            KYTY_GTA_LIVE_INPLACE KYTY_GTA_IMAGE_PROBE KYTY_GTA_TEMPORAL KYTY_HLX_COLOR_TRANSFER KYTY_NATIVE_PSSR KYTY_QSSR_PRX \
             KYTY_PSSR_TRACE KYTY_PSSR_STAGE_DIR KYTY_PSSR_STAGE_IDS \
             KYTY_PAD_TRACKPADS KYTY_PAD_FOLLOW KYTY_PAD_FOLLOW_IDLE_MS KYTY_PAD_HAPTIC_RUMBLE \
             KYTY_STEAM_GRIP_HAPTICS KYTY_STEAM_GRIP_GAIN KYTY_AVPLAYER_CONVERT KYTY_AVPLAYER_TRIM \
@@ -124,7 +124,7 @@ esac
 up_fg="${KYTY_FRAMEGEN:-}"; case "$up_fg" in off|fsr3|fsr3_dynamic|auto|mako|mako_dynamic|lsfg) ;; *) up_fg= ;; esac
 fg_asked="$up_fg" fit_asked="$upscaler_fit" fuse_asked="$fg_fuse_present" layout_asked="$thread_layout" fg_lines_asked="${KYTY_FRAMEGEN_LIVE_LINES:-}"
 winmap_asked="$amm_winmap" winmap_batch_asked="$amm_winmap_batch"
-case "$up_kind" in auto|game|hlx_fsr4|hlx_fsr4_full|hlx_dlss_e) ;; *) up_kind=game ;; esac
+case "$up_kind" in auto|game|qssr|hlx_fsr4|hlx_fsr4_full|hlx_dlss_e) ;; *) up_kind=game ;; esac
 fg_reconstruct="${KYTY_FRAMEGEN_RECONSTRUCT:-1}"
 unset KYTY_FRAMEGEN_RECONSTRUCT
 gta_fg_lines="${KYTY_FRAMEGEN_LIVE_LINES:-}"
@@ -494,7 +494,7 @@ if [[ "$mode" == upstream && "$gta_title" == 1 && -x "$gta_binary" && -f "$up_pr
             fi
         fi
         # (the game's own upscaler: on 0.1.9's core only, which has the hooks for it)
-        if [[ "$gta_live_requested" == 1 && ( "$up_kind" == hlx_* || ( "$up_kind" == game && "$content_title" == PPSA38500 ) ) && "$fg_mode" == off && -z "$up_output" &&
+        if [[ "$gta_live_requested" == 1 && ( "$up_kind" == hlx_* || "$up_kind" == qssr || ( "$up_kind" == game && "$content_title" == PPSA38500 ) ) && "$fg_mode" == off && -z "$up_output" &&
               "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
               "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json ]]; then
             gta_live=1
@@ -607,7 +607,7 @@ PYJITTER
             up_fg=off
         fi
         # The title's live resize executor is 4K-only. FG can switch independently on a fixed lower HLX output.
-        if [[ "$gta_live_requested" == 1 && "$up_kind" == hlx_* && "$fg_mode" == off &&
+        if [[ "$gta_live_requested" == 1 && ( "$up_kind" == hlx_* || "$up_kind" == qssr ) && "$fg_mode" == off &&
               "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
               "$gta_tested" == 1 &&
               "${up_output:-2160}" != 1800 ]]; then
@@ -650,7 +650,7 @@ PYJITTER
         if [[ "$gta_inputs" == auto || "$gta_inputs" == hlx-hdr ]]; then
             # Only an executable the core's exact-build table knows (gtaBuild.h, bound through its tested profile): on any
             # other one the core's install gate refuses and stops the launch.
-            if [[ "$gta_tested" == 1 && ( "$up_kind" == hlx_dlss_e || ( "$up_kind" == hlx_fsr4 && "$gta_build_id" == PPSA01547-* ) ) &&
+            if [[ "$gta_tested" == 1 && ( "$up_kind" == hlx_dlss_e || "$up_kind" == qssr || ( "$up_kind" == hlx_fsr4 && "$gta_build_id" == PPSA01547-* ) ) &&
                   "$up_preset" == performance && -z "$up_output" &&
                   "${KYTY_DIRECT_MEMORY_MB:-}" == 12800 && "$fg_mode" == off && ( "$up_fg" == off || "$up_fg" == fsr3 ) &&
                   "${candidate_overrides[KYTY_GTA_TEMPORAL]:-0}" != 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
@@ -936,7 +936,7 @@ if [[ "$mode" == upstream && ( "$content_title" == PPSA26344 || "$content_title"
     if [[ "$title_pssr_req" == auto && "$content_title" == PPSA03671 && -z "$tested" ]]; then title_pssr_req=taa; fi
     if [[ "${KYTYPS5_PSSR_UNLOCK:-0}" == 1 ]]; then title_pssr_req=hlx-hdr; fi
     if [[ ( "$title_pssr_req" == auto || "$title_pssr_req" == hlx-hdr ) && -z "$up_output" && "$fg_mode" == off &&
-          ( "${KYTY_UPSCALER:-}" == hlx_dlss_e || "${KYTY_UPSCALER:-}" == hlx_fsr4 || "${KYTY_UPSCALER:-}" == hlx_fsr4_full || "${KYTY_UPSCALER:-}" == auto ) ]]; then
+          ( "${KYTY_UPSCALER:-}" == hlx_dlss_e || "${KYTY_UPSCALER:-}" == hlx_fsr4 || "${KYTY_UPSCALER:-}" == hlx_fsr4_full || "${KYTY_UPSCALER:-}" == qssr || "${KYTY_UPSCALER:-}" == auto ) ]]; then
         if [[ "${KYTY_UPSCALER:-}" == auto ]]; then export KYTY_UPSCALER=hlx_fsr4; fi
         export KYTY_PSSR_UNLOCK=1 KYTY_NATIVE_PSSR=hlx-hdr KYTY_PSSR_FRAMEGEN=1
         export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
@@ -1029,6 +1029,7 @@ if [[ "$content_title" == PPSA38500 && "${KYTYPS5_VICE_SUITE:-0}" != 1 && "${KYT
     kept_title=1
 fi
 if [[ "$mode" == upstream && "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
+      "${KYTY_UPSCALER:-game}" != qssr &&
       ( "$selected" == "$upstream" || "$selected" == "$gta_binary" ) &&
       ( "$kept_title" == 1 || ( -n "${KYTY_UPSCALER_PROFILE:-}" && "${gta_pssr:-0}" != 1 && "$base_pssr" != 1 ) ) ]]; then
     # Automatic frame generation comes with HelixSR: on the game's own upscaler the main core runs, without it.
@@ -1256,7 +1257,7 @@ case "${selected##*/}" in
                         [[ "${candidate_overrides[$name]}" =~ ^(flow|game)$ ]] || continue ;;
                     KYTY_FRAMEGEN_DYNAMIC_CLOCK)
                         [[ "${candidate_overrides[$name]}" =~ ^(tick|smooth)$ ]] || continue ;;
-                    KYTY_MAKO_FG_PACKAGE|KYTY_MAKO_FG_HOST|KYTY_LSFG_LIB|KYTY_FRAMEGEN_LSFG_DLL|KYTY_MAKO_FG_DUMP|KYTY_MAKO_FG_PACE_LOG)
+                    KYTY_MAKO_FG_PACKAGE|KYTY_MAKO_FG_HOST|KYTY_LSFG_LIB|KYTY_FRAMEGEN_LSFG_DLL|KYTY_MAKO_FG_DUMP|KYTY_MAKO_FG_PACE_LOG|KYTY_QSSR_PRX)
                         [[ "${candidate_overrides[$name]}" == /* ]] || continue ;;
                     KYTY_MAKO_FG_HUD_MASK|KYTY_FRAMEGEN_LSFG_PERF|KYTY_FRAMEGEN_LSFG_HUDLESS|KYTY_FRAMEGEN_LSFG_UI_DEBUG|KYTY_FRAMEGEN_LSFG_TIMING|KYTY_FRAMEGEN_FP16|KYTY_NET_OFFLINE_ISOLATE)
                         [[ "${candidate_overrides[$name]}" =~ ^[01]$ ]] || continue ;;
