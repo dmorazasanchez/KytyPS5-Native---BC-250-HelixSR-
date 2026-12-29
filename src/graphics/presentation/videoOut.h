@@ -7,7 +7,9 @@
 #include "common/abi.h"
 #include "kernel/eventQueue.h"
 
+#include <cstdint>
 #include <memory>
+#include <span>
 
 namespace Libs::Graphics {
 class CommandBuffer;
@@ -38,8 +40,8 @@ public:
 
 	int  SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handle, int index, int flip_mode,
 	                       int64_t flip_arg, uint64_t& request_id);
-	// False: the request's frame was prepared ahead (PrepareFlipAhead); nothing went into `buffer`, and
-	// CompleteFlip may follow at once instead of waiting for the buffer.
+	// False: the request's frame was prepared ahead (PrepareFlipAhead), or is the title's buffer itself (FlipQueue::Lend);
+	// nothing went into `buffer`, and CompleteFlip may follow at once instead of waiting for the buffer.
 	bool PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void CompleteFlip(uint64_t request_id);
 	// GPU thread, for EopFlipAhead: copies the frame of the reserved EOP flip with interrupt context `ctx` into
@@ -58,6 +60,13 @@ public:
 	[[nodiscard]] uint64_t NextFlipRequestId();
 	// How many end-of-pipe releases of flips reserved by SubmitEopFlip have run (arrived at EopFlip).
 	[[nodiscard]] uint64_t EopFlipOrder();
+	// Native rendering, at a WaitUntilSafeForRendering of a buffer the display reads itself (direct presentation): whether
+	// the display still has it, so that what follows must not draw into it yet. `flips`: interrupt contexts of the EOP flips
+	// released ahead of the wait. `passed`: the GPU is done with everything ahead of it. After a yes, ShadowWakeHeld is
+	// called when that may have changed.
+	bool DisplayKeeps(int handle, int index, std::span<const uint32_t> flips, bool passed);
+	// The same without a lock, from any thread that may hold some: false when DisplayKeeps would say no.
+	[[nodiscard]] bool DisplayMayKeep(int handle, int index, std::span<const uint32_t> flips) const;
 
 	// sceVideoOutSubmitEopFlip: reserves a flip that the GPU's end-of-pipe interrupt with context
 	// `*ctx` will submit (EopFlip). With `wait_for_slot`, a full queue waits for a slot instead of

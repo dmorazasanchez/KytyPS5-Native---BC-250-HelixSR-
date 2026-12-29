@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -72,6 +73,17 @@ public:
 	// vblank every period instead of one per flip).
 	[[nodiscard]] bool           FrameGenDynamic();
 	void                         ClearLayer(int bus);
+
+	// Frame generation with direct presentation: a flip's picture stays in the title's buffer, where the generator reads it and the display shows it
+	// (window/lentFrames.h). Any thread, no lock taken: whether flips go this way now.
+	[[nodiscard]] bool           LendsBuffers() const noexcept;
+	// GPU thread, with none of VideoOut's locks held. The buffer `info`, which the display knows as `buffer` (Direct), as the frame of the flip `flip`. The
+	// title must not draw into it until `back(flip)` of SetLentBack. Null: the flip is copied (PrepareFrame). A frame that was lent is presented or
+	// discarded with none of VideoOut's locks held: `back` may be called there and then.
+	[[nodiscard]] Frame*         LendFrame(const ImageInfo& info, uint64_t video_out_format, uint32_t buffer, uint64_t flip);
+	void                         SetLentBack(std::function<void(uint64_t flip)> back); // on any thread; none: no call of it is in progress afterwards
+	void                         ForgetLent(uint32_t buffer); // it is no display buffer any more
+
 	// Frame generation: the native upscaler boundary whose guides belong to `frame` (0: not known; kNoGuides: it has none).
 	void                         SetFrameGuides(Frame& frame, uint64_t boundary);
 	void                         Discard(Frame& frame);
@@ -85,11 +97,17 @@ public:
 	[[nodiscard]] DirectPresenter* Direct() const noexcept;
 	// Any thread, lock-free: a direct flip completed as FLIP. Any Vulkan present resets the streak.
 	void OnDirectShown() noexcept;
-	// VideoOut PresentThread, every tick; takes present_mutex. Once direct flips have run for about
-	// half a second with no overlay to draw, the Vulkan swapchain is released, which ends the gamescope
-	// WSI layer's override of the window's content and frees its images. The next Vulkan present
-	// (menu, toast, fallback flip) creates it again.
+	// VideoOut PresentThread, every tick; takes present_mutex. Draws the overlays for the display's second plane
+	// (DrawsOverDirect). Once direct flips have run for about half a second with no overlay to draw into the
+	// frame, the Vulkan swapchain is released, which ends the gamescope WSI layer's override of the window's
+	// content and frees its images. The next Vulkan present (fallback flip) creates it again.
 	void MaintainDirect();
+	// Any thread, lock-free: the frame counter, the menu, messages and other overlays have a display plane of their own
+	// over direct flips (window/hudPlane.h), so they are no reason for a Vulkan present.
+	[[nodiscard]] bool DrawsOverDirect() const noexcept;
+	// Frame generation is on, or holds a frame that is still to be shown after it went off: a flip must not pass it.
+	// May take present_mutex.
+	[[nodiscard]] bool HoldsFrames();
 	// Any thread; takes present_mutex. Makes `frame` the main layer without presenting it, so the next
 	// PresentLastFrame draws it under the system overlay. The previous main-layer frame goes back to the pool.
 	void SetMainLayer(Frame& frame);

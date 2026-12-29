@@ -950,7 +950,10 @@ void CommandProcessor::EopFlipAhead(uint32_t ctx) {
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
-	(void)m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	if (!m_renderer.GetVideoOut().PrepareFlip(request_id, command)) { // (as EopFlipRequest)
+		m_renderer.GetVideoOut().CompleteFlip(request_id);
+		return;
+	}
 	GetScheduler().DeferPresentationCompletion(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();

@@ -310,6 +310,103 @@ struct VideoOutConfig {
 	uint64_t direct_shown       = 0;     // direct flips shown on this port
 };
 
+// What the display reads, or is about to read, of the title's own buffers (direct presentation), for the translator of the
+// native renderer. It asks while it holds locks that callers of video out take too, so this is read without one. It may say
+// yes too often, never too rarely: the exact answer is FlipQueue::DisplayKeeps, which the renderer asks once it holds none.
+class DisplayUse {
+public:
+	// An EOP flip of buffer `index` with interrupt context `ctx` is in a command buffer; its release has not run.
+	void Recorded(uint32_t ctx, int index) { m_recorded[ctx & 0xffu].store(static_cast<uint8_t>(index + 1), std::memory_order_seq_cst); }
+	// Its release has run (`Keep` has the buffer by then), or it is gone.
+	void Released(uint32_t ctx) { m_recorded[ctx & 0xffu].store(0, std::memory_order_seq_cst); }
+	void Keep(uint32_t buffers) { m_kept.store(buffers, std::memory_order_seq_cst); } // a bit for each buffer
+	void FromCpu(bool on) { m_cpu.store(on, std::memory_order_seq_cst); }             // the title flips from the CPU, or has not flipped yet
+
+	// `flips`: contexts of the flips released ahead of the work that asks.
+	[[nodiscard]] bool May(int index, std::span<const uint32_t> flips) const {
+		if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) {
+			return false;
+		}
+		m_asked.store(true, std::memory_order_relaxed);
+		// The flips first: one whose release runs meanwhile is in the kept buffers before it leaves here.
+		const auto shows = [this, index](uint32_t ctx) { return m_recorded[ctx & 0xffu].load(std::memory_order_seq_cst) == index + 1; };
+		return std::any_of(flips.begin(), flips.end(), shows) || (m_kept.load(std::memory_order_seq_cst) >> static_cast<uint32_t>(index) & 1u) != 0 ||
+		       m_cpu.load(std::memory_order_seq_cst);
+	}
+	// Whether anybody has asked since the last call. A title that never does would draw into a buffer that it gets back later than it thinks.
+	bool TakeAsked() { return m_asked.exchange(false, std::memory_order_relaxed); }
+
+private:
+	std::array<std::atomic<uint8_t>, 256> m_recorded {}; // by the context's low byte (EopFlipContext): the buffer's index + 1
+	std::atomic<uint32_t>                 m_kept {0};
+	std::atomic<bool>                     m_cpu {true};
+	mutable std::atomic<bool>             m_asked {false};
+};
+static_assert(VIDEO_OUT_BUFFER_NUM_MAX <= 32);
+
+// Frame generation has the title's buffers until the display is through with them (FlipQueue::Lend). A title that draws into its buffer late in the frame never
+// notices. The GPU of one that does it first stands still for that time, and a copy is cheaper: this tells.
+class LendWatch {
+public:
+	[[nodiscard]] bool Dear() const { return m_dear.load(std::memory_order_relaxed); } // any thread
+	// The GPU is at the title's wait for the buffer. `stands`: the buffer is still lent, else it goes on.
+	void AtWait(int index, bool stands, double now) {
+		if (m_since != 0 && (!stands || index != m_index)) {
+			m_stood += now - std::exchange(m_since, 0);
+		}
+		if (stands && m_since == 0) {
+			m_index = index;
+			m_since = now;
+		}
+	}
+	// A flip is lent. `shortest`: the time of one at the title's rate.
+	void Flip(double now, double shortest) {
+		if (now - std::exchange(m_last, now) > kPause) { // the first one, or none was lent for a while
+			m_since = 0;
+			m_flips = 0;
+		} else if (++m_flips == kFlips) {
+			m_flips = 0;
+			// Standing costs nothing for as long as the title keeps its rate. (Once may be a hitch.)
+			const double lost = std::min(m_stood, now - m_began - kFlips * shortest) / kFlips;
+			m_lost            = lost > kDear ? m_lost + 1 : 0;
+			if (m_lost == 2) {
+				m_dear.store(true, std::memory_order_relaxed);
+				std::fprintf(stderr,
+				             "direct present: the title waits for its buffers while frame generation has them (%.1f ms a flip), they are copied from now on\n",
+				             lost * 1e3);
+			}
+			m_all_stood += m_stood;
+			if (++m_windows == kTold) {
+				std::fprintf(stderr, "direct present: %u flips went to frame generation as they are; the title's GPU stood %.2f ms a flip waiting for a buffer\n",
+				             kTold * kFlips, m_all_stood * 1e3 / (kTold * kFlips));
+				m_all_stood = 0;
+				m_windows   = 0;
+			}
+		}
+		if (m_flips == 0) {
+			m_began = now;
+			m_stood = 0;
+		}
+	}
+
+private:
+	static constexpr uint32_t kFlips = 32;
+	static constexpr uint32_t kTold  = 32; // times that
+	static constexpr double   kDear  = 1.5e-3; // s a flip: about what the copy costs
+	static constexpr double   kPause = 0.25;   // s
+
+	int               m_index = -1;
+	double            m_since = 0; // 0: it does not stand
+	double            m_stood = 0; // since m_began, when the first of these flips was
+	double            m_began = 0;
+	double            m_last  = 0;
+	uint32_t          m_flips = 0;
+	uint32_t          m_lost  = 0; // times in a row that it was dear
+	std::atomic<bool> m_dear {false};
+	double            m_all_stood = 0; // for the log
+	uint32_t          m_windows   = 0;
+};
+
 class FlipQueue {
 public:
 	FlipQueue(Graphics::Presenter& presenter, uint32_t width, uint32_t height)
@@ -395,12 +492,32 @@ public:
 	// PumpDirectLocked from a thread that holds no lock: the vblank thread sends the direct flip that VRR
 	// held back until it was due. True when it sent one.
 	bool PumpDirect();
+	// VRR: whether the display has shown a direct flip since the last call, which is what this vblank came for.
+	bool TakeDirectVblank() {
+		Common::LockGuard lock(m_mutex);
+		return std::exchange(m_direct_vblank, 0.0) != 0.0;
+	}
 
 	// The PS5 kernel's queueing of a flip to the display: a reserved request whose buffer is a
 	// directly shown display buffer goes to the display now (at the EOP interrupt or the CPU submit),
 	// with no GPU work. False, and nothing changed, when the request takes the Vulkan path.
 	// `complete_follows`: the caller will still call Complete for it (SubmitFlipFromGpu).
 	bool TryDirect(uint64_t request_id, bool complete_follows);
+	// Whether the reserved EOP flip with interrupt context `ctx` goes to the display directly as things are now.
+	bool GoesDirect(uint32_t ctx);
+	// With frame generation on: the frame of the reserved flip becomes the title's buffer itself, if it can be, and Prepare copies nothing. The generator reads
+	// it and the display shows it (Presenter::LendFrame), and it is kept from the title as a direct flip's is, until the presenter calls OnDirectIdle.
+	void Lend(uint64_t request_id);
+	// Native rendering has come to a WaitUntilSafeForRendering of the buffer: whether the display still reads it, or a flip
+	// ahead of the wait still brings it there, so that what follows must not draw into it yet. As the buffer's label on the
+	// PS5, for direct flips alone: Kyty's presenter shows a copy, and the buffer behind it is the title's again at once.
+	// `flips`: contexts of the EOP flips released ahead of the wait; those whose release has not run yet count as well.
+	// `passed`: the GPU is done with everything ahead of the wait. A title that flips from the CPU does so once it has seen
+	// a frame done, so before that nobody knows of the flips ahead.
+	// After a yes the renderer is told (ShadowWakeHeld) when it may have changed.
+	bool DisplayKeeps(VideoOutConfig& cfg, int index, std::span<const uint32_t> flips, bool passed);
+	// Any thread, no lock taken: false when DisplayKeeps would say no.
+	[[nodiscard]] bool DisplayMayKeep(int index, std::span<const uint32_t> flips) const { return m_direct != nullptr && m_use.May(index, flips); }
 	// DirectPresenter callbacks, on its event thread.
 	void OnDirectComplete(uint64_t token, uint64_t msc, uint64_t ust_us, Graphics::DirectCompleteMode mode);
 	void OnDirectIdle(uint64_t token);
@@ -428,7 +545,7 @@ private:
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
 		bool                        shown; // ShowEarly presented `frame`, which is the presenter's again
-		// PrepareAhead copied `frame` while the request was still reserved: the surface it read.
+		// PrepareAhead copied `frame` while the request was still reserved, or it is lent (Lend): the surface it read, or is.
 		uint64_t ahead_source;
 		// EOP flip reserved by SubmitEopFlip: the order in which its end-of-pipe release ran (its
 		// interrupt arrived and queued the preparation); 0 while it has not run.
@@ -446,6 +563,8 @@ private:
 	Stamp::Lateness m_vblanks_late, m_flips_late;     // LogStamps
 	EarlyFrame m_early; // the main port's; the vblank thread alone
 	void SignalDoneLocked();
+	void PublishKeptLocked(); // DisplayUse::Keep, from the requests and the display's holds
+	void WakeNativeLocked();  // it may have changed what native rendering waits for (DisplayKeeps)
 	// A change that may let Flip show a group: wakes a VrrWait.
 	void VrrChangedLocked() {
 		m_vrr_serial++;
@@ -473,6 +592,12 @@ private:
 	// request of the port reached it; under VRR also not before it is due (the vblank thread sends it
 	// then, PumpDirect). Holds cfg.mutex and m_mutex. True when it sent one.
 	bool PumpDirectLocked(VideoOutConfig& cfg, double now);
+	// Whether the display can take the request's buffer as the title wrote it. Holds cfg.mutex and m_mutex.
+	bool TakesDirectLocked(const VideoOutConfig& cfg, const Request& r) const;
+	// Flips that frame generation is to show may be lent.
+	[[nodiscard]] bool Lends() const { return m_direct != nullptr && !m_lend.Dear() && m_presenter.LendsBuffers(); }
+	// The display, or the presenter for it, has the request's buffer until OnDirectIdle. Holds cfg.mutex and m_mutex.
+	void HoldLocked(VideoOutConfig& cfg, const Request& r, double now);
 	// What Flip does when it shows a request, for a direct one: the flip status, the Flip event, the
 	// label of the buffer it took off the screen. Holds its cfg.mutex and m_mutex; erases it.
 	std::list<Request>::iterator CompleteDirectLocked(std::list<Request>::iterator it, double now);
@@ -493,6 +618,11 @@ private:
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
 	bool                 m_gpu_waiting     = false;
+	bool                 m_native_waiting  = false; // native rendering holds work back until the display lets a buffer go (DisplayKeeps)
+	bool                 m_cpu_flips       = true;  // the main port's last flip request came from the CPU; before the first one it may
+	DisplayUse           m_use;
+	LendWatch            m_lend;
+	uint64_t             m_asked_request   = 0; // the newest one behind which the title's GPU asked for a buffer (DisplayMayKeep); 0: it never has
 	uint64_t             m_next_request_id = 1;
 	uint64_t             m_eop_order       = 0;
 	Common::CondVar      m_vrr_cond;
@@ -512,6 +642,7 @@ private:
 	std::unordered_set<uint64_t> m_direct_noop_completes;
 	// Ports other than the main one that have a frame on screen: Kyty's presenter composes them.
 	std::unordered_set<const VideoOutConfig*> m_side_shown;
+	double   m_direct_vblank = 0; // when the display last said it shows a direct flip, for a VRR vblank to follow; 0: none new
 	uint32_t m_copy_streak   = 0;
 	bool     m_direct_off    = false; // no new direct requests this session
 	bool     m_direct_failed = false; // nothing more is sent; what was sent completes as skipped
@@ -948,10 +1079,11 @@ static bool HeadsetOnTv() {
 // registered display buffers (the VRAM BO and the guest mapping stay; GemBacking reuses a carve when
 // the range is registered again). Called without VideoOut locks: freeing a pixmap talks to the X
 // server, and the carve's release takes GemBacking's lock, which no VideoOut lock may be held under.
-static void ReleaseDirectSlots(Graphics::DirectPresenter* direct, std::span<const DirectSlot> slots) {
+static void ReleaseDirectSlots(Graphics::Presenter& presenter, Graphics::DirectPresenter* direct, std::span<const DirectSlot> slots) {
 	for (const auto& slot: slots) {
 		if (slot.pixmap != 0 && direct != nullptr) {
 			direct->RemoveBuffer(slot.pixmap);
+			presenter.ForgetLent(slot.pixmap);
 		}
 		if (slot.size != 0) {
 			Graphics::NativeGpu::ShadowReleaseDisplayBuffer(slot.address, slot.size);
@@ -1331,6 +1463,7 @@ VideoOutDriver::Impl::~Impl() {
 	// progress); presents still in flight are never completed, which no one waits for any more.
 	if (auto* direct = m_flip_queue.Direct(); direct != nullptr) {
 		direct->SetCallbacks({});
+		m_presenter.SetLentBack({});
 	}
 	if (m_present_thread.joinable()) {
 		m_present_thread.request_stop();
@@ -1476,7 +1609,7 @@ bool VideoOutDriver::Impl::Close(int handle) {
 	// Outside VideoOut's locks: freeing a pixmap talks to the X server, and the carve's release takes
 	// GemBacking's lock, which is never taken under a VideoOut lock. Presents of these pixmaps still in
 	// flight complete and go idle as usual.
-	ReleaseDirectSlots(m_flip_queue.Direct(), direct_slots);
+	ReleaseDirectSlots(m_presenter, m_flip_queue.Direct(), direct_slots);
 	return closed;
 }
 
@@ -1746,7 +1879,8 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			m_flip_queue.AtVblank(at, std::chrono::duration<double>(period).count());
 			VblankBegin();
 			// A direct flip held back until it is due goes to the display at its vblank.
-			bool presented = m_flip_queue.PumpDirect();
+			bool presented = m_flip_queue.TakeDirectVblank();
+			presented |= m_flip_queue.PumpDirect();
 			presented |= m_flip_queue.Flip(true, at);
 			// Frame generation, as on the fixed-rate path below: at the dynamic cadence this vblank's image; at 2x nothing is shown here, but
 			// what has to go for lack of memory goes, though the game does not flip.
@@ -1893,6 +2027,7 @@ void VideoOutDriver::Impl::RegisterDirectCallbacks() {
 	};
 	callbacks.lost = [this] { m_flip_queue.OnDirectLost(); };
 	direct->SetCallbacks(std::move(callbacks));
+	m_presenter.SetLentBack([this](uint64_t flip) { m_flip_queue.OnDirectIdle(flip); });
 }
 
 void VideoOutDriver::Impl::MaintainDirect() {
@@ -1927,7 +2062,8 @@ bool VideoOutDriver::Impl::OverlayFrameReady() {
 	}
 	auto&               main    = m_video_out_ctx[1]; // VIDEO_OUT_BUSES[0], the main bus
 	const double        now     = DirectNow();
-	const bool          overlay = Graphics::GetSystemOverlayVisualState().active;
+	const bool          plane   = m_presenter.DrawsOverDirect(); // the overlay needs no copy: the display lays it over the flip
+	const bool          overlay = Graphics::GetSystemOverlayVisualState().active && !plane;
 	uint64_t            serial  = 0;
 	bool                direct  = false;
 	Graphics::ImageInfo info;
@@ -1986,7 +2122,7 @@ bool VideoOutDriver::Impl::OverlayFrameReady() {
 	}
 	// The window shows the direct flip itself; a present is needed only to draw the overlay, or to
 	// take it away again after it was drawn over this flip (over its copy, made then).
-	if (!overlay && m_overlay_shown_serial != serial) {
+	if (plane || (!overlay && m_overlay_shown_serial != serial)) {
 		return false;
 	}
 	const bool ready = m_overlay_ready_serial == serial || now - m_overlay_asked_time > 0.2;
@@ -2054,6 +2190,14 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 	pending.push_back(r);
 	request_id = r.id;
 	VrrChangedLocked();
+	if (m_direct != nullptr && cfg.bus == VIDEO_OUT_BUS_TYPE_MAIN) {
+		m_cpu_flips = source == FlipRequestSource::Cpu;
+		m_use.FromCpu(m_cpu_flips);
+		if (m_use.TakeAsked()) {
+			m_asked_request = r.id;
+		}
+		m_use.Recorded(EopFlipContext(r.id), m_cpu_flips || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX ? -1 : index);
+	}
 	if (LogFlips()) {
 		std::fprintf(stderr, "flip [%.2f] %" PRIu64 ": reserved buffer %d from the %s (pending %d, current %d)\n", FlipLogMs(), r.id, index,
 		     source == FlipRequestSource::GpuEop ? "GPU" : "CPU", cfg.flip_status.flipPendingNum + 1,
@@ -2123,6 +2267,65 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 	cfg.last_shown_direct          = false;
 }
 
+void FlipQueue::Lend(uint64_t request_id) {
+	if (!Lends() || Picture::LedgerStampOn()) { // (the stamp is read when the frame is copied)
+		return;
+	}
+	const auto find = [this, request_id]() -> Request* {
+		for (auto* queue: {&m_requests, &m_cpu_requests}) {
+			const auto it = std::find_if(queue->begin(), queue->end(), [request_id](const auto& r) { return r.id == request_id; });
+			if (it != queue->end()) {
+				return &*it;
+			}
+		}
+		return nullptr;
+	};
+	VideoOutConfig* cfg = nullptr;
+	{
+		Common::LockGuard lock(m_mutex);
+		if (const Request* r = find(); r != nullptr) {
+			cfg = r->cfg;
+		}
+	}
+	if (cfg == nullptr) {
+		return;
+	}
+	Graphics::ImageInfo info;
+	uint64_t            format = 0;
+	uint32_t            pixmap = 0;
+	{
+		Common::LockGuard cfg_lock(cfg->mutex);
+		Common::LockGuard lock(m_mutex);
+		const Request*    r = find();
+		const bool        asks = m_asked_request != 0 && r != nullptr && r->id - std::min(r->id, m_asked_request) <= 8; // (still, every few frames)
+		if (!asks || r->state != RequestState::Reserved || r->frame != nullptr || !TakesDirectLocked(*cfg, *r)) {
+			return;
+		}
+		const auto& buffer = cfg->buffers[r->index];
+		const auto& group  = cfg->groups[buffer.group_index];
+		info               = group.ImageInfo(buffer);
+		format             = group.attribute.pixel_format;
+		pixmap             = cfg->direct[r->index].pixmap;
+	}
+	auto* frame = m_presenter.LendFrame(info, format, pixmap, request_id);
+	if (frame == nullptr) {
+		return;
+	}
+	{
+		Common::LockGuard cfg_lock(cfg->mutex);
+		Common::LockGuard lock(m_mutex);
+		if (Request* r = find(); r != nullptr) {
+			const double now = DirectNow();
+			HoldLocked(*cfg, *r, now);
+			r->frame        = frame;
+			r->ahead_source = info.data.address;
+			m_lend.Flip(now, Vrr::FlipDue(0.0, FlipRateOf(*cfg), VrrTimingNow()));
+			return;
+		}
+	}
+	m_presenter.Discard(*frame); // its port was closed meanwhile
+}
+
 bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	if (LogFlips()) {
 		std::fprintf(stderr, "flip [%.2f] %" PRIu64 ": prepare\n", FlipLogMs(), request_id);
@@ -2130,9 +2333,10 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	VideoOutConfig*             cfg          = nullptr;
 	uint64_t                    generation   = 0;
 	int                         index        = 0;
-	Graphics::Presenter::Frame* ahead        = nullptr; // copied by PrepareAhead
+	Graphics::Presenter::Frame* ahead        = nullptr; // copied by PrepareAhead, or lent
 	uint64_t                    ahead_source = 0;
 	int64_t                     flip_arg     = 0;
+	Lend(request_id); // (while the flip is still reserved, so that DisplayKeeps does not say no in between)
 	{
 		Common::LockGuard lock(m_mutex);
 		// A GPU request is already in m_requests: reserved just before by SubmitFlipFromGpu, or by
@@ -2292,6 +2496,8 @@ bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	return ahead == nullptr;
 }
 
+static bool DirectBlockedByHost(Graphics::Presenter& presenter);
+
 // Flips ahead (EopFlipAhead, PrepareAhead): decided by the pipeline's worker (nativeShadow.cpp: KYTY_FLIP_AHEAD, live,
 // default 0) and, from etisare's dev, never while frame generation is on (see FlipAheadOn there): those flips are copied
 // at their interrupt. The frame's guides are set by Prepare for both paths.
@@ -2300,11 +2506,10 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 	if (NativeUpscaler::FrameGen() != NativeUpscaler::FrameGenMode::Off) {
 		return false;
 	}
-	// A direct flip has no copy; it goes to the display from its interrupt.
-	if ((ctx & 0x0fffff00u) != VIDEO_OUT_EOP_FLIP_CONTEXT || m_direct != nullptr ||
-	    !Graphics::NativeGpu::ShadowShowsNativeFrames()) {
+	if ((ctx & 0x0fffff00u) != VIDEO_OUT_EOP_FLIP_CONTEXT || !Graphics::NativeGpu::ShadowShowsNativeFrames()) {
 		return false;
 	}
+	const bool direct = m_direct != nullptr && !DirectBlockedByHost(m_presenter);
 	uint64_t        request_id = 0;
 	VideoOutConfig* cfg        = nullptr;
 	uint64_t        generation = 0;
@@ -2332,6 +2537,14 @@ bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
 		Common::LockGuard lock(cfg->mutex);
 		if (cfg->generation != generation || cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN || !cfg->buffers[index].Occupied()) {
 			return false; // Prepare deals with it
+		}
+		// A direct flip has no copy; it goes to the display from its interrupt.
+		if (direct) {
+			Common::LockGuard queue_lock(m_mutex);
+			const auto        request = std::find_if(m_requests.begin(), m_requests.end(), [request_id](const auto& r) { return r.id == request_id; });
+			if (request == m_requests.end() || TakesDirectLocked(*cfg, *request)) {
+				return false;
+			}
 		}
 		const auto& surface = cfg->buffers[index];
 		const auto& group   = cfg->groups[surface.group_index];
@@ -2410,6 +2623,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 			m_grace_cond_var.SignalAll();
 		}
 		VrrChangedLocked();
+		WakeNativeLocked(); // (a flip that was copied after all does not keep its buffer)
 		m_mutex.Unlock();
 		return;
 	}
@@ -2471,9 +2685,37 @@ bool FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread, size_
 	return true;
 }
 
+void FlipQueue::PublishKeptLocked() {
+	if (m_direct == nullptr) {
+		return;
+	}
+	uint32_t kept = 0;
+	for (const auto& [token, held]: m_direct_tokens) {
+		kept |= 1u << static_cast<uint32_t>(held.index);
+	}
+	for (const auto* queue: {&m_requests, &m_cpu_requests}) {
+		for (const auto& r: *queue) {
+			const bool released = r.source == FlipRequestSource::Cpu || r.eop_order != 0;
+			if (r.index >= 0 && r.index < VIDEO_OUT_BUFFER_NUM_MAX && (r.direct || (released && r.state == RequestState::Reserved))) {
+				kept |= 1u << static_cast<uint32_t>(r.index);
+			}
+		}
+	}
+	m_use.Keep(kept);
+}
+
+void FlipQueue::WakeNativeLocked() {
+	PublishKeptLocked();
+	if (m_native_waiting) {
+		m_native_waiting = false;
+		Graphics::NativeGpu::ShadowWakeHeld();
+	}
+}
+
 void FlipQueue::SignalDoneLocked() {
 	m_done_cond_var.SignalAll();
 	VrrChangedLocked();
+	WakeNativeLocked();
 	// A stalled GPU cannot drain and shut down without re-checking under m_mutex, so it is alive here.
 	if (m_gpu_waiting) {
 		m_gpu_waiting = false;
@@ -2584,6 +2826,8 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id) {
 		if (request != queue->end()) {
 			request->eop_order = ++m_eop_order;
 			request_id         = request->id;
+			PublishKeptLocked(); // before the release counts as run
+			m_use.Released(ctx);
 			// The release wrote 1 into the label before its interrupt; a Flip that took the buffer off the screen in
 			// between saw no EOP order yet and cleared it. With the order given, Flip leaves the label alone.
 			if (queue == &m_requests && request->index >= 0 && request->index < VIDEO_OUT_BUFFER_NUM_MAX) {
@@ -2646,6 +2890,10 @@ double FlipQueue::VrrShowableAt(const Vrr::Timing& timing, uint64_t& serial, boo
 		const auto     owner = std::find_if(m_requests.begin(), m_requests.end(), [group](const auto& r) { return r.id == group; });
 		if (group != 0 && owner != m_requests.end()) {
 			cfgs[0] = owner->cfg;
+		}
+		// The display itself holds a direct flip until it is due (HoldsFlips): the vblank then follows the picture.
+		if (m_direct_vblank != 0) {
+			return m_direct_vblank;
 		}
 		const auto direct = std::find_if(m_requests.begin(), m_requests.end(), [this](const auto& r) {
 			return r.direct && r.state == RequestState::Ready && !OlderUnsentOnPort(r);
@@ -2968,12 +3216,87 @@ void FlipQueue::MaybeClearLabelLocked(VideoOutConfig& cfg, int index, uint64_t e
 // Whether the system overlay or a debug path needs Kyty's presenter for this flip. On the PS5 the
 // system software draws its UI on a display plane of its own; here Kyty's presenter draws it into
 // the frame, so while it is visible the frame is a Vulkan copy.
+// Unless the display gives it a plane of its own too (DrawsOverDirect), as on the PS5.
 static bool DirectBlockedByHost(Graphics::Presenter& presenter) {
 	// DirectPresentWanted() is false too while a flip dump is wanted (KYTY_NATIVE_GPU_DUMP_FLIPS, a
 	// pending "dump N" on the control socket): dumps run in ShadowOnFlip, at the Vulkan path's preparation.
-	return !Graphics::NativeGpu::DirectPresentWanted() || Graphics::GetSystemOverlayVisualState().active ||
-	       Graphics::GetSystemOverlayVisualState().external ||
-	       Graphics::PerformanceOverlayEnabled() || presenter.HdrSwapchainEverUsed();
+	// Frame generation takes every flip, for it shows pictures of its own between them; the buffer can be what it takes (Lend).
+	if (!Graphics::NativeGpu::DirectPresentWanted() || !Graphics::DirectPresentLive() || presenter.HdrSwapchainEverUsed() || presenter.HoldsFrames()) {
+		return true;
+	}
+	if (presenter.DrawsOverDirect()) {
+		return false;
+	}
+	const auto visual = Graphics::GetSystemOverlayVisualState();
+	return visual.active || visual.external || Graphics::PerformanceOverlayEnabled();
+}
+
+bool FlipQueue::TakesDirectLocked(const VideoOutConfig& cfg, const Request& r) const {
+	if (m_direct_off || m_direct_failed || !m_direct->Usable() || !cfg.opened || cfg.generation != r.generation || r.index < 0 ||
+	    r.index >= VIDEO_OUT_BUFFER_NUM_MAX) {
+		return false;
+	}
+	const auto& slot = cfg.direct[r.index];
+	// Shown 1:1 on the window, alone, as the title wrote it: a registered direct buffer of the main
+	// port, no flip master or slave, no headset image or other port composed over it, no colour change.
+	return slot.pixmap != 0 && cfg.buffers[r.index].Occupied() && cfg.buffers[r.index].data_address == slot.address &&
+	       cfg.bus == VIDEO_OUT_BUS_TYPE_MAIN && cfg.master == nullptr && cfg.slave_count == 0 && r.group == r.id &&
+	       !HeadsetOnTv() && m_side_shown.empty() && cfg.gamma == 1.0f && !Graphics::PostFx::Active() &&
+	       (cfg.output_mode == VIDEO_OUT_OUTPUT_MODE_DEFAULT || cfg.output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ) &&
+	       m_direct->WindowIs(slot.width, slot.height);
+}
+
+bool FlipQueue::GoesDirect(uint32_t ctx) {
+	if (m_direct == nullptr || (ctx & 0x0fffff00u) != VIDEO_OUT_EOP_FLIP_CONTEXT || DirectBlockedByHost(m_presenter)) {
+		return false;
+	}
+	const auto reserved = [ctx](const Request& r) {
+		return r.source == FlipRequestSource::GpuEop && r.state == RequestState::Reserved && r.eop_order == 0 &&
+		       EopFlipContext(r.id) == (ctx & 0x0fffffffu);
+	};
+	VideoOutConfig* cfg = nullptr;
+	{
+		Common::LockGuard lock(m_mutex);
+		if (const auto it = std::find_if(m_requests.begin(), m_requests.end(), reserved); it != m_requests.end()) {
+			cfg = it->cfg;
+		}
+	}
+	if (cfg == nullptr) {
+		return false;
+	}
+	Common::LockGuard cfg_lock(cfg->mutex);
+	Common::LockGuard lock(m_mutex);
+	const auto        it = std::find_if(m_requests.begin(), m_requests.end(), reserved);
+	return it != m_requests.end() && it->cfg == cfg && TakesDirectLocked(*cfg, *it);
+}
+
+bool FlipQueue::DisplayKeeps(VideoOutConfig& cfg, int index, std::span<const uint32_t> flips, bool passed) {
+	if (m_direct == nullptr || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) {
+		return false;
+	}
+	const bool        lends  = Lends();
+	const bool        direct = lends || !DirectBlockedByHost(m_presenter); // a flip that is decided now could go to the display
+	Common::LockGuard cfg_lock(cfg.mutex);
+	Common::LockGuard lock(m_mutex);
+	const auto        brings = [&](const Request& r) {
+        if (r.cfg != &cfg || r.index != index) {
+            return false;
+        }
+        if (!r.direct && (!direct || r.state != RequestState::Reserved || !TakesDirectLocked(cfg, r))) {
+            return false; // Kyty's presenter shows a copy
+        }
+        // An EOP flip has the buffer from its release on. On the GPU the releases ahead of the wait come first.
+        return r.source != FlipRequestSource::GpuEop || r.eop_order != 0 ||
+               std::find(flips.begin(), flips.end(), EopFlipContext(r.id)) != flips.end();
+	};
+	const bool unseen = m_cpu_flips && !passed && direct && !m_direct_off && cfg.direct[index].pixmap != 0;
+	const bool keeps  = cfg.holds[index].presents != 0 || unseen || std::any_of(m_requests.begin(), m_requests.end(), brings) ||
+	                   std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), brings);
+	m_native_waiting  = m_native_waiting || keeps;
+	if (passed) {
+		m_lend.AtWait(index, keeps && lends, DirectNow());
+	}
+	return keeps;
 }
 
 bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {
@@ -3009,21 +3332,12 @@ bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {
 			return false;
 		}
 	}
-	const auto& r = *it;
-	if (r.state != RequestState::Reserved || r.cfg != cfg || m_direct_off || m_direct_failed || !m_direct->Usable() ||
-	    !cfg->opened || cfg->generation != r.generation || r.index < 0 ||
-	    r.index >= VIDEO_OUT_BUFFER_NUM_MAX) {
+	if (it->state != RequestState::Reserved || it->cfg != cfg || !TakesDirectLocked(*cfg, *it)) {
 		return false;
 	}
-	const auto& slot = cfg->direct[r.index];
-	// Shown 1:1 on the window, alone, as the title wrote it: a registered direct buffer of the main
-	// port, no flip master or slave, no headset image or other port composed over it, no colour change.
-	if (slot.pixmap == 0 || !cfg->buffers[r.index].Occupied() || cfg->buffers[r.index].data_address != slot.address ||
-	    cfg->bus != VIDEO_OUT_BUS_TYPE_MAIN || cfg->master != nullptr || cfg->slave_count != 0 || r.group != r.id ||
-	    HeadsetOnTv() || !m_side_shown.empty() || cfg->gamma != 1.0f || Graphics::PostFx::Active() ||
-	    (cfg->output_mode != VIDEO_OUT_OUTPUT_MODE_DEFAULT && cfg->output_mode != VIDEO_OUT_OUTPUT_MODE_119_88HZ) ||
-	    !m_direct->WindowIs(slot.width, slot.height)) {
-		return false;
+	const uint32_t pixmap = cfg->direct[it->index].pixmap;
+	if (it->frame != nullptr) {
+		m_presenter.Discard(*it->frame); // copied ahead (PrepareAhead), when it was not to be a direct flip yet
 	}
 	if (queue == &m_cpu_requests) {
 		// In request order, as Prepare moves it.
@@ -3036,8 +3350,8 @@ bool FlipQueue::TryDirect(uint64_t request_id, bool complete_follows) {
 	it->state      = RequestState::Ready;
 	it->ready_time = DirectNow();
 	it->direct     = true;
-	it->frame  = nullptr;
-	it->pixmap = slot.pixmap;
+	it->frame      = nullptr;
+	it->pixmap     = pixmap;
 	VrrChangedLocked();
 	if (complete_follows) {
 		m_direct_noop_completes.insert(request_id);
@@ -3073,9 +3387,11 @@ bool FlipQueue::PumpDirectLocked(VideoOutConfig& cfg, double now) {
 		const bool async = r.flip_mode == VIDEO_OUT_FLIP_MODE_HSYNC;
 		// Under VRR the display shows a flip when it comes, so it is sent when it is due by time, as
 		// Flip shows a Vulkan one (IsFlipDueLocked); until then it stays ready, and the vblank thread,
-		// which wakes for it (VrrShowableAt), sends it.
-		const bool vrr = !async && Vrr::Active();
-		if (vrr && !m_direct_failed && !IsFlipDueLocked(cfg, now, VrrTimingNow())) {
+		// which wakes for it (VrrShowableAt), sends it. Where the display counts that time itself, as the PS5's
+		// does, a flip goes to it at once.
+		const bool vrr   = !async && Vrr::Active();
+		const bool holds = m_direct->HoldsFlips();
+		if (vrr && !holds && !m_direct_failed && !IsFlipDueLocked(cfg, now, VrrTimingNow())) {
 			break;
 		}
 		r.state           = RequestState::Presenting;
@@ -3095,7 +3411,8 @@ bool FlipQueue::PumpDirectLocked(VideoOutConfig& cfg, double now) {
 		if (!async && cfg.direct_last_target != 0) {
 			target = std::max(cfg.direct_last_target + interval, last_msc + 1);
 		}
-		if (!m_direct->Present(r.pixmap, r.id, target, async)) {
+		const double stands = Vrr::FlipDue(0.0, FlipRateOf(cfg), VrrTimingNow()); // the shortest time the flip before it is shown
+		if (!m_direct->Present(r.pixmap, r.id, target, async, static_cast<uint64_t>(stands * 1e9), Vrr::InUseOnDisplay())) {
 			std::fprintf(stderr, "direct present: sending flip %" PRIu64 " failed; flips take the Vulkan path from now on\n",
 			             r.id);
 			m_direct_off    = true;
@@ -3108,25 +3425,31 @@ bool FlipQueue::PumpDirectLocked(VideoOutConfig& cfg, double now) {
 			cfg.vrr_flip_time = now;
 		}
 		sent = true;
-		// 250 ms after the vblank it is due at (counted at 30 Hz, so a 120 Hz output is not shorter).
-		r.direct_deadline = now + 0.25 + static_cast<double>(target > last_msc ? target - last_msc : 1) / 30.0;
-		auto& hold        = cfg.holds[r.index];
-		hold.presents++;
-		hold.flip_id   = r.id;
-		hold.source    = r.source;
-		hold.eop_order = r.eop_order;
-		hold.since     = now;
-		m_direct_tokens[r.id] = {&cfg, r.index};
+		// 250 ms after the vblank it is due at (counted at 30 Hz, so a 120 Hz output is not shorter); a display that
+		// holds flips shows those before it first.
+		r.direct_deadline = now + m_direct->Patience() +
+		                    (holds ? stands * m_direct->InFlight() : static_cast<double>(target > last_msc ? target - last_msc : 1) / 30.0);
+		HoldLocked(cfg, r, now);
 		if (LogFlips()) {
 			std::fprintf(stderr,
 			             "flip [%.2f] %" PRIu64 ": buffer %d sent to the display (target msc %" PRIu64 "%s, last %" PRIu64
 			             ", held by %u presents)\n",
 			             FlipLogMs(), r.id, r.index, target, async ? ", async" : (vrr ? ", VRR" : ""), last_msc,
-			             hold.presents);
+			             cfg.holds[r.index].presents);
 		}
 		++it;
 	}
 	return sent;
+}
+
+void FlipQueue::HoldLocked(VideoOutConfig& cfg, const Request& r, double now) {
+	auto& hold     = cfg.holds[r.index];
+	hold.presents++;
+	hold.flip_id   = r.id;
+	hold.source    = r.source;
+	hold.eop_order = r.eop_order;
+	hold.since     = now;
+	m_direct_tokens[r.id] = {&cfg, r.index};
 }
 
 bool FlipQueue::PumpDirect() {
@@ -3188,7 +3511,6 @@ std::list<FlipQueue::Request>::iterator FlipQueue::CompleteDirectLocked(std::lis
 }
 
 void FlipQueue::OnDirectComplete(uint64_t token, uint64_t msc, uint64_t ust_us, Graphics::DirectCompleteMode mode) {
-	(void)ust_us; // Stage 2: the Flip event's and the vblank's times from the display's.
 	VideoOutConfig* cfg = nullptr;
 	{
 		Common::LockGuard lock(m_mutex);
@@ -3224,6 +3546,12 @@ void FlipQueue::OnDirectComplete(uint64_t token, uint64_t msc, uint64_t ust_us, 
 			             FlipLogMs(), token, static_cast<int>(mode), msc, (now - it->direct_sent) * 1e3);
 		}
 		CompleteDirectLocked(it, now);
+		// The vblank that shows it comes now, and a later Vulkan flip is timed from it.
+		if (m_direct->HoldsFlips() && Vrr::Active()) {
+			cfg->vrr_flip_time = ust_us != 0 ? static_cast<double>(ust_us) * 1e-6 : now;
+			m_direct_vblank    = now;
+			VrrChangedLocked();
+		}
 		switch (mode) {
 			case Graphics::DirectCompleteMode::Flip: m_copy_streak = 0; break;
 			case Graphics::DirectCompleteMode::Copy:
@@ -3340,8 +3668,8 @@ void FlipQueue::DirectWatchdog(double now) {
 		auto&             cfg = *cfgs[i];
 		Common::LockGuard cfg_lock(cfg.mutex);
 		Common::LockGuard lock(m_mutex);
-		// A flip the display has not completed 250 ms after its vblank never will be: the display
-		// stopped answering. Direct presentation ends for the session and what was sent counts as
+		// A flip the display has not completed 250 ms after its vblank (DirectPresenter::Patience) never will be:
+		// the display stopped answering. Direct presentation ends for the session and what was sent counts as
 		// shown and skipped, so the title, its flip status and its waits go on.
 		const bool expired = m_direct_failed || std::any_of(m_requests.begin(), m_requests.end(), [&cfg, now](const auto& r) {
 			                     return r.cfg == &cfg && r.direct && r.state == RequestState::Presenting &&
@@ -3349,8 +3677,9 @@ void FlipQueue::DirectWatchdog(double now) {
 		                     });
 		if (expired) {
 			if (!m_direct_failed) {
-				std::fprintf(stderr, "direct present: the display did not complete a flip 250 ms after its vblank; flips "
-				                     "take the Vulkan path from now on\n");
+				std::fprintf(stderr, "direct present: the display did not complete a flip %.0f ms after its vblank; flips "
+				                     "take the Vulkan path from now on\n",
+				             m_direct->Patience() * 1e3);
 				disable = true;
 			}
 			m_direct_off    = true;
@@ -3366,15 +3695,25 @@ void FlipQueue::DirectWatchdog(double now) {
 			PumpDirectLocked(cfg, now);
 		}
 		// A buffer off the screen whose IdleNotify has not come within 1 s: the display let it go
-		// without saying so, or never will.
+		// without saying so, or never will. (One that is still to be shown is not off the screen: the display can
+		// take longer than that when it is set up anew.)
+		const auto to_come = [&](int index) {
+			return std::any_of(m_requests.begin(), m_requests.end(), [&](const auto& r) {
+				return r.cfg == &cfg && r.direct && r.state == RequestState::Presenting && r.index == index;
+			});
+		};
 		for (int index = 0; index < VIDEO_OUT_BUFFER_NUM_MAX; index++) {
+			// Or it cannot say so any more: work that waits for the buffer (DisplayKeeps) must not wait for that.
 			auto& hold = cfg.holds[index];
-			if (hold.presents == 0 || index == cfg.flip_status.currentBuffer || now - hold.since <= 1.0) {
+			if (hold.presents == 0 ||
+			    (!m_direct_failed && (index == cfg.flip_status.currentBuffer || now - hold.since <= 1.0 || to_come(index)))) {
 				continue;
 			}
-			std::fprintf(stderr, "direct present: buffer %d had no IdleNotify for %.0f ms after it left the screen; "
-			                     "released\n",
-			             index, (now - hold.since) * 1e3);
+			if (!m_direct_failed) {
+				std::fprintf(stderr, "direct present: buffer %d had no IdleNotify for %.0f ms after it left the screen; "
+				                     "released\n",
+				             index, (now - hold.since) * 1e3);
+			}
 			std::erase_if(m_direct_tokens, [&cfg, index](const auto& entry) {
 				return entry.second.cfg == &cfg && entry.second.index == index;
 			});
@@ -3585,7 +3924,7 @@ static const char* DirectIneligibility(Graphics::DirectPresenter& direct, Graphi
 	}
 	*depth = direct.DepthFor(attribute.pixel_format);
 	if (*depth == 0) {
-		return "no X depth for the pixel format";
+		return "the display does not take its pixel format";
 	}
 	if (info.pitch % 128 != 0) {
 		return "pitch not a multiple of 128";
@@ -3631,7 +3970,7 @@ static DirectSlot MakeDirectSlot(Graphics::DirectPresenter& direct, Graphics::Pr
 			slot.height  = info.extent.height;
 			slot.pixmap  = AddDirectPixmap(direct, bo, info, depth);
 			if (slot.pixmap == 0) {
-				why = "the X server refused its pixmap";
+				why = "the display refused it";
 			}
 		} else {
 			why = "its memory could not become a VRAM scan-out buffer";
@@ -3870,7 +4209,7 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		return OK;
 	}();
 	// A refused registration keeps nothing; a slot left over at a free index (none is expected) goes.
-	ReleaseDirectSlots(direct, std::span(result == OK ? stale_slots : direct_slots).first(static_cast<size_t>(buffer_num)));
+	ReleaseDirectSlots(DriverState().GetPresenter(), direct, std::span(result == OK ? stale_slots : direct_slots).first(static_cast<size_t>(buffer_num)));
 
 	return result;
 }
@@ -3944,7 +4283,7 @@ KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index
 	if (direct == nullptr) {
 		return OK;
 	}
-	ReleaseDirectSlots(direct, old_pixmaps);
+	ReleaseDirectSlots(DriverState().GetPresenter(), direct, old_pixmaps);
 	std::array<DirectSlot, VIDEO_OUT_BUFFER_NUM_MAX> unused {};
 	for (int i = 0; i < VIDEO_OUT_BUFFER_NUM_MAX; i++) {
 		if (carved[i].size == 0) {
@@ -3965,7 +4304,7 @@ KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index
 		if (why == nullptr) {
 			pixmap = AddDirectPixmap(*direct, bo, info, depth);
 			if (pixmap == 0) {
-				why = "the X server refused its pixmap";
+				why = "the display refused it";
 			}
 		}
 		std::fprintf(stderr, "direct present: buffer %d (%ux%u) after its attribute change %s%s\n", i, info.extent.width,
@@ -3986,7 +4325,7 @@ KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index
 		slot.width  = info.extent.width;
 		slot.height = info.extent.height;
 	}
-	ReleaseDirectSlots(direct, unused);
+	ReleaseDirectSlots(DriverState().GetPresenter(), direct, unused);
 
 	return OK;
 }
@@ -4027,7 +4366,7 @@ KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
 		}
 	}
 	// The display may still hold these buffers: their holds end at their IdleNotify as usual.
-	ReleaseDirectSlots(DriverState().GetFlipQueue().Direct(), released);
+	ReleaseDirectSlots(DriverState().GetPresenter(), DriverState().GetFlipQueue().Direct(), released);
 
 	return OK;
 }
@@ -4117,9 +4456,21 @@ void VideoOutDriver::DrawFlipAhead() {
 	m_impl->GetFlipQueue().DrawAhead();
 }
 
+bool VideoOutDriver::DisplayMayKeep(int /*handle*/, int index, std::span<const uint32_t> flips) const {
+	return m_impl->GetFlipQueue().DisplayMayKeep(index, flips); // (another port's buffer of that index: DisplayKeeps says no)
+}
+
+bool VideoOutDriver::DisplayKeeps(int handle, int index, std::span<const uint32_t> flips, bool passed) {
+	auto* ctx = m_impl->Get(handle);
+	return ctx != nullptr && m_impl->GetFlipQueue().DisplayKeeps(*ctx, index, flips, passed);
+}
+
 bool VideoOutDriver::EopFlipAhead(uint32_t ctx) {
 	if (NativeUpscaler::FrameGen() != NativeUpscaler::FrameGenMode::Off) {
 		return false; // (nothing queued: the pipeline's worker does not wait for the GPU thread)
+	}
+	if (m_impl->GetFlipQueue().GoesDirect(ctx)) {
+		return false; // (nothing to copy, and no hop to the GPU thread to find that out)
 	}
 	return m_impl->Renderer().GetGpu().SubmitEopFlipAhead(ctx);
 }

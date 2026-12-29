@@ -511,6 +511,31 @@ if(LINUX)
 		add_dependencies(kyty_tests vr_start_tests)
 	endif()
 
+	# Direct presentation: what of the title's buffers the display still reads, against a title, a GPU and a display of the test's own; linked in the same way.
+	add_executable(video_out_direct_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VideoOutDirectTests.cpp"
+	"${KYTY_SOURCE_DIR}/common/liveFlags.cpp")
+	target_include_directories(video_out_direct_tests PRIVATE ${inc_headers})
+	target_compile_options(video_out_direct_tests PRIVATE -fno-pie)
+	target_link_options(video_out_direct_tests PRIVATE -no-pie LINKER:--unresolved-symbols=ignore-all)
+	target_link_libraries(video_out_direct_tests PRIVATE fmt::fmt Vulkan::Headers Threads::Threads)
+	if(BUILD_TESTING)
+		add_test(NAME video_out_direct COMMAND $<TARGET_FILE:video_out_direct_tests>)
+		add_dependencies(kyty_tests video_out_direct_tests)
+	endif()
+
+	# Whose a frame is, with the display and the title's own buffers in it: presenterFrames.cpp, lentFrames.cpp and frameDisplay.cpp, linked in the same way.
+	add_executable(frame_display_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FrameDisplayTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/window/frameDisplay.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/window/lentFrames.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/window/presenterFrames.cpp")
+	target_include_directories(frame_display_tests PRIVATE ${inc_headers})
+	target_compile_options(frame_display_tests PRIVATE -fno-pie)
+	target_link_options(frame_display_tests PRIVATE -no-pie LINKER:--unresolved-symbols=ignore-all)
+	target_link_libraries(frame_display_tests PRIVATE fmt::fmt Vulkan::Headers Threads::Threads)
+	if(BUILD_TESTING)
+		add_test(NAME frame_display COMMAND $<TARGET_FILE:frame_display_tests>)
+		add_dependencies(kyty_tests frame_display_tests)
+	endif()
 	# The frame rate that the performance overlay shows: the real performanceOverlay.cpp, linked in the same way.
 	add_executable(performance_overlay_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PerformanceOverlayTests.cpp")
 	target_include_directories(performance_overlay_tests PRIVATE ${inc_headers} "${KYTY_THIRD_PARTY_DIR}/imgui") # (its headers: the test catches the text itself)

@@ -1279,6 +1279,7 @@ target_include_directories(kyty_emulator PRIVATE ${inc_headers})
 # Direct scan-out flips (graphics/presentation/window/directPresent.cpp): each display buffer becomes a
 # DRI3 pixmap of the X11 window and a flip is one PresentPixmap, as the PS5 display engine shows the
 # buffer itself. Without xcb-dri3 and xcb-present the stub is built and every flip goes through Vulkan.
+# With wayland-client and xcb-shape, a flip under gamescope goes to gamescope itself (gamescopeDirect.cpp).
 # KYTY_DIRECT_PRESENT=1 in the environment still decides at run time.
 if(LINUX)
 	find_package(PkgConfig QUIET)
@@ -1289,6 +1290,16 @@ if(LINUX)
 		target_compile_definitions(kyty_emulator PRIVATE KYTY_DIRECT_PRESENT=1)
 		target_link_libraries(kyty_emulator PkgConfig::KYTY_XCB)
 		message(STATUS "Direct present: built with xcb, xcb-dri3 and xcb-present")
+		pkg_check_modules(KYTY_WAYLAND IMPORTED_TARGET wayland-client xcb-shape)
+		if(KYTY_WAYLAND_FOUND)
+			file(GLOB kyty_gamescope_protocols CONFIGURE_DEPENDS "${KYTY_THIRD_PARTY_DIR}/gamescope-protocols/*.c")
+			add_library(kyty_gamescope_protocols STATIC ${kyty_gamescope_protocols})
+			target_include_directories(kyty_gamescope_protocols SYSTEM PUBLIC "${KYTY_THIRD_PARTY_DIR}/gamescope-protocols")
+			target_link_libraries(kyty_gamescope_protocols PUBLIC PkgConfig::KYTY_WAYLAND)
+			target_compile_definitions(kyty_emulator PRIVATE KYTY_GAMESCOPE_DIRECT=1)
+			target_link_libraries(kyty_emulator kyty_gamescope_protocols)
+			message(STATUS "Direct present: gamescope's own protocol too")
+		endif()
 
 		# What gamescope says on its root window: the real vrr.cpp with xcb's headers, and in place of its library an X server of the test's own.
 		add_executable(video_out_gamescope_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VideoOutGamescopeTests.cpp")

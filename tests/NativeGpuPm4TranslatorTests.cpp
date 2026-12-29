@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+using Libs::Graphics::NativeGpu::DisplayWait;
 using Libs::Graphics::NativeGpu::GpuRef;
 using Libs::Graphics::NativeGpu::LabelOracle;
 using Libs::Graphics::NativeGpu::Pm4Segment;
@@ -8976,6 +8977,185 @@ void TestDirectSession() {
 	SetCpShadowValidation(0);
 }
 
+// Direct presentation: the display reads the title's own buffer. While it does, what follows a WaitUntilSafeForRendering of that buffer is held on the CPU
+// (LabelOracle::HoldForDisplay), the only piece of work that starts at a moment and not at a value: the GPU gets no wait and no barrier for it.
+class DisplayOracle: public TestOracle {
+public:
+	void NoteFlip(uint32_t ctx) override { flips.push_back(ctx); }
+	bool HoldForDisplay(DisplayWait& wait) override {
+		seen.push_back(wait);
+		if (hold) {
+			wait.flips = flips;
+		}
+		return hold;
+	}
+	bool                     hold = true;
+	std::vector<uint32_t>    flips;
+	std::vector<DisplayWait> seen; // as the translator asks
+};
+
+void TestDisplayWait() {
+	using Libs::Graphics::NativeGpu::DirectSpan;
+	using Libs::Graphics::NativeGpu::SetCpShadowValidation;
+	using Libs::Graphics::NativeGpu::CpShadowMode;
+	static uint64_t    labels[16] = {};
+	const uint64_t     label      = reinterpret_cast<uint64_t>(&labels[3]);
+	constexpr uint32_t kDispatch  = 11u;
+	const auto dispatch = [](std::vector<uint32_t>& cb, uint32_t x, bool acb) { Append(cb, IT_DISPATCH_DIRECT, {x, 1u, 1u, 1u}, acb); };
+	// What a piece gives the GPU.
+	const auto piece = [](const Pm4TranslateResult& r, size_t i) {
+		return std::vector<uint32_t>(r.ib.begin() + r.segments[i].begin, r.ib.begin() + r.segments[i].end);
+	};
+	const auto dispatches = [](const std::vector<uint32_t>& ib, uint32_t x) {
+		uint32_t n = 0;
+		for (const auto& p: Decode(ib)) {
+			n += p.op == IT_DISPATCH_DIRECT && p.body[0] == x ? 1u : 0u;
+		}
+		return n;
+	};
+	for (const bool acb: {false, true}) {
+		const auto run = [&](DisplayOracle& o, const std::vector<uint32_t>& cb) {
+			Pm4Translator t;
+			if (acb) {
+				t.SetComputeQueue(true);
+				t.SetComputeRing(true);
+			}
+			t.SetNativeLabels(&o, kTrackerVa);
+			t.SetFenceAddress(kFenceVa);
+			return t.Translate(cb);
+		};
+		// Two flips released before the wait, a title's own interrupt between them, and one after it.
+		std::vector<uint32_t> cb;
+		AppendSonyFlip(cb, acb, 1u, 2, 1u, 0, label, 0x08000004u);
+		cb.insert(cb.end(), {0xc0064900u, acb ? 0x0620062fu : 0x06200504u, 0x02010000u, 0u, 0u, 0u, 0u, 0x5u});
+		AppendSonyFlip(cb, acb, 1u, 3, 1u, 0, label, 0x08000005u);
+		dispatch(cb, kDispatch, acb);
+		AppendSonyWaitUntilSafe(cb, acb, 1u, 3, label, 0x0000000700000042ull);
+		dispatch(cb, kDispatch + 1u, acb);
+		AppendSonyFlip(cb, acb, 1u, 3, 1u, 0, label, 0x08000006u);
+
+		DisplayOracle held, free;
+		free.hold        = false;
+		const auto r     = run(held, cb);
+		const auto plain = run(free, cb);
+		Check(r.ok && r.unknown_ops.empty() && r.segments.size() == 2 && !r.segments[0].held && r.segments[1].held && r.stats.waits_flip == 1 &&
+		          r.stats.waits_display == 1 && r.stats.wait_barriers == 0 && held.asked == 0,
+		      acb ? "an ACB behind a buffer on the screen: the rest is held" : "a DCB behind a buffer on the screen: the rest is held");
+		const auto& d = r.segments[1].display;
+		Check(r.segments[0].display.index == -1 && d.handle == 1 && d.index == 3 && d.before == 0x0000000700000042ull &&
+		          d.flips == std::vector<uint32_t>({0x08000004u, 0x08000005u}),
+		      "with the buffer, and the flips released ahead of the wait");
+		Check(held.flips == std::vector<uint32_t>({0x08000004u, 0x08000005u, 0x08000006u}), "a flip after it is noted after it, a title's interrupt is none");
+		Check(r.segments[1].wait_len == 0 && r.segments[1].barrier_len == 0 && Count(Decode(r.ib), 0x93u) == 0 && Count(Decode(r.ib), 0x3Cu) == 0,
+		      "no wait and no barrier on the GPU");
+		Check(dispatches(piece(r, 0), kDispatch) == 1 && dispatches(piece(r, 0), kDispatch + 1u) == 0 && dispatches(piece(r, 1), kDispatch) == 0 &&
+		          dispatches(piece(r, 1), kDispatch + 1u) == 1,
+		      "what is before the wait goes on, what is behind it does not");
+		Check(PassesBothChecks(r.ib, acb ? NativeIbKind::Compute : NativeIbKind::Gfx), "the IB passes both packet checks");
+		// Kyty's command processor gets the same, and where the GPU reaches the wait is noted in the held piece.
+		const auto tail = [](std::vector<uint32_t> words) {
+			for (size_t i = 0; i + 1u + kWaitFlipPadToken < words.size(); i++) {
+				if (words[i] == 0xc00f1000u && words[i + 1] == kWaitFlipPadMagic) {
+					words[i + 1u + kWaitFlipPadToken] = 0;
+				}
+			}
+			return words;
+		};
+		Check(!r.cpu_tail.empty() && tail(r.cpu_tail) == tail(plain.cpu_tail), "the CPU tail as without the cut");
+		const auto marks = [](const Pm4Segment& s) {
+			return std::count_if(s.points.begin(), s.points.end(), [](const TrackerPoint& p) { return p.kind == TrackerPoint::Kind::FlipMark; });
+		};
+		Check(marks(r.segments[0]) == 0 && marks(r.segments[1]) == 1, "its flip mark behind the cut");
+		// Not on the screen: nothing is cut, and it is as with a backend that knows nothing of displays.
+		Check(plain.ok && plain.segments.size() == 1 && plain.stats.waits_flip == 1 && plain.stats.waits_display == 0 && free.seen.size() == 1,
+		      "a buffer that is off the screen: one piece");
+		{
+			Pm4Translator t;
+			TestOracle    o;
+			if (acb) {
+				t.SetComputeQueue(true);
+				t.SetComputeRing(true);
+			}
+			t.SetNativeLabels(&o, kTrackerVa);
+			t.SetFenceAddress(kFenceVa);
+			Check(t.Translate(cb).ib == plain.ib, "the same words as without a display to ask");
+		}
+	}
+	// No buffer, or a wait of the title's own: nobody is asked.
+	{
+		Pm4Translator t;
+		DisplayOracle o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetFenceAddress(kFenceVa);
+		std::vector<uint32_t> dcb;
+		AppendSonyWaitUntilSafe(dcb, false, 1u, -1, 0, 0x42u);
+		Append(dcb, 0x3Cu, {0x13u, static_cast<uint32_t>(label), static_cast<uint32_t>(label >> 32u), 1u, 0xffffffffu, 4u}, false);
+		dispatch(dcb, kDispatch, false);
+		const auto r = t.Translate(dcb);
+		Check(r.ok && o.seen.empty() && r.stats.waits_display == 0 && r.segments.size() == 2 && r.segments[1].held && r.segments[1].display.index == -1 &&
+		          r.segments[1].barrier_len != 0,
+		      "index -1 and a title's own wait: as before");
+	}
+	// In a COND_EXEC range nothing is cut: its count is one stretch of the IB.
+	{
+		static uint32_t flag = 1;
+		const uint64_t  fa   = reinterpret_cast<uint64_t>(&flag);
+		Pm4Translator   t;
+		DisplayOracle   o;
+		t.SetNativeLabels(&o, kTrackerVa);
+		t.SetFenceAddress(kFenceVa);
+		t.SetCondExec(true);
+		std::vector<uint32_t> range, dcb;
+		AppendSonyWaitUntilSafe(range, false, 1u, 3, label, 0x42u);
+		dispatch(range, kDispatch, false);
+		Append(dcb, 0x22u, {static_cast<uint32_t>(fa), static_cast<uint32_t>(fa >> 32u), 0u, static_cast<uint32_t>(range.size())}, false);
+		dcb.insert(dcb.end(), range.begin(), range.end());
+		const auto r = t.Translate(dcb);
+		Check(o.seen.empty() && r.stats.waits_display == 0 && (!r.ok || r.segments.size() == 1), "in a COND_EXEC range: not cut");
+	}
+	// As written: the packets around the wait run from the title's memory, those behind it in the held piece, and nothing looks at them again when it goes.
+	{
+		std::vector<uint32_t> before, after, stream;
+		dispatch(before, kDispatch, false);
+		dispatch(after, kDispatch + 1u, false);
+		AppendSonyWaitUntilSafe(stream, false, 1u, 3, label, 0x42u);
+		stream.erase(stream.begin(), stream.begin() + 3); // (the begin marker is in the span before it)
+		const std::vector<DirectSpan> spans = {{0u, static_cast<uint32_t>(before.size()), reinterpret_cast<uint64_t>(before.data()), 0u, 0u, 0u, 0u},
+		                                       {static_cast<uint32_t>(stream.size()), static_cast<uint32_t>(after.size()), reinterpret_cast<uint64_t>(after.data()), 0u, 0u, 0u, 0u}};
+		const auto calls = [](const std::vector<uint32_t>& ib, const std::vector<uint32_t>& span) {
+			const auto va = reinterpret_cast<uint64_t>(span.data());
+			uint32_t   n  = 0;
+			for (size_t k = 0; k + 3 < ib.size(); k++) {
+				n += ib[k] == 0xc0023f00u && ib[k + 1] == static_cast<uint32_t>(va) && ib[k + 2] == static_cast<uint32_t>(va >> 32u) ? 1u : 0u;
+			}
+			return n;
+		};
+		for (const bool hold: {true, false}) {
+			Pm4Translator t;
+			DisplayOracle o;
+			o.hold = hold;
+			t.SetNativeLabels(&o, kTrackerVa);
+			t.SetFenceAddress(kFenceVa);
+			t.SetCpShadow(kTestShadowVa, CpShadowMode::Load);
+			t.SetCpShadowWaitOff(true);
+			t.SetDirectSpans(spans, {}, {}, {});
+			const auto r = t.Translate(stream);
+			Check(r.ok && r.stats.passthrough_spans == 2 && r.segments.size() == (hold ? 2u : 1u) && r.stats.waits_display == (hold ? 1u : 0u) &&
+			          r.stats.passthrough_gates == 0,
+			      "as written: both spans called, cut only while the display has the buffer");
+			if (hold) {
+				const auto& s = r.segments[1];
+				Check(s.held && s.display.index == 3 && s.barrier_len == 0 && s.wait_len == 0 && s.span_checks.empty(), "as written: held for the display alone");
+				Check(calls(piece(r, 0), before) == 1 && calls(piece(r, 0), after) == 0 && calls(piece(r, 1), before) == 0 && calls(piece(r, 1), after) == 1,
+				      "as written: the span behind the wait is in the held piece");
+			}
+			SetCpShadowValidation(kTestShadowVa);
+			Check(ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx), "as written: the IB passes the gfx packet check");
+			SetCpShadowValidation(0);
+		}
+	}
+}
+
 int main() {
 	if (std::getenv("S8_TEST_CAPTURE")) {
 		Pm4Translator t; TestOracle o;
@@ -9081,6 +9261,7 @@ void RunAllCases() {
 	TestLabelsCpuTail();
 	TestSonyFlip();
 	TestSonyWaitUntilSafe();
+	TestDisplayWait();
 	TestWaitFlipGroupAndKernelReleases();
 	TestSonyWorkloads();
 	TestLabelWriteCovers();

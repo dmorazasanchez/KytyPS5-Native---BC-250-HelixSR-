@@ -1,8 +1,10 @@
 #include "graphics/presentation/window/directPresent.h"
 
+#include "common/liveFlags.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/presentation/window/gamescopeDirect.h"
 
 #include <SDL3/SDL.h>
 
@@ -19,6 +21,7 @@
 #include <iterator>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <thread>
@@ -123,6 +126,9 @@ struct DirectPresenter::Impl {
 		bool     completed = false;
 		bool     idled     = false;
 	};
+
+	// Set: every call goes there, and nothing below is used.
+	std::unique_ptr<GamescopeDirect> gamescope;
 
 	xcb_connection_t*    conn    = nullptr;
 	xcb_window_t         window  = 0;
@@ -455,6 +461,12 @@ std::unique_ptr<DirectPresenter> DirectPresenter::Create(SDL_Window* window) {
 	}
 	auto impl    = std::make_unique<Impl>();
 	impl->window = xid;
+	if (const char* route = std::getenv("KYTY_DIRECT_PRESENT_ROUTE"); route == nullptr || std::string_view(route) != "x11") {
+		impl->gamescope = GamescopeDirect::Create(xid);
+		if (impl->gamescope != nullptr) {
+			return std::unique_ptr<DirectPresenter>(new DirectPresenter(std::move(impl)));
+		}
+	}
 	// The same $DISPLAY as SDL's own connection, so the same server and the same window.
 	impl->conn = xcb_connect(nullptr, nullptr);
 	if (xcb_connection_has_error(impl->conn) != 0) {
@@ -524,21 +536,35 @@ std::unique_ptr<DirectPresenter> DirectPresenter::Create(SDL_Window* window) {
 }
 
 void DirectPresenter::SetCallbacks(DirectPresentCallbacks callbacks) {
+	if (m_impl->gamescope != nullptr) {
+		m_impl->gamescope->SetCallbacks(std::move(callbacks));
+		return;
+	}
 	std::lock_guard lock(m_impl->callback_mutex);
 	m_impl->callbacks = std::move(callbacks);
 }
 
 bool DirectPresenter::Usable() const {
+	if (m_impl->gamescope != nullptr) {
+		return m_impl->gamescope->Usable();
+	}
 	return !m_impl->disabled.load() && !m_impl->lost.load();
 }
 
 void DirectPresenter::Disable(const char* why) {
+	if (m_impl->gamescope != nullptr) {
+		m_impl->gamescope->Disable(why);
+		return;
+	}
 	if (!m_impl->disabled.exchange(true)) {
 		std::fprintf(stderr, "direct present: off for this session (%s), presenting through Vulkan\n", why);
 	}
 }
 
 uint8_t DirectPresenter::DepthFor(uint64_t video_out_pixel_format) const {
+	if (m_impl->gamescope != nullptr) {
+		return m_impl->gamescope->FormatFor(video_out_pixel_format);
+	}
 	switch (video_out_pixel_format) {
 		case 0x8000000000000000ull: return 24;                          // B8G8R8A8 sRGB: XRGB8888
 		case 0x8000000022000000ull: {
@@ -556,11 +582,17 @@ uint8_t DirectPresenter::DepthFor(uint64_t video_out_pixel_format) const {
 }
 
 bool DirectPresenter::WindowIs(uint32_t width, uint32_t height) const {
+	if (m_impl->gamescope != nullptr) {
+		return m_impl->gamescope->WindowIs(width, height);
+	}
 	return m_impl->win_w.load() == width && m_impl->win_h.load() == height;
 }
 
 uint32_t DirectPresenter::AddBuffer(const DirectSurface& s) {
 	auto& d = *m_impl;
+	if (d.gamescope != nullptr) {
+		return d.gamescope->AddBuffer(s);
+	}
 	if (d.lost.load() || xcb_connection_has_error(d.conn) != 0 || s.dmabuf_fd < 0) {
 		return 0;
 	}
@@ -620,6 +652,10 @@ void DirectPresenter::RemoveBuffer(uint32_t pixmap) {
 	if (pixmap == 0) {
 		return;
 	}
+	if (d.gamescope != nullptr) {
+		d.gamescope->RemoveBuffer(pixmap);
+		return;
+	}
 	std::lock_guard lock(d.mutex);
 	if (d.pixmaps.erase(pixmap) == 0 || xcb_connection_has_error(d.conn) != 0) {
 		return;
@@ -630,8 +666,11 @@ void DirectPresenter::RemoveBuffer(uint32_t pixmap) {
 	xcb_flush(d.conn);
 }
 
-bool DirectPresenter::Present(uint32_t pixmap, uint64_t token, uint64_t target_msc, bool async) {
+bool DirectPresenter::Present(uint32_t pixmap, uint64_t token, uint64_t target_msc, bool async, uint64_t hold_ns, bool varies) {
 	auto& d = *m_impl;
+	if (d.gamescope != nullptr) {
+		return d.gamescope->Present({.buffer = pixmap, .token = token, .hold_ns = hold_ns, .varies = varies, .async = async});
+	}
 	if (d.lost.load()) {
 		return false;
 	}
@@ -657,11 +696,23 @@ bool DirectPresenter::Present(uint32_t pixmap, uint64_t token, uint64_t target_m
 }
 
 uint64_t DirectPresenter::LastMsc() const {
-	return m_impl->last_msc.load();
+	return m_impl->gamescope != nullptr ? m_impl->gamescope->LastMsc() : m_impl->last_msc.load();
 }
 
 uint32_t DirectPresenter::InFlight() const {
-	return m_impl->in_flight.load();
+	return m_impl->gamescope != nullptr ? m_impl->gamescope->InFlight() : m_impl->in_flight.load();
+}
+
+bool DirectPresenter::HoldsFlips() const {
+	return m_impl->gamescope != nullptr;
+}
+
+double DirectPresenter::Patience() const {
+	return m_impl->gamescope != nullptr ? GamescopeDirect::kPatience : 0.25;
+}
+
+GamescopeDirect* DirectPresenter::Gamescope() const {
+	return m_impl->gamescope.get();
 }
 
 #else
@@ -698,8 +749,21 @@ uint32_t DirectPresenter::AddBuffer(const DirectSurface& /*surface*/) {
 
 void DirectPresenter::RemoveBuffer(uint32_t /*pixmap*/) {}
 
-bool DirectPresenter::Present(uint32_t /*pixmap*/, uint64_t /*token*/, uint64_t /*target_msc*/, bool /*async*/) {
+bool DirectPresenter::Present(uint32_t /*pixmap*/, uint64_t /*token*/, uint64_t /*target_msc*/, bool /*async*/, uint64_t /*hold_ns*/,
+                              bool /*varies*/) {
 	return false;
+}
+
+bool DirectPresenter::HoldsFlips() const {
+	return false;
+}
+
+double DirectPresenter::Patience() const {
+	return 0.25;
+}
+
+GamescopeDirect* DirectPresenter::Gamescope() const {
+	return nullptr;
 }
 
 uint64_t DirectPresenter::LastMsc() const {
@@ -711,6 +775,11 @@ uint32_t DirectPresenter::InFlight() const {
 }
 
 #endif
+
+bool DirectPresentLive() {
+	static constinit Common::Live::Int live {"KYTY_DIRECT_PRESENT", 1};
+	return live.Get() != 0;
+}
 
 DirectPresenter::DirectPresenter(std::unique_ptr<Impl> impl): m_impl(std::move(impl)) {}
 

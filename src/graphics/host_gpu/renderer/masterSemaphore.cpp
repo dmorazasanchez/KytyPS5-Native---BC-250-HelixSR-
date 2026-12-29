@@ -6,8 +6,13 @@
 
 namespace Libs::Graphics {
 
-MasterSemaphore::MasterSemaphore(GraphicContext& graphics): m_graphics(graphics) {
+MasterSemaphore::MasterSemaphore(GraphicContext& graphics, bool shared)
+    : m_graphics(graphics), m_shared(shared && graphics.external_semaphore_fd_enabled) {
+	vk::ExportSemaphoreCreateInfo export_info {};
+	export_info.handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueFd;
+
 	vk::SemaphoreTypeCreateInfo type_info {};
+	type_info.pNext         = m_shared ? &export_info : nullptr;
 	type_info.semaphoreType = vk::SemaphoreType::eTimeline;
 	type_info.initialValue  = 0;
 
@@ -20,6 +25,14 @@ MasterSemaphore::MasterSemaphore(GraphicContext& graphics): m_graphics(graphics)
 
 MasterSemaphore::~MasterSemaphore() {
 	m_graphics.device.destroySemaphore(m_semaphore, nullptr);
+}
+
+int MasterSemaphore::Share() const {
+	vk::SemaphoreGetFdInfoKHR info {};
+	info.semaphore  = m_semaphore;
+	info.handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueFd;
+	int fd          = -1;
+	return m_shared && m_graphics.device.getSemaphoreFdKHR(&info, &fd) == vk::Result::eSuccess ? fd : -1;
 }
 
 void MasterSemaphore::Refresh() {

@@ -3,12 +3,15 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/window/frameDisplay.h"
 #include "graphics/presentation/window/frameGenSetting.h"
+#include "graphics/presentation/window/lentFrames.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -30,11 +33,15 @@ FramePool::FramePool(WindowContext& window, CommandScheduler& scheduler)
 FramePool::~FramePool() {
 	m_scheduler.Wait(m_scheduler.CurrentTick() - 1);
 	for (auto& frame: m_frames) {
-		m_window.graphic_ctx.device.destroyImageView(frame->view, nullptr);
-		if (frame->image.image != nullptr) {
-			m_window.graphic_ctx.DeleteImage(frame->image);
-		}
+		frame->FreeImage(m_window.graphic_ctx);
 	}
+}
+
+Presenter::Frame& FramePool::Add() {
+	m_frames.push_back(std::make_unique<Presenter::Frame>());
+	m_frames.back()->screen = m_display;
+	m_free.push_back(m_frames.back().get());
+	return *m_free.back();
 }
 
 void FramePool::Initialize(uint32_t count, vk::Format format) {
@@ -43,9 +50,7 @@ void FramePool::Initialize(uint32_t count, vk::Format format) {
 	m_frames.reserve(count);
 	m_free.reserve(count);
 	for (uint32_t i = 0; i < count; i++) {
-		auto frame = std::make_unique<Presenter::Frame>();
-		m_free.push_back(frame.get());
-		m_frames.push_back(std::move(frame));
+		(void)Add();
 	}
 }
 
@@ -91,18 +96,14 @@ Presenter::Frame* FramePool::Acquire(vk::Extent2D extent, vk::Format format) {
 			chosen = m_free.end();
 		}
 		if (chosen == m_free.end()) {
-			auto frame = std::make_unique<Presenter::Frame>();
-			m_free.push_back(frame.get());
-			m_frames.push_back(std::move(frame));
+			(void)Add();
 			chosen = std::prev(m_free.end());
 		}
 	} else {
 		// A synchronized flip may need more frames than the swapchain has images.
 		// Queue capacity bounds growth; waiting here can prevent its master from recording.
 		if (m_free.empty()) {
-			auto frame = std::make_unique<Presenter::Frame>();
-			m_free.push_back(frame.get());
-			m_frames.push_back(std::move(frame));
+			(void)Add();
 		}
 		chosen = std::ranges::find_if(m_free, [&](const auto* frame) {
 			return frame->image.extent.width == extent.width &&
@@ -149,10 +150,53 @@ size_t FramePool::Images() const {
 }
 
 void FramePool::FreeImage(Presenter::Frame& frame) {
-	m_window.graphic_ctx.device.destroyImageView(frame.view, nullptr);
-	frame.view = nullptr;
-	m_window.graphic_ctx.DeleteImage(frame.image); // (image.image null: the next Configure recreates it)
-	frame.image.extent = vk::Extent3D {};          // (and Acquire takes one that has an image before this one)
+	frame.FreeImage(m_window.graphic_ctx);
+	frame.image.extent = vk::Extent3D {}; // (Acquire takes one that has an image before this one)
+}
+
+void FramePool::SetDisplay(FrameDisplay* display) {
+	Common::LockGuard lock(m_mutex);
+	for (auto& f: m_frames) {
+		if (display == nullptr && f->display != 0) {
+			m_display->Forget(*f);
+		}
+		f->screen = display;
+		if (display == nullptr && std::exchange(f->shown, 0) != 0 && !f->busy) {
+			m_free.push_back(f.get());
+		}
+	}
+	m_display = display;
+}
+
+void FramePool::Given(Presenter::Frame& frame) {
+	Common::LockGuard lock(m_mutex);
+	frame.shown++;
+}
+
+void FramePool::Returned(Presenter::Frame& frame) {
+	m_mutex.Lock();
+	frame.shown--;
+	UnlockAndFree(frame);
+}
+
+void FramePool::UnlockAndFree(Presenter::Frame& frame) {
+	const bool unused = !frame.busy && frame.shown == 0;
+	if (unused && frame.lender == nullptr) {
+		m_free.push_back(&frame);
+	}
+	m_mutex.Unlock();
+	if (unused && frame.lender != nullptr) {
+		frame.lender->Over(frame);
+	}
+}
+
+void FramePool::FreeScanOut() {
+	Common::LockGuard lock(m_mutex);
+	for (auto* f: m_free) {
+		if (f->display != 0 && m_scheduler.IsFree(f->present_tick)) {
+			FreeImage(*f);
+		}
+	}
 }
 
 void FramePool::FrameGenBegan() {
@@ -165,12 +209,29 @@ void FramePool::FrameGenEnded() {
 }
 
 void FramePool::Release(Presenter::Frame* frame) {
-	Common::LockGuard lock(m_mutex);
+	m_mutex.Lock();
 	if (!frame->busy) {
 		EXIT("prepared frame was released twice\n");
 	}
 	frame->busy = false;
-	m_free.push_back(frame);
+	UnlockAndFree(*frame);
+}
+
+void Presenter::Frame::FreeImage(GraphicContext& graphics) {
+	if (image.image == nullptr) {
+		return;
+	}
+	graphics.device.destroyImageView(view, nullptr);
+	view = nullptr;
+	if (scan_out.image == nullptr) {
+		graphics.DeleteImage(image);
+		return;
+	}
+	if (display != 0) {
+		screen->Forget(*this);
+	}
+	FreeScanOutImage(graphics, &scan_out);
+	image.image = nullptr;
 }
 
 void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format) {
@@ -183,9 +244,10 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	// While frame generation is on every frame can be its output (a storage image); real frames keep the
 	// usage too, so the pool does not reallocate between the two.
 	const bool storage    = FrameGen::Enabled() && static_cast<bool>(features & vk::FormatFeatureFlagBits::eStorageImage);
+	const bool as_it_is   = storage && screen != nullptr && screen->Takes(extent, format);
 	const bool compatible = dst.image != nullptr && dst.extent.width == extent.width &&
 	                        dst.extent.height == extent.height && dst.format == format &&
-	                        (!storage || static_cast<bool>(dst.usage & vk::ImageUsageFlagBits::eStorage));
+	                        (!storage || static_cast<bool>(dst.usage & vk::ImageUsageFlagBits::eStorage)) && (display != 0) == as_it_is;
 	if (compatible) {
 		return;
 	}
@@ -199,11 +261,7 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 		     static_cast<int>(format), static_cast<vk::FormatFeatureFlags::MaskType>(features));
 	}
 
-	if (dst.image != nullptr) {
-		graphics.device.destroyImageView(view, nullptr);
-		view = nullptr;
-		graphics.DeleteImage(dst);
-	}
+	FreeImage(graphics);
 
 	vk::ImageCreateInfo create {};
 	create.sType         = vk::StructureType::eImageCreateInfo;
@@ -221,6 +279,9 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	}
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
+	if (as_it_is && screen->Make(*this, extent, format, create.usage)) {
+		return;
+	}
 	if (!graphics.CreateImage(create, dst)) {
 		EXIT("failed to allocate prepared presentation image, extent=%ux%u format=%d\n",
 		     extent.width, extent.height, static_cast<int>(format));

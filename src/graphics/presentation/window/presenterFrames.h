@@ -6,6 +6,7 @@
 #include "graphics/picture/framegen/spareFrames.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/window/displaySource.h"
+#include "graphics/presentation/window/scanOutImage.h"
 
 #include <cstdint>
 #include <memory>
@@ -14,6 +15,8 @@
 namespace Libs::Graphics {
 
 class CommandScheduler;
+class FrameDisplay;
+class LentFrames;
 
 struct Presenter::Frame {
 	VulkanImage   image;
@@ -27,9 +30,17 @@ struct Presenter::Frame {
 	// Changes each time the frame leaves the pool: tells a prepared frame from a later one in the same object.
 	uint64_t      serial       = 0;
 
+	// Direct presentation (frameDisplay.h): while frame generation is on, `image` is one that the display reads as it is.
+	FrameDisplay* screen  = nullptr; // null: there is no such display
+	ScanOutImage  scan_out;          // `image` is this one, else it has an allocation of its own
+	uint32_t      display = 0;       // the display's buffer of it; 0: none
+	uint32_t      shown   = 0;       // flips that the display has not given back (FramePool's lock)
+	LentFrames*   lender  = nullptr; // it is a display buffer of the title's (lentFrames.h) and none of the pool's; `image` and `display` are that one
+
 	[[nodiscard]] bool IsHdr() const { return (source_flags & 4u) != 0; }
 	[[nodiscard]] bool IsLinear() const { return (source_flags & 8u) != 0; }
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
+	void FreeImage(GraphicContext& graphics); // the GPU and the display are done with it; the next Configure makes another
 	void EnsureView(GraphicContext& graphics);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
 	// The frame's pixels from a linear buffer (DisplaySource::Detile).
@@ -54,15 +65,25 @@ public:
 	vk::Format GetFormat();
 
 	Presenter::Frame* Acquire(vk::Extent2D extent, vk::Format format);
-	void              Release(Presenter::Frame* frame);
+	void              Release(Presenter::Frame* frame); // (one that is lent goes back to its lender)
+
+	// Frames can be shown by `display` as they are; null: no more, and it has given back all it had.
+	void SetDisplay(FrameDisplay* display);
+	// The display has the frame, once more, until it is returned. A frame that is released meanwhile goes round again only then. Returned: any thread.
+	void Given(Presenter::Frame& frame);
+	void Returned(Presenter::Frame& frame);
+	// Frame generation is off: those that nobody uses need not be pictures that the display reads (its memory is small).
+	void FreeScanOut();
 
 	// Frame generation has made its generator, or freed it: what the pool has more by then goes back, a frame at a time as they are free.
 	void FrameGenBegan();
 	void FrameGenEnded();
 
 private:
-	size_t Images() const; // frames that have one; m_mutex is held
-	void   FreeImage(Presenter::Frame& frame);
+	size_t            Images() const; // frames that have one; m_mutex is held
+	void              UnlockAndFree(Presenter::Frame& frame); // m_mutex goes, and the frame, if neither the presenter nor the display has it any more
+	void              FreeImage(Presenter::Frame& frame);
+	Presenter::Frame& Add(); // a new free frame, the last of m_free
 
 	// With KYTY_FRAMEPOOL_GROW, the pool grows past a free frame still being presented only up to this many frames;
 	// beyond it Acquire waits for that presentation, as it always does with the setting off.
@@ -77,6 +98,7 @@ private:
 	uint64_t                                       m_acquisitions = 0;
 	uint64_t                                       m_serial       = 0;
 	Picture::FrameGen::SpareFrames                 m_spare;
+	FrameDisplay*                                  m_display = nullptr;
 };
 
 } // namespace Libs::Graphics

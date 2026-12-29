@@ -29,13 +29,26 @@ struct DirectPresentCallbacks {
 	std::function<void()> lost; // connection error; after complete(Lost)+idle for everything in flight
 };
 
+// What a display buffer holds (DirectSurface::depth): the X depth of its pixmap, 24 (XRGB8888) or 30 (XRGB2101010), and
+// for what X has no depth for, but the display reads (GamescopeDirect only), these on top.
+constexpr uint8_t kDirect888      = 24;
+constexpr uint8_t kDirect101010   = 30;
+constexpr uint8_t kDirectRedFirst = 0x80; // red first in memory: XBGR8888, XBGR2101010
+constexpr uint8_t kDirectAlpha    = 0x40; // premultiplied alpha (the HUD)
+
 struct DirectSurface {
 	int      dmabuf_fd; // borrowed; AddBuffer dup()s it (xcb takes ownership of the fd it sends)
 	uint64_t offset;    // DRI3 offset0
 	uint32_t width, height;
 	uint32_t stride; // bytes per row: pitch_in_elements * bytes_per_element (3840 -> 15360)
-	uint8_t  depth;  // 24 (XRGB8888) or 30 (XRGB2101010); bpp 32
+	uint8_t  depth;  // see above; bpp 32
 };
+
+class GamescopeDirect;
+
+// A live switch: KYTY_DIRECT_PRESENT=0 in the live file (common/liveFlags.h) sends every picture through Kyty's own copy for now, to compare the two within
+// one run.
+[[nodiscard]] bool DirectPresentLive();
 
 // The PS5 display engine scans the title's display buffer itself out: a flip queues the buffer for
 // the next vblank and costs no GPU work, and the buffer's label goes to 0 when the display has
@@ -43,6 +56,8 @@ struct DirectSurface {
 // lives in one VRAM BO (GemBacking's carve) in the GPU's own SW_64KB_R_X layout, which is the AMD GFX10
 // 64K_R_X modifier without DCC, so it becomes a DRI3 pixmap of SDL's X11 window once, at registration,
 // and every flip is one PresentPixmap. CompleteNotify is the flip, IdleNotify the release.
+// Under a gamescope that offers what it takes, Xwayland is left out: every call goes to a GamescopeDirect
+// (gamescopeDirect.h) instead. KYTY_DIRECT_PRESENT_ROUTE=x11 keeps to the X server.
 class DirectPresenter final {
 public:
 	// Null when: KYTY_DIRECT_PRESENT is not 1 (NativeGpu::DirectPresentWanted()); the SDL window is not
@@ -63,9 +78,17 @@ public:
 	// Non-blocking, thread-safe. target_msc 0 = next MSC. async = PRESENT_OPTION_ASYNC. False only when
 	// the request could not be sent (connection lost); no callback comes for that token then. A present
 	// sent after Disable() still goes out and completes.
-	bool Present(uint32_t pixmap, uint64_t token, uint64_t target_msc, bool async);
+	// hold_ns, varies: for a display that holds flips itself (HoldsFlips), instead of target_msc.
+	bool Present(uint32_t pixmap, uint64_t token, uint64_t target_msc, bool async, uint64_t hold_ns = 0, bool varies = false);
 	[[nodiscard]] uint64_t LastMsc() const;  // msc of the last CompleteNotify (or NotifyMSC)
 	[[nodiscard]] uint32_t InFlight() const; // presents sent, CompleteNotify not yet seen
+
+	// A flip can be sent as soon as its picture is done: the display keeps the one before it for hold_ns, with VRR too.
+	[[nodiscard]] bool   HoldsFlips() const;
+	// How long after its time a flip may stay unanswered before the display counts as gone, in seconds.
+	[[nodiscard]] double Patience() const;
+	// Null when flips go through the X server. Lives as long as this.
+	[[nodiscard]] GamescopeDirect* Gamescope() const;
 
 private:
 	struct Impl;

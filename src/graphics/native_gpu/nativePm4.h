@@ -369,6 +369,7 @@ struct Pm4TranslateStats {
 	uint32_t waits_dropped     = 0; // WAIT_REG_MEM(_64) on memory, dropped in shadow mode
 	uint32_t waits_flip        = 0; // WaitUntilSafeForRendering's WAIT_REG_MEM_64, left to Kyty's CP (its padding NOP)
 	uint32_t cond_writes       = 0; // COND_WRITE, on the GPU or by the tracker (TrackerPoint::Kind::CondWrite)
+	uint32_t waits_display     = 0; // ... of them, those the rest of the buffer is held at (LabelOracle::HoldForDisplay)
 	uint32_t atomics_cpu       = 0; // native labels: ATOMIC_MEM the tracker performs on the CPU (TrackerPoint::Kind::Atomic)
 	uint32_t atomics_mec       = 0; // ATOMIC_MEM a compute ring runs as written (the title's or a MEM_SEMAPHORE's)
 	uint32_t waits_unmet       = 0; // of those, condition not yet true when the DCB was translated
@@ -807,6 +808,19 @@ struct TrackerPoint {
 	std::vector<uint32_t> prior; // dwords at `addr` when the buffer was translated; empty: write unconditionally
 };
 
+// WaitUntilSafeForRendering while the display reads the title's own buffer (direct presentation). On the PS5 the GPU
+// stops there until the buffer is off the screen. Here the CPU holds what follows, in the GPU's order, until video out says
+// the display has let the buffer go. Never a GPU wait: a flip that takes Kyty's presenter needs this ring to be shown, and
+// that flip may be the one that frees the buffer.
+struct DisplayWait {
+	int      handle = 0;
+	int      index  = -1; // the display buffer (-1: not such a wait)
+	uint64_t before = 0;  // the padding's flip watermark: the first flip request made after the wait was recorded
+	// Interrupt contexts of the EOP flips released ahead of the wait in its own queue, the newest last: of the flips whose
+	// release has not run yet, only these come before the wait on the GPU.
+	std::vector<uint32_t> flips;
+};
+
 // One self-contained piece of a translated buffer, IB dwords [begin, end) of Pm4TranslateResult::ib.
 // Every segment after the first starts held, at a guest wait that no earlier write satisfied: its
 // IB begins with the preamble, a barrier block (our fence) and the guest wait, so the backend can
@@ -817,6 +831,7 @@ struct Pm4Segment {
 	uint32_t                  end         = 0;
 	bool                      held        = false;
 	WaitCond                  wait;
+	DisplayWait               display; // index >= 0: held for the display, not on `wait`'s value
 	uint32_t                  barrier_dw  = 0;
 	uint32_t                  barrier_len = 0;
 	uint32_t                  wait_dw     = 0;
@@ -1193,6 +1208,14 @@ public:
 	}
 	// Decides a wait no earlier write of the same buffer decides.
 	virtual Plan PlanWait(const WaitCond& wait) = 0;
+	// The buffer being translated has come to the release of the EOP flip with interrupt context `ctx`.
+	virtual void NoteFlip(uint32_t ctx) { (void)ctx; }
+	// A WaitUntilSafeForRendering: true when what follows it has to be held until the display lets the buffer go, with the
+	// flips ahead of it in `wait`. False (always, without direct presentation): the wait is left to Kyty's command processor.
+	virtual bool HoldForDisplay(DisplayWait& wait) {
+		(void)wait;
+		return false;
+	}
 };
 
 // Texture LOD statistics (SetLodBankScan): the PS5 T#s that count into GET_LOD_STATS, seen by the

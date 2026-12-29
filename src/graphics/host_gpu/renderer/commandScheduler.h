@@ -16,7 +16,8 @@ namespace Libs::Graphics {
 
 class CommandScheduler {
 public:
-	CommandScheduler(RenderContext& context, GraphicContext& graphics);
+	// `shared`: somebody else waits for its ticks (MasterSemaphore::Share).
+	CommandScheduler(RenderContext& context, GraphicContext& graphics, bool shared = false);
 	~CommandScheduler();
 	KYTY_CLASS_NO_COPY(CommandScheduler);
 

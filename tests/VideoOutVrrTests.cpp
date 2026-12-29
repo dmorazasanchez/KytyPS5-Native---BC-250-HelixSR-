@@ -1,7 +1,10 @@
-// VRR vblank timing (graphics/presentation/vrr.h), driven through a simulated title and display.
+// VRR vblank timing (graphics/presentation/vrr.h) and the flips of direct presentation (window/flipPacer.h, standingLine.h), driven through a simulated title
+// and display.
 #include "graphics/presentation/displayVblank.h"
 #include "graphics/presentation/vblankStamp.h"
 #include "graphics/presentation/vrr.h"
+#include "graphics/presentation/window/flipPacer.h"
+#include "graphics/presentation/window/standingLine.h"
 
 #include <algorithm>
 #include <cmath>
@@ -360,6 +363,12 @@ int ioctl(int fd, unsigned long request, ...) noexcept {
 		r->count_crtcs = 3;
 		return 0;
 	}
+	if (request == DRM_IOCTL_MODE_GETCRTC) { // 3840x2160 at 60 Hz
+		auto* m       = static_cast<drm_mode_crtc*>(argument);
+		m->mode_valid = 1;
+		m->mode.clock = 594000, m->mode.htotal = 4400, m->mode.vtotal = 2250;
+		return 0;
+	}
 	if (request != DRM_IOCTL_CRTC_GET_SEQUENCE) return -1;
 	auto*      s      = static_cast<drm_crtc_get_sequence*>(argument);
 	const bool active = g_card.on && s->crtc_id == g_card.crtc;
@@ -399,7 +408,221 @@ void TestDisplayThatWasOff() {
 	}
 	Check(g_card.masters == 0, "never the card's master");
 }
+
+// The controller as direct presentation reads it: the last vblank itself, not a rate.
+void TestDisplayController() {
+	namespace Dv    = Libs::VideoOut::DisplayVblank;
+	const int  open = g_card.open_now;
+	{
+		Dv::Controller         c;
+		Dv::Controller::Vblank v;
+		Check(c.Shortest() == 0, "nothing is known before the first reading");
+		g_card.vblank += 3, g_card.ns += 35000000;
+		Check(c.Last(&v) && v.count == g_card.vblank && v.ns == static_cast<int64_t>(g_card.ns), "its last vblank");
+		Check(c.Shortest() == 16666666 && c.Longest() > 4000000 && c.Longest() <= 50000000, "its refreshes");
+		g_card.on = false;
+		Check(!c.Last(&v) && g_card.open_now == open + 1, "off for a moment: nothing, and the controller is kept");
+		for (int i = 0; i < 400; i++) (void)c.Last(&v);
+		Check(g_card.open_now == open, "off for long: closed");
+		g_card.on   = true;
+		g_card.crtc = 41;
+		int misses  = 0;
+		while (!c.Last(&v) && misses < 1000) misses++;
+		Check(misses < 320 && v.count == g_card.vblank && c.Shortest() == 16666666, "back on another controller");
+	}
+	Check(g_card.open_now == open && g_card.masters == 0, "leaves nothing open");
+}
 #endif
+
+// The lowest rate of VRR in the display's own words.
+void TestLowestVrrHz() {
+	namespace Dv = Libs::VideoOut::DisplayVblank;
+	std::vector<uint8_t> edid(256, 0);
+	Check(Dv::LowestVrrHz(edid) == 0 && Dv::LowestVrrHz({}) == 0 && Dv::LowestVrrHz({edid.data(), 100}) == 0, "it does not say");
+	const uint8_t range[] = {0, 0, 0, 0xfd, 0, 40, 75};
+	std::copy(std::begin(range), std::end(range), edid.begin() + 72);
+	Check(Dv::LowestVrrHz(edid) == 40, "a monitor's range");
+	edid[76] = 3;
+	Check(Dv::LowestVrrHz(edid) == 295, "one above 255 Hz");
+	// A TV: a video block to pass over, then the HDMI Forum's and AMD's.
+	const uint8_t cta[] = {2, 3, 27, 0, 0x42, 0x90, 0x04, 0x6b, 0xd8, 0x5d, 0xc4, 1, 0x78, 0x80, 1, 2, 48 | 0x40, 60, 0, 0x67, 0x1a, 0, 0, 1, 1, 44, 60};
+	std::copy(std::begin(cta), std::end(cta), edid.begin() + 128);
+	Check(Dv::LowestVrrHz(edid) == 48, "a TV: the higher of the two");
+	edid[128 + 16] = 0;
+	Check(Dv::LowestVrrHz(edid) == 44, "AMD's alone");
+	edid[128 + 2] = 255; // broken: the blocks end nowhere
+	edid[128 + 19] = 0x7f;
+	(void)Dv::LowestVrrHz(edid);
+	Check(Dv::LowestVrrHz({edid.data(), 200}) == 295, "half a block is none");
+}
+
+// Direct presentation on a 48-60 Hz TV behind amdgpu: refreshes follow the flips until six in a row come later than the longest one, and again after eleven
+// that come close together (freesync.c, apply_fixed_refresh); in between they go in steps of the mode.
+struct Tv {
+	static constexpr double kShortest = 1000.0 / 60, kLongest = 1000.0 / 48;
+	double vblank = 0, flip = -1000;
+	bool   follows = false;
+	int    count   = 0;
+	double Flip(double at) { // when the picture appears; milliseconds
+		const double apart = at - flip;
+		flip               = at;
+		const bool close = apart < 20.41, far = apart > 20.83;
+		count = (follows ? far : close) ? count + 1 : (follows ? close : far) ? 0 : count;
+		if (count > (follows ? 5 : 10)) {
+			follows = !follows;
+			count   = 0;
+		}
+		const double longest = follows ? kLongest : kShortest;
+		while (at + 0.9 > vblank + longest) vblank += longest;
+		return vblank = follows ? std::max(at + 0.9, vblank + kShortest) : vblank + kShortest;
+	}
+};
+
+struct Shown {
+	std::vector<double> stays;
+	int                 repeats = 0;
+	bool                follows = false;
+};
+// A title that takes `took(i)` ms for picture i and draws into two buffers. `others`: every so many pictures something else has the display refresh.
+template <class Took>
+Shown Play(Took took, bool repeats, double hold = 1000.0 / 30, int others = 0) {
+	using Libs::Graphics::FlipPacer;
+	const auto               ns = [](double ms) { return static_cast<int64_t>(ms * 1e6); };
+	const auto               ms = [](int64_t t) { return static_cast<double>(t) / 1e6; };
+	const FlipPacer::Display display {ns(Tv::kShortest), ns(Tv::kLongest)};
+	FlipPacer                pacer(repeats);
+	Tv                       tv;
+	Shown                    out;
+	FlipPacer::Plan          plan;
+	double                   ready = 1000, at = 0, before = 0;
+	for (int i = 0; i < 1200; i++) {
+		// The buffer of the picture before the one on the screen is free since `at`; a title needs it 6 ms before it is done.
+		const double free = ready + took(i);
+		ready             = std::max(free, at + 6);
+		pacer.Arrived(ns(ready), ready > free);
+		if (i > 0) {
+			const auto flip = [&](double t) {
+				pacer.Flipped(ns(t));
+				return tv.Flip(t);
+			};
+			if (plan.look != 0 && others != 0 && i % others == 0) {
+				const double refresh = tv.Flip(at + 14.7); // (gamescope's, for the first moment there is)
+				Check(ms(plan.look) > refresh - 0.25, "it can be seen when the pacer looks");
+				plan = pacer.Again(plan, ns(refresh), display);
+				Check(plan.repeat == 0 && plan.look == 0 && ms(plan.next) < refresh + Tv::kLongest - 0.9, "it takes the place of the repeat");
+			} else if (plan.repeat != 0) {
+				Check(plan.repeat > ns(at) && plan.repeat < plan.next && (plan.look == 0 || (plan.look > ns(at) && plan.look < plan.repeat)), "in order");
+				(void)flip(ms(plan.repeat));
+				out.repeats++;
+			}
+			for (int64_t last = plan.last; last != 0 && ms(last) < ready && last < plan.last + (2 * display.shortest); last += display.shortest) {
+				(void)flip(ms(last));
+			}
+			at = flip(std::max(ready + 1.1, ms(plan.next)));
+		} else {
+			at = tv.Flip(ready);
+		}
+		if (i > 200) out.stays.push_back(at - before);
+		before = at;
+		plan   = pacer.Appeared(ns(at), ns(ready), ns(hold), display);
+	}
+	out.follows = tv.follows && (!repeats || pacer.Follows());
+	return out;
+}
+
+double Share(const std::vector<double>& v, double low, double high) {
+	return static_cast<double>(std::count_if(v.begin(), v.end(), [&](double x) { return x >= low && x <= high; })) / static_cast<double>(v.size());
+}
+
+void TestFlipPacer() {
+	using Libs::Graphics::FlipPacer;
+	constexpr int64_t        k60 = 16666667, k48 = 20833333;
+	const FlipPacer::Display tv {k60, k48};
+	Check(FlipPacer::Helps(tv, 2 * k60) && FlipPacer::Helps({16683350, k48}, 33333333), "30 pictures a second on a 48-60 Hz TV need repeats");
+	Check(!FlipPacer::Helps(tv, k60) && !FlipPacer::Helps(tv, 3 * k60), "60 and 20 do not");
+	Check(!FlipPacer::Helps({k60 / 2, k48}, 2 * k60) && !FlipPacer::Helps({k60, 0}, 2 * k60), "nor does a display of 120 Hz, or one without VRR");
+	{
+		FlipPacer pacer; // 60 a second: a flip a picture, the chip holds it until the refresh can end
+		const auto p = pacer.Appeared(1000000000, 990000000, k60, tv);
+		Check(p.repeat == 0 && p.look == 0 && p.last == 0 && p.next < 1000000000 + k60 && p.next > 1000000000 + k60 - 4000000, "one flip a picture");
+		const auto q = pacer.Appeared(1000000000, 990000000, 2 * k60, {k60, 0});
+		Check(q.repeat == 0 && q.next == 1000000000 + (2 * k60) - (k60 / 2), "without VRR: the refresh nearest to its time");
+	}
+	const auto steady = [](double ms) { return [ms](int) { return ms; }; };
+	const auto uneven = [](int i) { return 34.0 + 4.0 * std::fabs(std::remainder(i * 0.377, 2.0)); }; // 34 to 38
+	// As the title holds 30: every picture for two refreshes.
+	const auto even = Play(steady(31), true);
+	Check(even.follows && Share(even.stays, 33.3, 33.4) > 0.99, "30 a second: 33.3 ms each");
+	// Slower than that, where the display goes in steps: 33 and 50 ms in turns. With repeats each picture stays as long as it took.
+	const auto stepped = Play(steady(36), false);
+	Check(!stepped.follows && stepped.repeats == 0 && Share(stepped.stays, 33, 34) + Share(stepped.stays, 49, 51) > 0.99 && Share(stepped.stays, 49, 51) > 0.1, "without repeats: steps");
+	const auto followed = Play(steady(36), true);
+	Check(followed.follows && Share(followed.stays, 35.5, 36.5) > 0.98, "with them: 36 ms each");
+	const auto varied = Play(uneven, true);
+	Check(varied.follows && Share(varied.stays, 33.3, 39) > 0.98, "and none a step late where the pictures differ");
+	// Refreshes that something else asks for cost nothing.
+	const auto disturbed = Play(steady(36), true, 1000.0 / 30, 3);
+	Check(disturbed.follows && Share(disturbed.stays, 35, 37) > 0.98, "a refresh by itself in place of a repeat");
+	// Between the ranges, and far below: as without repeats, not slower.
+	for (const double slow: {45.0, 52.0, 70.0}) {
+		const auto a = Play(steady(slow), true), b = Play(steady(slow), false);
+		double     with = 0, without = 0;
+		for (const double x: a.stays) with += x;
+		for (const double x: b.stays) without += x;
+		Check(with <= without * 1.005, "a slow title is not made slower");
+	}
+}
+
+struct Lined {
+	int    passed = 0; // over
+	double most   = 0; // that one waited, ms
+	double last   = 0; // ... the last one
+};
+
+// Pictures `apart` ms from each other for `seconds`, at a display that shows one 1/60 s at least and has `ahead` of them when the first comes. Each is on the
+// screen `takes` ms after it came at the earliest, and where the display does not follow them, at its next refresh.
+Lined PlayLine(double apart, double ahead, double seconds, bool follows = true, double takes = 1.2) {
+	constexpr double kRefresh = 1000.0 / 60;
+	struct Told {
+		double at, waited;
+	};
+	Libs::Graphics::StandingLine line;
+	std::vector<Told>            told; // the display says so once it shows them
+	Lined                        shown;
+	double                       place = ahead * kRefresh; // when it can show another one
+	for (double now = 0; now < seconds * 1000; now += apart) {
+		for (auto it = told.begin(); it != told.end() && it->at <= now; it = told.erase(it)) {
+			line.Appeared(static_cast<int64_t>(it->waited * 1e6), static_cast<int64_t>(kRefresh * 1e6), follows);
+		}
+		if (line.TooLong()) {
+			shown.passed++;
+			continue;
+		}
+		double at = std::max(now + takes, place);
+		at        = follows ? at : std::ceil(at / kRefresh - 1e-6) * kRefresh;
+		place     = at + kRefresh;
+		shown.last      = at - now;
+		shown.most      = std::max(shown.most, shown.last);
+		told.push_back({at, at - now});
+	}
+	return shown;
+}
+
+void TestStandingLine() {
+	constexpr double k60 = 1000.0 / 60;
+	for (const bool follows: {true, false}) {
+		const int  usual = follows ? 0 : 1; // it waits for the next refresh where the display does not follow
+		const auto two   = PlayLine(k60, 2, 1, follows);
+		Check(two.passed == 2 - usual && two.last < usual * k60 + 2, "two pictures ahead of all others are gone after a second");
+		Check(PlayLine(k60, 2, 600, follows).passed == 2 - usual, "and no others with them");
+		Check(PlayLine(k60, 1, 1, follows).last < usual * k60 + 2 && PlayLine(k60, 1, 600, follows).passed == 1 - usual, "one ahead");
+		Check(PlayLine(k60, 0, 600, follows).passed == 0 && PlayLine(18.4, 0, 600, follows).passed == 0, "without a line none is passed over");
+		Check(PlayLine(18.4, 2, 600, follows).passed <= 1, "a line that goes by itself");
+		const auto more = PlayLine(16.5, 0, 60, follows); // 60.6 a second
+		Check(more.passed >= 34 && more.passed <= 45 && more.most < (1 + 0.3 * usual) * k60, "more pictures than refreshes: those that are too many");
+		Check(PlayLine(k60, 0, 600, follows, 22).passed <= 12, "they wait for something else: rarer each time");
+	}
+}
 
 int main() {
 	TestTitleVblankHz();
@@ -413,7 +636,11 @@ int main() {
 	TestDisplayThatChanges();
 #if defined(__linux__)
 	TestDisplayThatWasOff();
+	TestDisplayController();
 #endif
+	TestLowestVrrHz();
+	TestFlipPacer();
+	TestStandingLine();
 	std::printf("VideoOutVrrTests: ok\n");
 	return 0;
 }

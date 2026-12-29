@@ -6459,8 +6459,10 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	                                          1u | (1u << 4u) | (1u << 5u) | (1u << 7u) | (1u << 8u) | (1u << 9u) | (1u << 14u) | (1u << 15u)};
 	// Cuts the IB at a guest wait nobody known satisfies yet: the rest starts held, with its own
 	// preamble, a barrier block and the guest wait (the backend NOPs one of the two).
-	auto split_at_wait = [&](const WaitCond& w) {
-		if (passthrough) {
+	// `for_time`: only a moment is waited for (DisplayWait), nothing that is written: neither the wait nor the barrier goes
+	// to the GPU, which goes on with what is before the cut, as on the PS5.
+	auto split_at_wait = [&](const WaitCond& w, bool for_time = false) {
+		if (passthrough && !for_time) {
 			body.insert(body.end(), {Pkt3(IT_ACQUIRE_MEM, 7, false), 0u, 0xffffffffu, 0x00ffffffu, 0u, 0u, 0x0000000au,
 			                         (1u << 4u) | (1u << 15u)}); // GLM_WB, GL2_WB
 			gate_inv = true;
@@ -6490,15 +6492,17 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		// (EmitNativeWait), so what it reads, 4 or 8 bytes, has to be resident. Built aside: a form that fails
 		// halfway leaves nothing behind.
 		std::vector<uint32_t> native;
-		const bool            has_native = label_gpu(w.addr, w.wide ? 8u : 4u) && EmitNativeWait(native, w, m_compute_ring);
+		const bool            has_native = !for_time && label_gpu(w.addr, w.wide ? 8u : 4u) && EmitNativeWait(native, w, m_compute_ring);
 		// SetCpShadowWaitOff: the wrap's "off" before the barrier and its "on" after the guard, so neither patch range
 		// (barrier_dw/len, wait_dw/len) holds them: whichever of the two LabelPipeline NOPs, the pair stays.
-		const bool wrap = wait_wrap && (m_fence_va != 0 || has_native);
+		const bool wrap = wait_wrap && ((m_fence_va != 0 && !for_time) || has_native);
 		if (wrap) {
 			wait_off();
 		}
 		s.barrier_dw = static_cast<uint32_t>(body.size());
-		emit_barrier_raw(w.pfp);
+		if (!for_time) {
+			emit_barrier_raw(w.pfp);
+		}
 		s.barrier_len = static_cast<uint32_t>(body.size()) - s.barrier_dw;
 		s.wait_dw     = static_cast<uint32_t>(body.size());
 		if (has_native) {
@@ -7051,6 +7055,26 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		// IT_NOP case puts it in the CPU tail), as for R_WAIT_FLIP_DONE; the wait stays out of the IB.
 		if (!own && wide && WaitFlipPadFollows(dcb, static_cast<size_t>(at) + size)) {
 			stats.waits_flip++;
+			// Direct presentation: the display reads the title's buffer itself, and what follows draws into it. The command
+			// processor's wait comes after the buffer's GPU work, too late for that, so the rest is held here. Not in a
+			// COND_EXEC range, which cannot be cut.
+			if (labels && !cond.active && size >= 9u) {
+				const uint32_t* pad = dcb.data() + at + size + 4u; // the padding's body (WaitFlipPadFollows)
+				if (PacketSizeDw(dcb[at + size + 3u]) >= 6u) {
+					DisplayWait d;
+					d.handle = static_cast<int>(pad[1]);
+					d.index  = static_cast<int>(pad[2]);
+					d.before = static_cast<uint64_t>(pad[3]) | (static_cast<uint64_t>(pad[4]) << 32u);
+					if (d.index >= 0 && m_labels->HoldForDisplay(d)) {
+						const uint64_t label = (static_cast<uint64_t>(bptr[1]) & ~0x7ull) | (static_cast<uint64_t>(bptr[2]) << 32u);
+						split_at_wait(WaitCond {label, 0, ~0ull, 3, true, true}, true);
+						segs.back().display = std::move(d);
+						stats.waits_display++;
+						NoteOnce(121, "WaitUntilSafeForRendering: the rest held until the display lets the buffer go");
+						return std::nullopt;
+					}
+				}
+			}
 			NoteOnce(23, "WaitUntilSafeForRendering's label wait left to Kyty's command processor (CPU tail)");
 			return std::nullopt;
 		}
@@ -7601,6 +7625,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	}
 	// The spans that go before dword `at` of the stream, in order: IB2s with CACHE_POLICY 3 (BYPASS: the CP fetches what
 	// the CPU wrote), VMID 0 (the job's), not chains: the CP comes back to the stream after each.
+	// (Behind a gate the title may still change them: they are looked at again when it opens. Not so behind a wait for time.)
+	const auto gated     = [&] { return segs.back().held && segs.back().display.index < 0; };
 	const auto run_spans = [&](uint32_t at) -> DirectRefusal {
 		while (span_next < spans.size() && spans[span_next].dw == at) {
 			const DirectSpan& sp = spans[span_next++];
@@ -7614,7 +7640,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			if (const DirectRefusal why = keep_span(sp); why != DirectRefusal::None) {
 				return why;
 			}
-			if (segs.back().held && !m_direct_forms.held_spans) {
+			if (gated() && !m_direct_forms.held_spans) {
 				return DirectRefusal::Held;
 			}
 			if (irq_pending) {
@@ -7632,7 +7658,7 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					body.insert(body.end(), kDropGl2.begin(), kDropGl2.end());
 					gate_inv = false;
 				}
-				if (segs.back().held) {
+				if (gated()) {
 					const auto n = static_cast<uint32_t>((to - from) / 4u);
 					segs.back().span_checks.push_back({from, n, SpanHash(reinterpret_cast<const uint32_t*>(from), n)});
 					stats.passthrough_gate_spans++;
@@ -8338,6 +8364,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						irq.kind = TrackerPoint::Kind::Interrupt;
 						irq.ctx  = bptr[6] & 0x0fffffffu;
 						tracker_point(irq);
+						if ((irq.ctx & (1u << 27u)) != 0) {
+							m_labels->NoteFlip(irq.ctx); // a flip's release: what a WaitUntilSafeForRendering behind it waits out
+						}
 						irq_pending = m_irq_at_release;
 						stats.interrupts++;
 						NoteOnce(16u + int_sel, int_sel == 1 ? "RELEASE_MEM INT_SEL 1 (EOP interrupt)"

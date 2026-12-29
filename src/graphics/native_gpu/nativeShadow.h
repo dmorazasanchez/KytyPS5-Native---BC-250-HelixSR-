@@ -66,6 +66,13 @@ void ShadowSetFlipHost(std::function<void(int handle, int index, int flip_mode, 
 // The EOP flip order (VideoOutDriver::EopFlipOrder: how many SetFlip releases have run), which the tracker puts into
 // WaitUntilSafeForRendering's padding before Kyty's command processor runs it, from the tracker thread.
 void ShadowSetEopFlipOrderHost(std::function<uint64_t()> order);
+// Direct presentation, at a WaitUntilSafeForRendering: whether the display still has the buffer, so that the work behind the
+// wait is held (LabelOracle::HoldForDisplay). `flips`: interrupt contexts of the EOP flips released ahead of the wait.
+// `may`: from under the translator's locks, so it takes none; false when `keeps` would say no. `keeps`: the exact answer,
+// from the pipeline's worker, which holds no lock then; `passed`: the GPU is done with everything ahead of the wait. After a
+// yes the host calls ShadowWakeHeld when that may have changed.
+void ShadowSetDisplayHost(std::function<bool(int handle, int index, std::span<const uint32_t> flips)>              may,
+                          std::function<bool(int handle, int index, std::span<const uint32_t> flips, bool passed)> keeps);
 // From the pipeline's worker, once the buffer that ends in the release of the EOP flip with interrupt context `ctx` is
 // on the GPU and before anything else is queued: the host queues that flip's own GPU passes (the copy of its frame),
 // which then run right behind the frame. Returns when they are queued.

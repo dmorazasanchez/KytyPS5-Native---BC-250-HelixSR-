@@ -326,8 +326,10 @@ std::atomic<uint64_t> g_acb_queued_us {0};
 std::atomic<uint64_t> g_acb_ahead {0};
 // By why the piece was first held: 0 cross-ring writer not submitted yet, 1 the write ahead does not
 // satisfy the wait (value or function), 2 the write ahead is a CPU (tracker) write, 3 partial cover,
-// 4 no write ahead and the label not in memory yet, 5 no native form of the wait.
-constexpr int kHoldReasons = 6;
+// 4 no write ahead and the label not in memory yet, 5 no native form of the wait, 6 the display still has the buffer the
+// work draws into (direct presentation).
+constexpr int kHoldReasons  = 7;
+constexpr int kHoldDisplay  = 6;
 std::atomic<uint64_t> g_hold_reason_n[kHoldReasons] {};
 std::atomic<uint64_t> g_hold_reason_us[kHoldReasons] {};
 
@@ -537,7 +539,7 @@ constexpr const char*           kAuditWaitBuckets[7] = {"<0.1 ms", "<1", "<4", "
 // As in the flip stats ("held for ..."), and pieces given to the GPU at the first look.
 constexpr const char* kAuditHoldReasons[kHoldReasons + 1] = {"cross-ring unsubmitted", "write does not satisfy", "CPU writer",
                                                              "partial cover",          "no writer yet",          "no native form",
-                                                             "not held"};
+                                                             "shown by the display",   "not held"};
 
 // A fixed-capacity FIFO, allocated at its first use; when it is full the newest is dropped (and counted).
 template <typename T, size_t N>
@@ -1197,7 +1199,8 @@ void RunAtTopClock() {
 }
 
 // KYTY_NATIVE_GPU_CTL=1: a debugging control socket, /tmp/kyty-ctl.sock (KYTY_NATIVE_GPU_CTL_SOCK
-// overrides it). One command per line, one reply line each:
+// overrides it). =2: the same without "dump", whose log of every draw then costs nothing. One command per line, one reply
+// line each:
 //   dump [N]  dump the next N flips (default 8) into KYTY_NATIVE_GPU_DUMP_DIR, render targets included
 //   record [N]  the buffers of the next N flips (default 30) with the guest memory their scans read, into
 //             KYTY_NATIVE_GPU_DUMP_DIR/buffers.rec (BufferRecorder; read by native_gpu_frame_replay)
@@ -1206,6 +1209,10 @@ void RunAtTopClock() {
 std::atomic<uint32_t>& DemandedDumps() {
 	static std::atomic<uint32_t> n {0};
 	return n;
+}
+bool DumpsOnDemand() {
+	static const bool on = EnvOn("KYTY_NATIVE_GPU_CTL") && !EnvIs("KYTY_NATIVE_GPU_CTL", "2");
+	return on;
 }
 // Of a "dump N" taken by ShadowOnFlip, the flips still to dump. Flips are dumped from the Vulkan path, so
 // DirectPresentWanted is false while this or DemandedDumps is not 0.
@@ -1348,6 +1355,8 @@ void StartControlSocket() {
 				} else if (std::sscanf(line.c_str(), "crumbs %u", &count) == 1) {
 					DemandedCrumbs().store(count);
 					std::snprintf(reply, sizeof(reply), "ok writing the next %u buffers\n", count);
+				} else if (line.rfind("dump", 0) == 0 && !DumpsOnDemand()) {
+					std::snprintf(reply, sizeof(reply), "dumps need KYTY_NATIVE_GPU_CTL=1\n");
 				} else if (line == "dump" || std::sscanf(line.c_str(), "dump %u", &count) == 1) {
 					count = count != 0 ? count : 8u;
 					DemandedDumps().store(count);
@@ -1722,6 +1731,8 @@ struct Host {
 	std::function<void(int, int, int, int64_t)> flip; // ShadowSetFlipHost
 	std::function<uint64_t()>                    eop_flip_order; // ShadowSetEopFlipOrderHost
 	std::function<bool(uint32_t)>                flip_ahead; // ShadowSetFlipAheadHost
+	std::function<bool(int, int, std::span<const uint32_t>)>       display_may_keep; // ShadowSetDisplayHost
+	std::function<bool(int, int, std::span<const uint32_t>, bool)> display_keeps;
 };
 Host& HostCallbacks() {
 	static Host host;
@@ -5422,7 +5433,7 @@ public:
 				             m_stream_wait_s * 1e3, static_cast<unsigned long long>(m_stream_breaks));
 			}
 			static const char* const kReason[kHoldReasons] = {"cross-ring unsubmitted", "write does not satisfy", "CPU writer",
-			                                                  "partial cover", "no writer yet", "no native form"};
+			                                                  "partial cover", "no writer yet", "no native form", "shown by the display"};
 			for (int r = 0; r < kHoldReasons; r++) {
 				const uint64_t n  = g_hold_reason_n[r].exchange(0, std::memory_order_relaxed);
 				const uint64_t us = g_hold_reason_us[r].exchange(0, std::memory_order_relaxed);
@@ -9694,9 +9705,11 @@ private:
 			m_allow_gds_shaders = !m_skip_gds_shaders && g[0] == '1';
 			m_gds_shaders_set   = true;
 		}
-		m_collect_targets = std::getenv("KYTY_NATIVE_GPU_DUMP_FLIPS") != nullptr || EnvOn("KYTY_NATIVE_GPU_CTL");
+		m_collect_targets = std::getenv("KYTY_NATIVE_GPU_DUMP_FLIPS") != nullptr || DumpsOnDemand();
 		if (EnvOn("KYTY_NATIVE_GPU_CTL")) {
 			StartControlSocket();
+		}
+		if (DumpsOnDemand()) {
 			m_translator.SetDrawLog(true);
 			m_acb_translator.SetDrawLog(true);
 			m_draw_log_frames = true;
@@ -11398,6 +11411,49 @@ private:
 	double                  m_last_end   = 0.0;
 };
 
+// The EOP flips each guest queue has released so far, as its buffers are translated, and with them what the translator asks
+// at a WaitUntilSafeForRendering (DisplayWait). For one translating thread.
+class QueueFlips {
+public:
+	void Note(uint32_t queue, uint32_t ctx) {
+		auto& flips = m_flips[queue];
+		if (flips.size() >= kMost) {
+			flips.erase(flips.begin());
+		}
+		flips.push_back(ctx);
+	}
+	// Whether the display may still have the buffer; `wait` then holds the flips ahead. Called under the translator's locks.
+	bool MayHold(uint32_t queue, DisplayWait& wait) const {
+		const auto& may = HostCallbacks().display_may_keep;
+		if (!may || s_off.load(std::memory_order_relaxed)) {
+			return false;
+		}
+		const auto flips = m_flips.find(queue);
+		if (flips == m_flips.end() ? !may(wait.handle, wait.index, {}) : !may(wait.handle, wait.index, flips->second)) {
+			return false;
+		}
+		if (flips != m_flips.end()) {
+			wait.flips = flips->second;
+		}
+		return true;
+	}
+	// The display did not let a buffer go (LabelPipeline::DisplayReady). It may be set up anew, which takes a second or two; when that happens again and again
+	// something is wrong, and nothing is held for the rest of the session. True: from now on.
+	static bool GaveUp(double now) {
+		s_in_a_row = now - std::exchange(s_last, now) < 10.0 ? s_in_a_row + 1 : 1;
+		s_off.store(s_in_a_row >= 3, std::memory_order_relaxed);
+		return s_in_a_row >= 3;
+	}
+	static bool Stopped() { return s_off.load(std::memory_order_relaxed); }
+
+private:
+	static constexpr size_t               kMost = 32; // more than video out queues; a context comes again after 256 flips
+	static inline std::atomic<bool>       s_off {false};
+	static inline int                     s_in_a_row = 0; // the pipeline's worker alone
+	static inline double                  s_last     = -1000.0;
+	std::map<uint32_t, std::vector<uint32_t>> m_flips; // the newest last
+};
+
 // Native labels (KYTY_NATIVE_GPU_LABELS, on in primary mode with the pipeline): the GPU writes the
 // guest's labels and Kyty's command processor no longer reads the guest buffers. A worker translates
 // each buffer as it arrives, while the guest cannot have reused it yet, and puts its segments on its
@@ -11483,6 +11539,8 @@ public:
 		Shadow::Instance().RecordAnswer(!Shadow::GfxSlot(SlotOf(m_translating)), plan); // BufferRecorder
 		return plan;
 	}
+	void NoteFlip(uint32_t ctx) override { m_flips.Note(m_translating, ctx); }
+	bool HoldForDisplay(DisplayWait& wait) override { return m_flips.MayHold(m_translating, wait); }
 	Plan PlanWaitNow(const WaitCond& wait) {
 		// A guest compute queue has a hardware queue of its own (KFD): its wait is what the title wrote,
 		// run by the GPU as on PS5, and holds up nothing but that queue. So does a guest graphics queue
@@ -12370,6 +12428,7 @@ private:
 		ready.done    = std::move(done);
 		ready.made    = m_emits.load(std::memory_order_relaxed);
 		Shadow::Instance().UseAcbTracker(SlotOf(job.queue), job.queue);
+		m_acb_oracle.SetQueue(job.queue);
 		ready.translated = Shadow::Instance().TranslateAcb(std::span<const uint32_t>(job.buffer, job.size_dw), &ready.t);
 		return ready;
 	}
@@ -13381,12 +13440,45 @@ private:
 		return true;
 	}
 
+	// The piece at the front of a queue is behind a WaitUntilSafeForRendering (DisplayWait): it goes to the GPU once the
+	// display has let the buffer go. On the PS5 the display engine then clears the buffer's label, and the GPU goes on.
+	Release DisplayReady(uint32_t queue, const DisplayWait& wait) {
+		const auto& keeps = HostCallbacks().display_keeps;
+		if (QueueFlips::Stopped() || !keeps) {
+			return Release::Observed;
+		}
+		const uint32_t slot = SlotOf(queue);
+		// (Everything ahead of it in its queue is on the ring by now.)
+		auto&      hold   = m_display_holds.try_emplace(queue, DisplayHold {m_slot_seq[slot], 0.0}).first->second;
+		const bool passed = Shadow::Instance().Reached(hold.ahead, slot);
+		if (!keeps(wait.handle, wait.index, wait.flips, passed)) {
+			return Release::Observed;
+		}
+		m_last_hold_reason = kHoldDisplay;
+		if (!passed) {
+			return Release::No;
+		}
+		// The flips ahead are released, so the display is all that is left to wait for: a few refreshes at most. After a
+		// second a picture drawn while it is shown is better than a title that stands still.
+		const double now = NowSecShadow();
+		hold.since       = hold.since != 0.0 ? hold.since : now;
+		if (now - hold.since < 1.0) {
+			return Release::No;
+		}
+		std::fprintf(stderr, "native shadow: queue 0x%x waited 1 s for the display to let buffer %d go and draws into it now%s\n", queue, wait.index,
+		             QueueFlips::GaveUp(now) ? "; nothing is held for the display any more" : "");
+		return Release::Observed;
+	}
+
 	Release Ready(uint32_t queue, const Piece& p) {
 		if (!p.seg.held) {
 			return Release::Plain;
 		}
 		if (!Shadow::Instance().Active()) {
 			return Release::Observed; // nothing runs any more; let the continuations through
+		}
+		if (p.seg.display.index >= 0) {
+			return DisplayReady(queue, p.seg.display);
 		}
 		const WaitCond& wait = p.seg.wait;
 		int             cover = 0;
@@ -13629,6 +13721,7 @@ private:
 						m_audit_hold_reason = m_hold_reason[queue];
 					}
 					m_hold_since.erase(queue);
+					m_display_holds.erase(queue);
 					if (pieces.front().seg.held) {
 						TraceLabel(how == Release::Native ? 'G' : 'M', queue, pieces.front().seg.wait.addr, pieces.front().seg.wait.ref);
 					}
@@ -14289,9 +14382,14 @@ private:
 		bool GpuWritable(uint64_t addr) override { return Shadow::Instance().GpuWritable(addr, m_writable); }
 		bool SampleDword(uint64_t addr, uint32_t* out) override { return Shadow::Instance().SampleDword(addr, out); }
 		Plan PlanWait(const WaitCond& /*wait*/) override { return Plan::Native; }
+		void NoteFlip(uint32_t ctx) override { m_flips.Note(m_queue, ctx); }
+		bool HoldForDisplay(DisplayWait& wait) override { return m_flips.MayHold(m_queue, wait); }
+		void SetQueue(uint32_t queue) { m_queue = queue; } // whose buffer comes next
 
 	private:
 		Shadow::WritableCache m_writable;
+		QueueFlips            m_flips;
+		uint32_t              m_queue = 0;
 	};
 	// Worker side.
 	std::mutex                              m_mutex;
@@ -14329,6 +14427,12 @@ private:
 	}();
 	double                                  m_timeout = 12.0;
 	std::map<uint32_t, std::deque<Piece>>   m_pending; // by queue
+	QueueFlips                              m_flips;   // what the worker translates
+	struct DisplayHold {
+		uint64_t ahead; // its ring's point when it came to the front
+		double   since; // when the ring was past that and only the display was left; 0: not yet
+	};
+	std::map<uint32_t, DisplayHold>         m_display_holds; // of the piece at the front of a queue (DisplayReady)
 	uint32_t                                m_translating = 0;
 	uint64_t                                m_held        = 0;
 	uint32_t                                m_pending_dumps = 0; // NoteStaleHold's queue dumps so far
@@ -14393,6 +14497,12 @@ void ShadowSetEopFlipOrderHost(std::function<uint64_t()> order) {
 
 void ShadowSetFlipAheadHost(std::function<bool(uint32_t)> ahead) {
 	HostCallbacks().flip_ahead = std::move(ahead);
+}
+
+void ShadowSetDisplayHost(std::function<bool(int, int, std::span<const uint32_t>)> may,
+                          std::function<bool(int, int, std::span<const uint32_t>, bool)> keeps) {
+	HostCallbacks().display_may_keep = std::move(may);
+	HostCallbacks().display_keeps    = std::move(keeps);
 }
 
 int ShadowDisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain) {
@@ -15829,7 +15939,7 @@ void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t heig
 	}
 	// KYTY_NATIVE_GPU_CTL=1: "dump N" on the control socket dumps the next N flips, render targets
 	// included (see ControlSocket).
-	static const bool on_demand   = EnvOn("KYTY_NATIVE_GPU_CTL");
+	const bool             on_demand   = DumpsOnDemand();
 	std::atomic<uint32_t>& demand_left = DumpsLeft(); // read by DirectPresentWanted
 	if (on_demand && demand_left == 0) {
 		if (const uint32_t count = DemandedDumps().exchange(0); count != 0) {

@@ -350,6 +350,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, compute_derivatives] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 #if defined(__linux__)
+	const char* direct         = std::getenv("KYTY_DIRECT_PRESENT");
+	const bool  direct_present = direct != nullptr && direct[0] == '1';
 	// Importing the BC-250 native path's buffers (dma-bufs) for zero-copy presentation.
 	if (HasExtension(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
 	    HasExtension(available_extensions, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
@@ -361,15 +363,18 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		// KYTY_PRESENT_DCC_IMPORT=1/2 (swapchain.cpp) too.
 		const char* dcc_compare = std::getenv("KYTY_PRESENT_DCC_COMPARE");
 		const char* dcc_import  = Libs::Graphics::NativeGpu::PresentDccImportSetting();
+		// KYTY_DIRECT_PRESENT=1: the pictures that Kyty makes for the display (scanOutImage.h) are made with one.
 		if (const char* v = Libs::Graphics::NativeGpu::PresentTiledImportSetting();
 		    (v != nullptr && v[0] == '1' && v[1] == '\0') || (dcc_compare != nullptr && dcc_compare[0] >= '1' && dcc_compare[0] <= '9') ||
-		    (dcc_import != nullptr && dcc_import[0] >= '1' && dcc_import[0] <= '3' && dcc_import[1] == '\0')) {
+		    (dcc_import != nullptr && dcc_import[0] >= '1' && dcc_import[0] <= '3' && dcc_import[1] == '\0') ||
+		    direct_present) {
 			graphics.drm_modifier_import_enabled = add(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 		}
 	}
 	// KYTY_FRAMEGEN=mako (picture/framegen/mako/timeline.h): the timeline semaphore shared with mako-fg-host. Not asked for otherwise.
 	// KYTY_FLIP_AHEAD_FENCE (nativeShadow.h): the title's job fence, imported as a semaphore for a flip queued ahead.
-	if ((Picture::Control::Mako::Selected() && graphics.dma_buf_import_enabled) || Libs::Graphics::NativeGpu::FlipAheadFenceOn()) {
+	// KYTY_DIRECT_PRESENT=1: the display waits for the presenter's own pictures by itself (frameDisplay.h).
+	if ((Picture::Control::Mako::Selected() && graphics.dma_buf_import_enabled) || Libs::Graphics::NativeGpu::FlipAheadFenceOn() || direct_present) {
 		graphics.external_semaphore_fd_enabled = add(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 	}
 #endif

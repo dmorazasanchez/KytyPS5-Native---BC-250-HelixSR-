@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 
 // The display's own vblanks. On a PS5 the vblank a title counts and flips at is the display's; here the
 // output's fixed-rate vblank is a timer, and a frame it shows still has to reach the host's display,
@@ -21,6 +23,35 @@ struct Reading {
 // The display's last vblank and its period; false when the host has no display to read them from, or
 // the period is not measured yet.
 [[nodiscard]] bool Read(Reading* out);
+
+// The display controller itself, for one thread at a time: when its last vblank was, to the microsecond. Also where the vblanks follow the pictures (VRR):
+// the last one is then the moment the picture on the screen began. Nanoseconds of the monotonic clock.
+class Controller final {
+public:
+	struct Vblank {
+		uint64_t count = 0;
+		int64_t  ns    = 0;
+	};
+	Controller() = default;
+	~Controller();
+	Controller(const Controller&)            = delete;
+	Controller& operator=(const Controller&) = delete;
+
+	[[nodiscard]] bool    Last(Vblank* out);                    // false: none to read
+	[[nodiscard]] int64_t Shortest() const { return m_period; } // a refresh of the display's mode; 0: not known (before the first Last)
+	[[nodiscard]] int64_t Longest() const { return m_longest; } // the longest one that VRR allows; 0: not known
+
+private:
+	int      m_fd      = -1;
+	uint32_t m_crtc    = 0;
+	int      m_rests   = 0; // readings until the mode is read again
+	int      m_lost    = 0; // readings in a row
+	int64_t  m_period  = 0;
+	int64_t  m_longest = 0;
+};
+
+// The lowest rate a display follows pictures at (VRR), from its EDID; 0: it does not say.
+[[nodiscard]] uint32_t LowestVrrHz(std::span<const uint8_t> edid);
 
 // Two switches, read once. KYTY_VBLANK_FOLLOW=0: the timer is free, 60.00 a second beside a display of 59.94; by default it follows the display's
 // vblanks where the output has a fixed rate, as a console's does. KYTY_VBLANK_LEAD_MS=<ms>: how long before the display's vblank a tick comes, 6 by

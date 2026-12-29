@@ -18,6 +18,7 @@
 #include "graphics/picture/control/fallbackStore.h"
 #include "graphics/picture/control/fallbacks.h"
 #include "graphics/native_gpu/nativeOnly.h"
+#include "graphics/picture/control/optionValues.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/gameMenu.h"
@@ -31,13 +32,18 @@
 #include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/directPresent.h"
 #include "graphics/presentation/window/displaySource.h"
+#include "graphics/presentation/window/frameDisplay.h"
 #include "graphics/presentation/window/frameGenPresenter.h"
 #include "graphics/presentation/window/frameGenSetting.h"
 #include "graphics/presentation/window/handedQueue.h"
+#include "graphics/presentation/window/gamescopeDirect.h"
+#include "graphics/presentation/window/hudPlane.h"
+#include "graphics/presentation/window/lentFrames.h"
 #include "graphics/presentation/postFx.h"
 #include "graphics/presentation/window/postFxPass.h"
 #include "graphics/presentation/window/presenterFrames.h"
 #include "graphics/presentation/window/presentGpuTimes.h"
+#include "graphics/presentation/window/scanOutImage.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
@@ -101,6 +107,11 @@ public:
 	// After RecordPresentCommands with the overlay: the same once more for a headset. True: it wants the tick (Submitted).
 	[[nodiscard]] bool   RecordHeadsetOverlay(CommandBuffer& command, Vr::HeadsetOverlay& headset);
 	void                 PrepareExternalOverlay(CommandScheduler& scheduler);
+	// The overlays by themselves, for a plane of the display (HudPlane), whether there is a swapchain or not. The same
+	// objects draw them as over a frame: what they hold (the menu's place, its font) stays one.
+	[[nodiscard]] bool PrepareOverlays(CommandScheduler& scheduler, vk::Extent2D extent);
+	void               RecordOverlays(vk::CommandBuffer command, vk::ImageView target, vk::Extent2D extent);
+	void               OverlaysSubmitted(uint64_t tick);
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	// `again`: the image already carries a submitted pass (drawn ahead, then its layers changed), which this one
@@ -148,6 +159,7 @@ private:
 	std::unique_ptr<SystemOverlay> m_system_overlay;
 	std::unique_ptr<ExternalOverlay> m_external_overlay;
 	bool                             m_external_draw = false; // in the present that is being recorded
+	bool                             m_system_draw   = false; // ... for RecordOverlays
 	vk::DescriptorSetLayout        m_overlay_descriptors = nullptr;
 	vk::PipelineLayout             m_overlay_layout      = nullptr;
 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
@@ -177,7 +189,7 @@ static void TellRoom(bool room) {
 struct Presenter::Impl {
 	explicit Impl(WindowContext& owner)
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
-	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler),
+	      present_scheduler(renderer, owner.graphic_ctx, NativeGpu::DirectPresentWanted()), frames(owner, present_scheduler),
 	      display(owner.graphic_ctx, renderer.GetCommandScheduler()) {
 		swapchain.Create();
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
@@ -185,6 +197,10 @@ struct Presenter::Impl {
 		direct = DirectPresenter::Create(owner.window);
 		if (direct != nullptr && hdr_ever.load()) {
 			direct->Disable("HDR");
+		}
+		if (direct != nullptr && direct->Gamescope() != nullptr) {
+			hud    = std::make_unique<HudPlane>(owner.graphic_ctx, present_scheduler, *direct->Gamescope());
+			screen = std::make_unique<FrameDisplay>(owner.graphic_ctx, present_scheduler, frames, *direct->Gamescope(), [this] { DirectShown(); });
 		}
 	}
 
@@ -202,12 +218,18 @@ struct Presenter::Impl {
 	// commits once the window has had a non-sRGB colour space, and a DRI3 pixmap carries no HDR metadata.
 	void NoteSwapchain() {
 		g_presentation_hdr.store(swapchain.HdrActive(), std::memory_order_relaxed);
+		// One set of pipelines draws the overlays into the swapchain and into the HUD plane's pictures (red first).
+		hud_format.store(swapchain.Format() == vk::Format::eR8G8B8A8Unorm, std::memory_order_relaxed);
 		if (swapchain.HdrActive() && !hdr_ever.exchange(true) && direct != nullptr) {
 			direct->Disable("HDR");
 		}
 	}
 
 	void Present();
+	// The main picture goes to the display as it is, if it is one that the display reads (FrameDisplay), and the overlays have a plane of their own.
+	// False: Present draws it.
+	[[nodiscard]] bool PresentDirect(const SystemOverlayVisualState& overlay);
+	void               DirectShown() noexcept; // any thread: a picture has appeared that no swapchain image was drawn for, the title's or one of those
 
 	// A swapchain image drawn before its vblank (RenderAhead), and what it shows.
 	struct Ahead {
@@ -253,14 +275,17 @@ struct Presenter::Impl {
 	// Draws the layers (`main` in place of the main one's frame) into the swapchain's current image.
 	uint64_t Draw(Frame* main, bool overlay_wanted, bool again);
 	void     NotePresented(const Frame* main); // (diagnostic, KYTY_PRESENT_SIG)
+	// The screen shows the title's own buffers or frames as they are, no swapchain image.
+	[[nodiscard]] bool ShowsDirect() const { return direct != nullptr && direct_streak.load(std::memory_order_relaxed) != 0; }
 
 	RenderContext&        renderer;
 	WindowContext&        window;
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
-	DisplaySource         display;
+	DisplaySource          display;
 	std::unique_ptr<Frame> display_convert; // the display buffer's own format, where the frame has another
+	LentFrames             lent {window.graphic_ctx, present_scheduler};
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::deque<Ahead>     ahead; // oldest first; every frame in it is shown before those in `wanted`
@@ -268,7 +293,10 @@ struct Presenter::Impl {
 	std::atomic<uint64_t> presented_overlay_revision {0};
 	// Direct flips completed as FLIP since the last Vulkan present.
 	std::atomic<uint32_t> direct_streak {0};
+	bool                  main_direct = false; // the main layer's frame went to the display as it is
 	std::atomic_bool      hdr_ever {false};
+	std::atomic_bool      hud_format {false};
+	std::atomic_bool      framegen_seen {false}; // since it last held nothing (HoldsFrames)
 	FrameGenPresenter     framegen {{.graphics   = window.graphic_ctx,
 	                                 .scheduler  = present_scheduler,
 	                                 .frames     = frames,
@@ -279,6 +307,9 @@ struct Presenter::Impl {
 	                                 .room       = TellRoom}};
 	// Last, so it is destroyed first: its event thread stops before anything else goes.
 	std::unique_ptr<DirectPresenter> direct;
+	// (but for what draws on its second plane, and what gives it frames)
+	std::unique_ptr<HudPlane>     hud;
+	std::unique_ptr<FrameDisplay> screen;
 };
 
 vk::SurfaceFormatKHR Swapchain::SelectFormat() {
@@ -660,6 +691,41 @@ void Swapchain::PrepareExternalOverlay(CommandScheduler& scheduler) {
 		m_external_overlay = std::make_unique<ExternalOverlay>(m_window.graphic_ctx);
 	}
 	m_external_draw = m_external_overlay->Prepare(scheduler);
+}
+
+bool Swapchain::PrepareOverlays(CommandScheduler& scheduler, vk::Extent2D extent) {
+	if (m_system_overlay == nullptr) {
+		m_system_overlay = std::make_unique<SystemOverlay>(m_window.graphic_ctx);
+	}
+	PrepareExternalOverlay(scheduler);
+	m_system_draw = m_system_overlay->PrepareFrame(extent, m_format, std::max(ImageCount(), m_kept_image_count));
+	return m_system_draw || m_external_draw;
+}
+
+void Swapchain::RecordOverlays(vk::CommandBuffer command, vk::ImageView target, vk::Extent2D extent) {
+	if (m_external_draw) {
+		m_external_overlay->Record(command, target, extent, m_format, false);
+	}
+	if (m_external_draw && m_system_draw) {
+		vk::MemoryBarrier2 between {};
+		between.srcStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+		between.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite;
+		between.dstStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+		between.dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+		vk::DependencyInfo dependency {};
+		dependency.memoryBarrierCount = 1;
+		dependency.pMemoryBarriers    = &between;
+		command.pipelineBarrier2(dependency);
+	}
+	if (m_system_draw) {
+		m_system_overlay->Record(command, target);
+	}
+}
+
+void Swapchain::OverlaysSubmitted(uint64_t tick) {
+	if (std::exchange(m_external_draw, false)) {
+		m_external_overlay->Submitted(tick);
+	}
 }
 
 static vk::Rect2D FitAspect(const vk::Extent3D& source, const vk::Extent2D& target) {
@@ -1046,8 +1112,7 @@ static bool PresentTiledImport() {
 
 class TiledImports {
 public:
-	static constexpr uint64_t kModifier = 0x0200000000801b02ull;
-	static constexpr size_t   kMax      = 8;
+	static constexpr size_t kMax = 8;
 
 	// The imported image of the display buffer `info`, or null (not eligible / failed: the caller takes another path).
 	// `fresh`: imported now, still in UNDEFINED layout.
@@ -1139,70 +1204,13 @@ private:
 	}
 
 	bool Import(GraphicContext& ctx, const NativeGpu::NativeDmabufPiece& piece, Entry& e) {
-		const auto& device = ctx.device;
-		// The pitch RADV computes for SW_64KB_R_X at 4 bytes a pixel: 128-pixel blocks (it must match exactly).
-		vk::SubresourceLayout plane {};
-		plane.offset   = piece.bo_offset;
-		plane.rowPitch = static_cast<uint64_t>((e.width + 127u) & ~127u) * 4u;
-		vk::ImageDrmFormatModifierExplicitCreateInfoEXT modifier {};
-		modifier.drmFormatModifier           = kModifier;
-		modifier.drmFormatModifierPlaneCount = 1;
-		modifier.pPlaneLayouts               = &plane;
-		vk::ExternalMemoryImageCreateInfo external {};
-		external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
-		external.pNext       = &modifier;
-		vk::ImageCreateInfo ci {};
-		ci.pNext         = &external;
-		ci.imageType     = vk::ImageType::e2D;
-		ci.format        = e.format;
-		ci.extent        = vk::Extent3D {e.width, e.height, 1};
-		ci.mipLevels     = 1;
-		ci.arrayLayers   = 1;
-		ci.samples       = vk::SampleCountFlagBits::e1;
-		ci.tiling        = vk::ImageTiling::eDrmFormatModifierEXT;
-		ci.usage         = vk::ImageUsageFlagBits::eTransferSrc;
-		ci.sharingMode   = vk::SharingMode::eExclusive;
-		ci.initialLayout = vk::ImageLayout::eUndefined;
-		const auto created = device.createImage(ci);
-		if (created.result != vk::Result::eSuccess) return Fail("vkCreateImage with the modifier", static_cast<int>(created.result));
-		const vk::Image image        = created.value;
-		const auto      requirements = device.getImageMemoryRequirements(image);
-		const auto      properties   = device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, piece.fd);
-		const uint32_t  types        = properties.result == vk::Result::eSuccess
-		                                   ? properties.value.memoryTypeBits & requirements.memoryTypeBits
-		                                   : 0u;
-		if (types == 0 || requirements.size > piece.bo_size) {
-			device.destroyImage(image);
-			return Fail("memory types / size", static_cast<int>(types));
+		ScanOutImage made;
+		ScanOutError error;
+		if (!ImportScanOutImage(ctx, piece.fd, piece.bo_offset, piece.bo_size, {e.width, e.height}, e.format, vk::ImageUsageFlagBits::eTransferSrc, &made, &error)) {
+			return Fail(error.what, error.code);
 		}
-		const int fd = ::dup(piece.fd); // the import takes ownership
-		if (fd < 0) {
-			device.destroyImage(image);
-			return Fail("dup", errno);
-		}
-		vk::MemoryDedicatedAllocateInfo dedicated {};
-		dedicated.image = image;
-		vk::ImportMemoryFdInfoKHR import {};
-		import.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
-		import.fd         = fd;
-		import.pNext      = &dedicated;
-		vk::MemoryAllocateInfo allocate {};
-		allocate.pNext           = &import;
-		allocate.allocationSize  = piece.bo_size;
-		allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
-		const auto allocated     = device.allocateMemory(allocate);
-		if (allocated.result != vk::Result::eSuccess) {
-			::close(fd);
-			device.destroyImage(image);
-			return Fail("vkAllocateMemory (dma-buf import)", static_cast<int>(allocated.result));
-		}
-		if (device.bindImageMemory(image, allocated.value, 0) != vk::Result::eSuccess) {
-			device.freeMemory(allocated.value);
-			device.destroyImage(image);
-			return Fail("vkBindImageMemory", 0);
-		}
-		e.image  = image;
-		e.memory = allocated.value;
+		e.image  = made.image;
+		e.memory = made.memory;
 		return true;
 	}
 
@@ -2054,6 +2062,43 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	return *frame;
 }
 
+bool Presenter::LendsBuffers() const noexcept {
+	static constinit Common::Live::Int live {"KYTY_DIRECT_PRESENT_LEND", 1}; // (=0 in the live file: they are copied, to compare)
+	// At 2x a real frame is off the screen as soon as the next flip's picture is there, as it would be without frame generation. The dynamic cadence keeps
+	// them for longer than the title can wait.
+	return m_impl->screen != nullptr && Picture::Control::IsDouble(NativeUpscaler::FrameGen()) && m_impl->lent.Work() && live.Get() != 0 && DirectPresentLive() &&
+	       !HdrSwapchainEverUsed();
+}
+
+Presenter::Frame* Presenter::LendFrame(const ImageInfo& info, uint64_t video_out_format, uint32_t buffer, uint64_t flip) {
+	const vk::Extent2D extent {info.extent.width, info.extent.height};
+	vk::Format         format = info.pixel_format; // the bits as they are, as PrepareFrame's frames have them
+	switch (format) {
+		case vk::Format::eR8G8B8A8Srgb: format = vk::Format::eR8G8B8A8Unorm; break;
+		case vk::Format::eB8G8R8A8Srgb: format = vk::Format::eB8G8R8A8Unorm; break;
+		case vk::Format::eA2R10G10B10UnormPack32: return nullptr; // (they are turned round for FSR 3)
+		default: break;
+	}
+	if (!m_impl->screen->Takes(extent, format)) {
+		return nullptr;
+	}
+	auto* frame = m_impl->lent.Lend({.buffer = buffer, .flip = flip, .address = info.data.address, .size = info.data.size, .extent = extent, .format = format});
+	if (frame != nullptr) {
+		frame->source_flags = VideoOutSourceFlags(video_out_format);
+		frame->blank        = false;
+		frame->fg_boundary  = 0;
+	}
+	return frame;
+}
+
+void Presenter::SetLentBack(std::function<void(uint64_t flip)> back) {
+	m_impl->lent.SetBack(std::move(back));
+}
+
+void Presenter::ForgetLent(uint32_t buffer) {
+	m_impl->lent.Forget(buffer);
+}
+
 Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
                                                CommandBuffer* producer) {
 	KYTY_PROFILER_FUNCTION();
@@ -2079,6 +2124,10 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 
 bool Presenter::PresentLastFrame() {
 	Common::LockGuard lock(m_impl->present_mutex);
+	// The picture is on the screen as it is and the overlays are on a plane of their own (MaintainDirect): nothing of it is shown again.
+	if (m_impl->main_direct && m_impl->layers[0].frame != nullptr && DrawsOverDirect()) {
+		return true;
+	}
 	// Overlay refreshes only present what is on screen. Flushing here would break dynamic frame
 	// generation's pair chain on nearly every vblank. The upstream window loop no longer exposes
 	// a guest-paused state, so there is no pause-specific flush in this path.
@@ -2155,7 +2204,15 @@ void Presenter::Impl::Present() {
 
 	GameMenuIdleTick(); // (KYTY_FALLBACK_TICK: before the overlay state, which a notice it opens changes)
 	const auto overlay_visual = GetSystemOverlayVisualState();
+	main_direct = PresentDirect(overlay_visual);
+	if (main_direct) {
+		return;
+	}
 	direct_streak.store(0, std::memory_order_relaxed);
+	if (hud != nullptr) {
+		hud->Hide(); // (what it showed is drawn into this frame)
+		direct->Gamescope()->Yield(); // (its last picture is not shown again over this one)
+	}
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.
 	const auto* main_frame = layers[0].frame;
 	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
@@ -2249,6 +2306,9 @@ void Presenter::Impl::Present() {
 			continue;
 		}
 		NotePresented(layers[0].frame);
+		if (hud != nullptr) {
+			direct->Gamescope()->Yield(); // (a direct flip behind it is timed from here)
+		}
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
@@ -2258,6 +2318,20 @@ void Presenter::Impl::Present() {
 	}
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DroppedPresents);
+}
+
+bool Presenter::Impl::PresentDirect(const SystemOverlayVisualState& overlay) {
+	Frame* main = layers[0].frame;
+	if (screen == nullptr || main == nullptr || main->display == 0 || main->blank || main->source_flags != 0 || layers[1].frame != nullptr ||
+	    hdr_ever.load(std::memory_order_relaxed) || !DirectPresentLive() || PostFx::Active() ||
+	    !screen->Takes({main->image.extent.width, main->image.extent.height}, main->image.format)) {
+		return false;
+	}
+	if ((overlay.active || overlay.external || PerformanceOverlayEnabled()) &&
+	    !(hud != nullptr && hud_format.load(std::memory_order_relaxed) && hud->Usable())) {
+		return false;
+	}
+	return screen->Show(*main, main->present_tick, VideoOut::Vrr::InUseOnDisplay());
 }
 
 // A buffer the GPU copies into and the CPU reads (diagnostics). coherent: no invalidation before a read.
@@ -2503,7 +2577,7 @@ void Presenter::Impl::DrawWanted() {
 		const auto visual = GetSystemOverlayVisualState();
 		// An animating overlay is drawn at its vblank; a direct flip, a resize and a colour space change go the
 		// whole way through Present (frame generation is handled above).
-		if (direct != nullptr || visual.active || frame.blank || !swapchain.Exists() || swapchain.ImageCount() == 0 ||
+		if (ShowsDirect() || visual.active || frame.blank || !swapchain.Exists() || swapchain.ImageCount() == 0 ||
 		    swapchain.HdrChanges(frame.IsHdr()) || swapchain.NeedsResize()) {
 			return;
 		}
@@ -2659,9 +2733,10 @@ bool Presenter::FrameGenDynamic() {
 }
 
 void Presenter::Impl::DrawRealAhead(Frame& real) {
+	if (main_direct) return; // (nothing is drawn for it at all)
 	static uint64_t drawn = 0, skipped = 0;
 	const auto      visual = GetSystemOverlayVisualState();
-	bool            ok     = direct == nullptr && !visual.active && !real.blank && swapchain.Exists() && swapchain.ImageCount() != 0 &&
+	bool            ok     = !ShowsDirect() && !visual.active && !real.blank && swapchain.Exists() && swapchain.ImageCount() != 0 &&
 	                         !swapchain.HdrChanges(real.IsHdr()) && !swapchain.NeedsResize();
 	if (ok) {
 		const auto stale = std::find_if(ahead.begin(), ahead.end(), Stale);
@@ -2701,8 +2776,14 @@ DirectPresenter* Presenter::Direct() const noexcept {
 }
 
 void Presenter::OnDirectShown() noexcept {
+	m_impl->DirectShown();
+}
+
+void Presenter::Impl::DirectShown() noexcept {
 	GameMenuIdleTick();
-	m_impl->direct_streak.fetch_add(1, std::memory_order_relaxed);
+	direct_streak.fetch_add(1, std::memory_order_relaxed);
+	window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+	PerformanceOverlayRecordPresent();
 }
 
 static bool KeepSwapchainForDirect() {
@@ -2718,18 +2799,41 @@ void Presenter::MaintainDirect() {
 	// the swapchain go and come back every few frames.
 	constexpr uint32_t kStreak = 30;
 	auto&              impl    = *m_impl;
-	if (impl.direct == nullptr || impl.direct_streak.load(std::memory_order_relaxed) < kStreak ||
-	    KeepSwapchainForDirect() || GetSystemOverlayVisualState().active || GetSystemOverlayVisualState().external ||
-	    PerformanceOverlayEnabled()) {
+	if (impl.screen != nullptr) {
+		impl.screen->Watch(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
+	impl.lent.Tick();
+	if (!impl.ShowsDirect()) {
 		return;
 	}
+	const auto        visual   = GetSystemOverlayVisualState();
+	const bool        overlays = visual.active || visual.external || PerformanceOverlayEnabled();
 	Common::LockGuard lock(impl.present_mutex);
 	// A Vulkan present may have run in between; it resets the streak under this lock.
 	const uint32_t streak = impl.direct_streak.load(std::memory_order_relaxed);
-	if (!impl.swapchain.Exists() || streak < kStreak) {
+	if (streak == 0) {
+		return;
+	}
+	if (!FrameGen::Enabled() && !impl.framegen.HoldsReal()) {
+		impl.frames.FreeScanOut();
+	}
+	if (impl.hud != nullptr) {
+		const HudPlane::Painter painter {
+		    .prepare   = [&impl](vk::Extent2D extent) { return impl.swapchain.PrepareOverlays(impl.present_scheduler, extent); },
+		    .record    = [&impl](vk::CommandBuffer command, vk::ImageView target,
+		                      vk::Extent2D extent) { impl.swapchain.RecordOverlays(command, target, extent); },
+		    .submitted = [&impl](uint64_t tick) { impl.swapchain.OverlaysSubmitted(tick); }};
+		const auto window = [&] {
+			Common::LockGuard window_lock(impl.window.mutex);
+			return vk::Extent2D {impl.window.graphic_ctx.screen_width, impl.window.graphic_ctx.screen_height};
+		}();
+		impl.hud->Tick(window, overlays && DrawsOverDirect(), visual.active, visual.revision, painter);
+	}
+	if (!impl.swapchain.Exists() || streak < kStreak || KeepSwapchainForDirect() || (overlays && !DrawsOverDirect())) {
 		return;
 	}
 	impl.swapchain.Release(impl.present_scheduler);
+	impl.ahead.clear(); // (they are images of that one)
 	std::fprintf(stderr, "direct present: Vulkan swapchain released after %u direct flips\n", streak);
 }
 
@@ -2741,6 +2845,25 @@ void Presenter::SetMainLayer(Frame& frame) {
 		m_impl->frames.Release(main.frame);
 	}
 	main = {&frame, 0, false};
+}
+
+bool Presenter::DrawsOverDirect() const noexcept {
+	return m_impl->hud != nullptr && m_impl->hud_format.load(std::memory_order_relaxed) && m_impl->hud->Usable();
+}
+
+bool Presenter::HoldsFrames() {
+	auto& impl = *m_impl;
+	if (FrameGen::Enabled()) {
+		impl.framegen_seen.store(true, std::memory_order_relaxed);
+		return true;
+	}
+	if (!impl.framegen_seen.load(std::memory_order_relaxed)) {
+		return false;
+	}
+	Common::LockGuard lock(impl.present_mutex);
+	const bool        holds = impl.framegen.HoldsReal();
+	impl.framegen_seen.store(holds, std::memory_order_relaxed);
+	return holds;
 }
 
 bool PresentationHdr() noexcept {
