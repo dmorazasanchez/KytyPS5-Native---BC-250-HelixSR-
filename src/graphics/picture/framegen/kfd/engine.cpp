@@ -1,0 +1,449 @@
+#include "graphics/picture/framegen/kfd/engine.h"
+#include "graphics/native_gpu/nativeKfd.h"
+#include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/picture/gpu/image.h"
+#include "kernel/memory.h"
+#include <FidelityFX/host/ffx_frameinterpolation.h>
+#include <FidelityFX/host/ffx_opticalflow.h>
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <cwchar>
+#include <map>
+#include <vector>
+
+namespace Picture::FrameGen::Kfd {
+namespace {
+using namespace Libs::Graphics::NativeGpu;
+enum class Kind { cbv,srv_texture,uav_texture,srv_buffer,uav_buffer,sampler };
+struct Binding {Kind kind;const wchar_t* name;uint32_t offset,count;};
+struct Program {
+    const char* name;
+    std::span<const uint32_t> binary;
+    std::span<const Binding> bindings;
+    uint32_t bytes,r1,r2,x,y,z;
+};
+#include "graphics/native_gpu/fgPrograms.inc"
+
+constexpr uint32_t Align(uint32_t x,uint32_t a=256){return (x+a-1)&~(a-1);}
+struct Plane {
+    uint64_t va=0;
+    uint32_t w=0,h=0,format=0,bytes=0;
+    bool tiled=false;
+    void Texture(uint32_t* dst) const {
+        auto t=Gpu::LinearTexture(va,w,h,format);
+        if(tiled)t.fields[3]|=27u<<20;
+        std::memcpy(dst,t.fields,32);
+    }
+};
+struct Image {
+    FfxResourceDescription desc{};
+    std::array<Plane,13> levels{};
+};
+void Buffer(uint32_t* p,uint64_t va,uint32_t bytes){
+    p[0]=uint32_t(va);p[1]=uint32_t(va>>32);p[2]=bytes;
+    p[3]=Gpu::kSelectXyzw|(22u<<12)|(1u<<24)|(3u<<28);
+}
+void Sampler(uint32_t* p){p[0]=2|(2<<3)|(2<<6);p[1]=0;p[2]=(1<<20)|(1<<22);p[3]=0;}
+constexpr uint32_t Packet(uint32_t op,uint32_t n){return 0xc0000002u|((n-1)<<16)|(op<<8);}
+struct Allocation {
+    GemBacking* gem=nullptr;
+    uint32_t handle=0;
+    int fd=-1;
+    uint64_t va=0,id=0;
+    uint8_t* cpu=nullptr;
+    uint32_t bytes=0;
+    bool Make(GemBacking* g,uint32_t size){
+        gem=g; bytes=Align(size,65536);
+        if(!g->CreateKfdBuffer(bytes,false,&handle,&fd,&va,&id))return false;
+        auto* p=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        if(p==MAP_FAILED)return false;
+        cpu=static_cast<uint8_t*>(p);return true;
+    }
+    ~Allocation(){
+        if(cpu)munmap(cpu,bytes);
+        if(fd>=0)gem->FreeKfdBuffer(handle,fd,id);
+    }
+};
+constexpr FfxErrorCode Bad=static_cast<FfxErrorCode>(FFX_ERROR_BACKEND_API_ERROR);
+constexpr uint32_t DataStart=256*1024;
+constexpr uint32_t CounterOffset=DataStart-256;
+constexpr uint32_t TableBytes=2048;
+constexpr uint32_t ArenaSize=1024*1024;
+struct Backend {
+    Allocation arena,storage;
+    std::unique_ptr<KfdQueue> queue;
+    std::map<const Program*,uint64_t> programs;
+    std::array<Image,128> images{};
+    uint32_t used=0,code=0,cursor=0,ctx=0;
+    int next=1;
+    bool failed=false;
+    std::vector<uint32_t> ib;
+    FfxInterface Interface();
+    static Backend& Get(FfxInterface* b){return *static_cast<Backend*>(b->scratchBuffer);}
+    FfxResource Resource(int i){
+        FfxResource r{};
+        if(i){r.resource=&images[i];r.description=images[i].desc;r.state=FFX_RESOURCE_STATE_UNORDERED_ACCESS;}
+        return r;
+    }
+    int Add(FfxResourceDescription d){
+        if(next>=int(images.size())||!d.width||!d.height||d.width>8192||d.height>8192)return 0;
+        uint32_t fmt=0,bpp=4;
+        switch(d.format){
+        case FFX_SURFACE_FORMAT_UNKNOWN: if(d.type!=FFX_RESOURCE_TYPE_BUFFER)return 0; bpp=1;break;
+        case FFX_SURFACE_FORMAT_R8_UNORM:fmt=1;bpp=1;break;
+        case FFX_SURFACE_FORMAT_R8_UINT:fmt=5;bpp=1;break;
+        case FFX_SURFACE_FORMAT_R8G8_UNORM:fmt=14;bpp=2;break;
+        case FFX_SURFACE_FORMAT_R32_UINT:fmt=20;break;
+        case FFX_SURFACE_FORMAT_R32_FLOAT:fmt=22;break;
+        case FFX_SURFACE_FORMAT_R16G16_SINT:fmt=28;break;
+        case FFX_SURFACE_FORMAT_R16G16_FLOAT:fmt=29;break;
+        case FFX_SURFACE_FORMAT_R8G8B8A8_UNORM:fmt=56;break;
+        case FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT:fmt=71;bpp=8;break;
+        default:std::fprintf(stderr,"[KFD FG] unsupported format %u\n",unsigned(d.format));return 0;
+        }
+        auto& im=images[next];
+        if(!d.mipCount)d.mipCount=std::bit_width(std::max(d.width,d.height));
+        if(d.mipCount>13)return 0;
+        im.desc=d;
+        for(uint32_t i=0;i<d.mipCount;i++){
+            uint32_t w=std::max(1u,d.width>>i),h=std::max(1u,d.height>>i);
+            const uint32_t bytes=d.type==FFX_RESOURCE_TYPE_BUFFER?Align(w):Align(w*bpp)*h;
+            if(used+bytes>512u*1024*1024)return 0;
+            im.levels[i]={used,w,h,fmt,bytes};
+            used+=bytes;
+        }
+        return next++;
+    }
+    bool Start(){
+#ifdef KYTY_FG_RECORD_TEST
+        arena.bytes=ArenaSize;arena.va=0x600000400000ull;storage.va=0x600000600000ull;
+        arena.cpu=static_cast<uint8_t*>(mmap(nullptr,ArenaSize,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+        for(auto& image:images)for(auto& p:image.levels)if(p.bytes)p.va=image.desc.type==FFX_RESOURCE_TYPE_BUFFER?arena.va+CounterOffset:storage.va+p.va;
+        return arena.cpu!=MAP_FAILED;
+#else
+        auto* gem=Libs::LibKernel::Memory::GetGemBacking();
+        if(!gem||gem->KfdFd()<0||!arena.Make(gem,ArenaSize)||!storage.Make(gem,used))return false;
+        if((arena.va>>32)!=((arena.va+ArenaSize-1)>>32)||arena.va>>47)return false;
+        std::memset(storage.cpu,0,storage.bytes);
+        for(auto& image:images)for(auto& p:image.levels)if(p.bytes)p.va=image.desc.type==FFX_RESOURCE_TYPE_BUFFER?arena.va+CounterOffset:storage.va+p.va;
+        std::memset(arena.cpu,0,arena.bytes);
+        queue.reset(KfdQueue::Create(gem->KfdFd(),gem->KfdGpuId(),gem->DrmFd(),0x6e0300000000ull,0,KfdQueue::kRingBytes,ShadowFlushKfdMappings));
+        return bool(queue);
+#endif
+    }
+    uint32_t* Reserve(uint32_t bytes){
+        auto at=cursor;
+        if(bytes> ArenaSize-cursor){failed=true;return nullptr;}
+        cursor+=Align(bytes,64);
+        return reinterpret_cast<uint32_t*>(arena.cpu+at);
+    }
+    uint64_t Address(const void* p)const{return arena.va+(static_cast<const uint8_t*>(p)-arena.cpu);}
+    void Barrier(){
+        ib.insert(ib.end(),{Packet(0x46,1),0x407,Packet(0x58,7),0,0xffffffff,0xffffff,0,0,10,0xc3b1});
+    }
+    bool Dispatch(const Program& p,uint32_t* table,uint32_t x,uint32_t y,uint32_t z){
+        if(!x||!y||!z||x>65535||y>65535||z>65535)return false;
+        unsigned slot=0;
+        for(auto& binding:p.bindings){
+            if(binding.kind==Kind::cbv){
+                auto* v=table+binding.offset/4;
+                auto base=(uint64_t(v[1])<<32)|v[0];
+                if(v[2]>256||slot>=2)return false;
+                if(base<arena.va+DataStart||base+v[2]>arena.va+cursor){std::fprintf(stderr,"error %s cb %llx +%u\n",p.name,(long long)base,v[2]);return false;}
+                std::memcpy(table+384+64*slot++,arena.cpu+(base-arena.va),v[2]);
+            }
+        }
+        auto& addr=programs[&p];
+        if(!addr){
+            if(code+p.binary.size_bytes()+256>CounterOffset)return false;
+            auto* dst=reinterpret_cast<uint32_t*>(arena.cpu+code);
+            std::memcpy(dst,p.binary.data(),p.binary.size_bytes());
+
+            addr=(arena.va+code)>>8;
+            code+=Align(uint32_t(p.binary.size_bytes())+128);
+        }
+        auto set=[&](uint32_t reg,std::initializer_list<uint32_t> data){
+            ib.insert(ib.end(),{Packet(0x76,uint32_t(data.size())+1),reg});ib.insert(ib.end(),data);
+        };
+        set(0x20c,{uint32_t(addr),uint32_t(addr>>32)});
+        set(0x212,{p.r1,p.r2});set(0x228,{0});
+        set(0x204,{0,0,0,p.x,p.y,p.z});
+        set(0x240,{uint32_t(Address(table)),uint32_t(Address(table)>>32),uint32_t(arena.va+CounterOffset),0});
+        ib.insert(ib.end(),{Packet(0x15,4),x,y,z,0x45});
+        Barrier();
+#ifdef KYTY_FG_KFD_BENCH
+        if(std::getenv("KYTY_FG_STEP")){
+            std::fprintf(stderr,"[step] %s table=%llx code=%llx %u %u %u\n",p.name,(long long)Address(table),(long long)(addr<<8),x,y,z);
+            if(!Submit())return false;
+            ib.clear();
+        }
+#endif
+        return true;
+    }
+    bool Scale(const Plane& src,const Plane& dst){
+        auto* t=Reserve(TableBytes);if(!t||!src.va||!dst.va)return false;
+        Sampler(t);src.Texture(t+8);dst.Texture(t+24);
+        return Dispatch(scale,t,(dst.w+7)/8,(dst.h+7)/8,1);
+    }
+    bool Clear(const Plane& dst,float value){
+        auto* t=Reserve(TableBytes);if(!t||!dst.bytes)return false;
+        Buffer(t,dst.va,dst.bytes);Buffer(t+4,Address(t+8),16);t[8]=dst.bytes/4;t[9]=std::bit_cast<uint32_t>(value);
+        return Dispatch(clear,t,(t[8]+63)/64,1,1);
+    }
+    bool Record(const FfxGpuJobDescription& j){
+        switch(j.jobType){
+        case FFX_GPU_JOB_CLEAR_FLOAT:return Clear(images[j.clearJobDescriptor.target.internalIndex].levels[0],j.clearJobDescriptor.color[0]);
+        case FFX_GPU_JOB_COPY:return Scale(images[j.copyJobDescriptor.src.internalIndex].levels[0],images[j.copyJobDescriptor.dst.internalIndex].levels[0]);
+        case FFX_GPU_JOB_BARRIER: return true;
+        case FFX_GPU_JOB_COMPUTE:break;
+        default:return false;
+        }
+        auto& job=j.computeJobDescriptor;
+        auto* p=static_cast<const Program*>(job.pipeline.pipeline);
+        if(!p)return false;
+        auto* t=Reserve(TableBytes);if(!t)return false;
+        std::memset(t,0,TableBytes);
+        uint32_t c=0,s=0,u=0,sb=0,ub=0;
+        for(auto& b:p->bindings){
+            auto* ptr=t+b.offset/4;
+            int index=0;uint32_t mip=0;
+            switch(b.kind){
+            case Kind::sampler:Sampler(ptr);continue;
+            case Kind::cbv:{
+                auto& cb=job.cbs[c++];if(!cb.data||!cb.num32BitEntries)return false;
+                Buffer(ptr,Address(cb.data),cb.num32BitEntries*4);continue;
+            }
+            case Kind::srv_texture:index=job.srvTextures[s++].resource.internalIndex;break;
+            case Kind::uav_texture:index=job.uavTextures[u].resource.internalIndex;mip=job.uavTextures[u++].mip;break;
+            case Kind::srv_buffer:index=job.srvBuffers[sb++].resource.internalIndex;break;
+            case Kind::uav_buffer:index=job.uavBuffers[ub++].resource.internalIndex;break;
+            }
+            if(index<=0||index>=next){std::fprintf(stderr,"[KFD FG] %s missing %ls\n",p->name,b.name);return false;}
+            auto& im=images[index];
+            if(im.desc.type==FFX_RESOURCE_TYPE_BUFFER){Buffer(ptr,im.levels[0].va,im.desc.width);continue;}
+            for(uint32_t l=0;l<b.count;l++){
+                if(mip+l<im.desc.mipCount)im.levels[mip+l].Texture(ptr+l*16);
+            }
+        }
+        return Dispatch(*p,t,job.dimensions[0],job.dimensions[1],job.dimensions[2]);
+    }
+    bool Submit(){
+        if(failed)return false;
+        if(ib.empty())return true;
+        while(ib.size()%8)ib.push_back(0xffff1000);
+        auto* data=Reserve(uint32_t(ib.size()*4));if(!data)return false;
+        std::memcpy(data,ib.data(),ib.size()*4);
+#ifdef KYTY_FG_RECORD_TEST
+        std::fprintf(stderr,"[record] %zu programs, %zu words, arena %u bytes\n",programs.size(),ib.size(),cursor);
+        return true;
+#else
+        uint64_t seq=0;
+        if(!queue->Submit(Address(data),uint32_t(ib.size()),0.5,&seq))return false;
+        if(queue->Wait(seq,1.0))return true;
+        char status[256]{};
+        queue->Describe(status,sizeof(status));
+        std::fprintf(stderr,"[KFD FG] timed out: %s\n",status);
+        queue->Stop();
+        failed=true;
+        return false;
+#endif
+    }
+};
+FfxInterface Backend::Interface(){
+    FfxInterface b{};
+    b.device=this;b.scratchBuffer=this;b.scratchBufferSize=sizeof(*this);
+    b.fpGetSDKVersion=[](FfxInterface*)->FfxVersionNumber{return FFX_SDK_MAKE_VERSION(1,1,4);};
+    b.fpCreateBackendContext=[](FfxInterface* i,FfxEffect,FfxEffectBindlessConfig*,uint32_t* id)->FfxErrorCode{*id=++Get(i).ctx;return FFX_OK;};
+    b.fpGetDeviceCapabilities=[](FfxInterface*,FfxDeviceCapabilities* caps)->FfxErrorCode{
+        *caps={};caps->waveLaneCountMin=caps->waveLaneCountMax=64;caps->maximumSupportedShaderModel=FFX_SHADER_MODEL_6_6;return FFX_OK;};
+    b.fpDestroyBackendContext=[](FfxInterface*,uint32_t)->FfxErrorCode{return FFX_OK;};
+    b.fpCreateResource=[](FfxInterface* i,const FfxCreateResourceDescription* d,uint32_t,FfxResourceInternal* out)->FfxErrorCode{
+        // All initialized textures used by these two effects are zero-filled.
+        auto& init=d->initData;
+        if(init.type==FFX_RESOURCE_INIT_DATA_TYPE_BUFFER){
+            auto* p=static_cast<uint8_t*>(init.buffer);
+            if(std::any_of(p,p+init.size,[](uint8_t v){return v!=0;}))return Bad;
+        }else if(init.type==FFX_RESOURCE_INIT_DATA_TYPE_VALUE && init.value)return Bad;
+        out->internalIndex=Get(i).Add(d->resourceDescription);
+        return out->internalIndex?0:Bad;};
+    b.fpDestroyResource=[](FfxInterface*,FfxResourceInternal,uint32_t)->FfxErrorCode{return FFX_OK;};
+    b.fpGetResource=[](FfxInterface* i,FfxResourceInternal r){return Get(i).Resource(r.internalIndex);};
+    b.fpGetResourceDescription=[](FfxInterface* i,FfxResourceInternal r){return Get(i).images[r.internalIndex].desc;};
+    b.fpRegisterResource=[](FfxInterface* i,const FfxResource* r,uint32_t,FfxResourceInternal* out)->FfxErrorCode{
+        out->internalIndex=0;
+        if(!r||!r->resource)return FFX_OK;
+        auto& be=Get(i);
+        for(int n=1;n<be.next;n++)if(&be.images[n]==r->resource){out->internalIndex=n;return FFX_OK;}
+        be.failed=true;return Bad;};
+    b.fpUnregisterResources=[](FfxInterface*,FfxCommandList,uint32_t)->FfxErrorCode{return FFX_OK;};
+    b.fpStageConstantBufferDataFunc=[](FfxInterface* i,void* data,uint32_t size,FfxConstantBuffer* cb)->FfxErrorCode{
+        cb->data=Get(i).Reserve(size);if(!cb->data)return Bad;
+        std::memcpy(cb->data,data,size);cb->num32BitEntries=size/4;return FFX_OK;};
+    b.fpCreatePipeline=[](FfxInterface*,FfxEffect effect,FfxPass pass,uint32_t opts,const FfxPipelineDescription*,uint32_t,FfxPipelineState* out)->FfxErrorCode{
+        const Program* p=nullptr;
+        if(effect==FFX_EFFECT_OPTICALFLOW&&pass<std::size(of))p=of[pass];
+        if(effect==FFX_EFFECT_FRAMEINTERPOLATION&&pass<std::size(fi1)&&(opts&3)==1)p=(opts&4?fi5:fi1)[pass];
+        if(!p)return Bad;
+        *out={};out->pipeline=const_cast<Program*>(p);
+        for(auto& d:p->bindings){
+            FfxResourceBinding* binding=nullptr;
+            switch(d.kind){
+            case Kind::sampler:continue;
+            case Kind::cbv:binding=&out->constantBufferBindings[out->constCount++];break;
+            case Kind::srv_texture:binding=&out->srvTextureBindings[out->srvTextureCount++];break;
+            case Kind::uav_texture:binding=&out->uavTextureBindings[out->uavTextureCount++];break;
+            case Kind::srv_buffer:binding=&out->srvBufferBindings[out->srvBufferCount++];break;
+            case Kind::uav_buffer:binding=&out->uavBufferBindings[out->uavBufferCount++];break;
+            }
+            std::wcsncpy(binding->name,d.name,FFX_RESOURCE_NAME_SIZE-1);
+        }
+        return FFX_OK;};
+    b.fpDestroyPipeline=[](FfxInterface*,FfxPipelineState*,uint32_t)->FfxErrorCode{return FFX_OK;};
+    b.fpScheduleGpuJob=[](FfxInterface* i,const FfxGpuJobDescription* job)->FfxErrorCode{
+        auto& be=Get(i);if(!be.failed&&!be.Record(*job))be.failed=true;return be.failed?Bad:0;};
+    b.fpExecuteGpuJobs=[](FfxInterface* i,FfxCommandList,uint32_t)->FfxErrorCode{return Get(i).failed?Bad:0;};
+    return b;
+}
+} // namespace
+#define KYTY_FFX(call) do {auto rc=(call);if(rc!=FFX_OK){std::fprintf(stderr,"[KFD FG] %s failed (%x)\n",#call,unsigned(rc));return false;}}while(false)
+struct Engine::State {
+    Backend be;
+    FfxInterface backend=be.Interface();
+    FfxOpticalflowContext optical_flow{};
+    FfxFrameInterpolationContext interpolation{};
+    FfxResourceInternal flow_vectors{},scene_change{},dilated_depth{},dilated_motion{},previous_depth{};
+    uint32_t shared=0;
+    bool has_shared=false,has_flow=false,has_interpolation=false;
+    int real=0,scene=0,small=0,result=0,depthId=0,motionId=0;
+    std::array<float,3> local{};
+    uint64_t id=0;
+    uint32_t w=0,h=0,gw=0,gh=0;
+    ~State(){
+        if(has_interpolation)ffxFrameInterpolationContextDestroy(&interpolation);
+        if(has_flow)ffxOpticalflowContextDestroy(&optical_flow);
+        if(has_shared)backend.fpDestroyBackendContext(&backend,shared);
+    }
+    bool Start(uint32_t flags){
+        FfxOpticalflowContextDescription flow{};
+        flow.backendInterface=backend;flow.resolution={w/2,h/2};
+        KYTY_FFX(ffxOpticalflowContextCreate(&optical_flow,&flow));has_flow=true;
+        FfxFrameInterpolationContextDescription d{};
+        d.flags=((flags&1)?FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED:0)|((flags&2)?FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INFINITE:0);
+        d.maxRenderSize={gw,gh};d.displaySize={w,h};
+        d.previousInterpolationSourceFormat=d.backBufferFormat=FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
+        d.backendInterface=backend;
+        KYTY_FFX(ffxFrameInterpolationContextCreate(&interpolation,&d));has_interpolation=true;
+	auto& b = backend;
+	KYTY_FFX(b.fpCreateBackendContext(&b, FFX_EFFECT_SHAREDRESOURCES, nullptr, &shared));
+	has_shared = true;
+	FfxOpticalflowSharedResourceDescriptions flow_resources {};
+	KYTY_FFX(ffxOpticalflowGetSharedResourceDescriptions(&optical_flow, &flow_resources));
+	KYTY_FFX(b.fpCreateResource(&b, &flow_resources.opticalFlowVector, shared, &flow_vectors));
+	KYTY_FFX(b.fpCreateResource(&b, &flow_resources.opticalFlowSCD, shared, &scene_change));
+	FfxFrameInterpolationSharedResourceDescriptions resources {};
+	KYTY_FFX(ffxFrameInterpolationGetSharedResourceDescriptions(&interpolation, &resources));
+	KYTY_FFX(b.fpCreateResource(&b, &resources.dilatedDepth, shared, &dilated_depth));
+	KYTY_FFX(b.fpCreateResource(&b, &resources.dilatedMotionVectors, shared, &dilated_motion));
+	KYTY_FFX(b.fpCreateResource(&b, &resources.reconstructedPrevNearestDepth, shared, &previous_depth));
+        auto color=[&](uint32_t x,uint32_t y){return be.Add({FFX_RESOURCE_TYPE_TEXTURE2D,FFX_SURFACE_FORMAT_R8G8B8A8_UNORM,x,y,1,1});};
+        real=color(w,h);scene=color(w,h);small=color(w/2,h/2);result=color(w,h);
+        depthId=be.next++;motionId=be.next++;
+        if(!real||!scene||!small||!result||!be.Start())return false;
+        std::fprintf(stderr,"[KFD FG] native FSR 3.1.4 ready %ux%u, flow %ux%u, %.1f MiB\n",w,h,w/2,h/2,double(be.used)/1048576);
+        return true;
+    }
+    bool Record(const GuideFrame& f,bool reset,bool linear){
+        auto& b=backend;
+        auto command=static_cast<FfxCommandList>(&be);
+	FfxFrameInterpolationPrepareDescription prepare {};
+	prepare.commandList             = command;
+	prepare.renderSize              = {f.depth.width, f.depth.height};
+	prepare.jitterOffset            = {f.jitter[0], f.jitter[1]};
+	prepare.motionVectorScale       = {f.mv_scale[0], f.mv_scale[1]}; // the game's own, as its upscaler takes them
+	prepare.frameTimeDelta          = f.frame_ms;
+	prepare.cameraNear              = f.near_plane;
+	prepare.cameraFar               = f.far_plane;
+	prepare.viewSpaceToMetersFactor = 1.0f;
+	prepare.cameraFovAngleVertical  = f.fov_y;
+	prepare.depth                   = be.Resource(depthId);
+	prepare.motionVectors           = be.Resource(motionId);
+	prepare.frameID                 = id;
+	prepare.dilatedDepth            = b.fpGetResource(&b, dilated_depth);
+	prepare.dilatedMotionVectors    = b.fpGetResource(&b, dilated_motion);
+	prepare.reconstructedPrevDepth  = b.fpGetResource(&b, previous_depth);
+	KYTY_FFX(ffxFrameInterpolationPrepare(&interpolation, &prepare));
+        const auto transfer=linear?FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB:FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+        const float peak=linear?80.0f:1.0f;
+	FfxOpticalflowDispatchDescription flow {};
+	flow.commandList                = command;
+	flow.color                      = be.Resource(small);
+	flow.opticalFlowVector          = b.fpGetResource(&b, flow_vectors);
+	flow.opticalFlowSCD             = b.fpGetResource(&b, scene_change);
+	flow.reset                      = reset;
+	flow.backbufferTransferFunction = transfer;
+	flow.minMaxLuminance            = {0.0f, peak};
+	KYTY_FFX(ffxOpticalflowContextDispatch(&optical_flow, &flow));
+	const auto                               fv = b.fpGetResource(&b, flow_vectors);
+	FfxFrameInterpolationDispatchDescription d {};
+	d.commandList                     = command;
+	d.displaySize                     = {w, h};
+	d.renderSize                      = {f.depth.width, f.depth.height};
+	d.currentBackBuffer               = be.Resource(real);
+	d.currentBackBuffer_HUDLess       = f.hudless_ok?be.Resource(scene):FfxResource{}; // FSR interpolates this, and takes the HUD from the real frame where they differ
+	d.output                          = be.Resource(result);
+	d.interpolationRect               = {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+	d.opticalFlowVector               = fv;
+	d.opticalFlowSceneChangeDetection = b.fpGetResource(&b, scene_change);
+	d.opticalFlowBufferSize           = {fv.description.width, fv.description.height};
+	d.opticalFlowScale                = {1.0f / static_cast<float>((w/2)), 1.0f / static_cast<float>((h/2))};
+	d.opticalFlowBlockSize            = 8;
+	d.cameraNear                      = f.near_plane;
+	d.cameraFar                       = f.far_plane;
+	d.cameraFovAngleVertical          = f.fov_y;
+	d.viewSpaceToMetersFactor         = 1.0f;
+	d.frameTimeDelta                  = f.frame_ms;
+	d.reset                           = reset;
+	d.backBufferTransferFunction      = transfer;
+	d.minMaxLuminance[0]              = 0.0f;
+	d.minMaxLuminance[1]              = peak;
+	d.frameID                         = id;
+	d.dilatedDepth                    = b.fpGetResource(&b, dilated_depth);
+	d.dilatedMotionVectors            = b.fpGetResource(&b, dilated_motion);
+	d.reconstructedPrevDepth          = b.fpGetResource(&b, previous_depth);
+	d.kytyPhase                       = 0;
+	d.kytyFlags                       = 0u;
+	for (size_t i = 0; i < local.size(); i++) d.kytyLocal[i] = local[i];
+	KYTY_FFX(ffxFrameInterpolationDispatch(&interpolation, &d));
+	return true;
+}
+};
+Engine::Engine():state(std::make_unique<State>()){}
+Engine::~Engine()=default;
+bool Engine::Start(uint32_t w,uint32_t h,uint32_t gw,uint32_t gh,uint32_t flags,std::array<float,3> local){
+    auto& s=*state;
+    s.w=w;s.h=h;s.gw=gw;s.gh=gh;s.local=local;
+    return w>=256&&h>=256&&w<=3840&&h<=2160&&gw&&gh&&gw<=w&&gh<=h&&s.Start(flags);
+}
+bool Engine::Run(Surface input,Surface output,const GuideFrame& f,uint64_t base,bool reset,bool linear){
+    auto& s=*state;
+    auto& b=s.be;
+    if(!b.arena.cpu||!base||!input.va||!output.va||!f.depth.width||!f.depth.height||f.depth.width>s.gw||f.depth.height>s.gh)return false;
+    b.cursor=DataStart;b.ib.clear();b.Barrier();
+    auto guide=[&](int i,GuidePlane p,FfxSurfaceFormat fmt,uint32_t hw){
+        auto& im=b.images[i];
+        im.desc={FFX_RESOURCE_TYPE_TEXTURE2D,fmt,p.width,p.height,1,1};
+        im.levels[0]={base+p.offset,p.pitch,p.height,hw};
+    };
+    guide(s.depthId,f.depth,FFX_SURFACE_FORMAT_R32_FLOAT,22);
+    guide(s.motionId,f.motion,FFX_SURFACE_FORMAT_R16G16_FLOAT,29);
+    auto plane=[](Surface a){return Plane{a.va,a.width,a.height,56,0,a.tiled};};
+    auto target=[&](int i){return b.images[i].levels[0];};
+    if(!b.Scale(plane(input),target(s.real)))return false;
+    if(f.hudless_ok&&!b.Scale({base+f.hudless.offset,f.hudless.width,f.hudless.height,56},target(s.scene)))return false;
+    if(!b.Scale(target(f.hudless_ok?s.scene:s.real),target(s.small)))return false;
+    s.id++;
+    if(!s.Record(f,reset||s.id==1,linear)||!b.Scale(target(s.result),plane(output)))return false;
+    return b.Submit();
+}
+} // namespace Picture::FrameGen::Kfd

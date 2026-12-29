@@ -258,7 +258,7 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 list(FILTER kyty_emulator_src EXCLUDE REGEX "/graphics/picture/run/[^/]*\\.cpp$")
 # So it is with the frame generator that is built with the FidelityFX SDK and the native-motion one, which uses its images, but for the memory they need, which
 # framegen/memoryNeed.cpp asks of each.
-list(FILTER kyty_emulator_src EXCLUDE REGEX "/graphics/picture/framegen/(fsr3|native)/[^/]*\\.(cpp|h)$")
+list(FILTER kyty_emulator_src EXCLUDE REGEX "/graphics/picture/framegen/(fsr3|native|kfd)/[^/]*\\.(cpp|h)$")
 list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/memoryNeed.cpp" "${KYTY_SOURCE_DIR}/graphics/picture/framegen/native/memoryNeed.cpp")
 list(REMOVE_ITEM kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeUpscaler.cpp")
 
@@ -1201,6 +1201,16 @@ if(KYTY_NATIVE_UPSCALER AND LINUX)
 	add_subdirectory("${KYTY_THIRD_PARTY_DIR}/fidelityfx" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty/fidelityfx")
 	target_compile_definitions(kyty_emulator PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
 	target_link_libraries(kyty_emulator kyty_fidelityfx)
+	set(kfd_fg_src "${KYTY_SOURCE_DIR}/graphics/picture/framegen/kfd/engine.cpp")
+	target_sources(kyty_emulator PRIVATE ${kfd_fg_src})
+	add_kyty_full_emulator_test(native_fg_kfd_bench "${KYTY_TESTS_DIR}/NativeFgKfdBench.cpp")
+	target_sources(native_fg_kfd_bench PRIVATE ${kfd_fg_src})
+	target_link_libraries(native_fg_kfd_bench kyty_fidelityfx)
+	target_compile_definitions(native_fg_kfd_bench PRIVATE KYTY_FG_KFD_BENCH=1)
+	add_executable(fg_kfd_record_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FgKfdRecord.cpp" ${kfd_fg_src})
+	target_compile_definitions(fg_kfd_record_tests PRIVATE KYTY_FG_RECORD_TEST=1)
+	target_include_directories(fg_kfd_record_tests PRIVATE ${inc_headers})
+	target_link_libraries(fg_kfd_record_tests kyty_fidelityfx ${kyty_emulator_link_libraries})
 	file(GLOB kyty_fsr3_generator_src CONFIGURE_DEPENDS
 		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/*.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/fsr3/*.h"

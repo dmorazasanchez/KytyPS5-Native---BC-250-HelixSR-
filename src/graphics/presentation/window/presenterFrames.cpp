@@ -115,7 +115,16 @@ Presenter::Frame* FramePool::Acquire(vk::Extent2D extent, vk::Format format) {
 			chosen = std::prev(m_free.end()); // none compatible: the last free frame, reconfigured by its user
 		}
 	}
-	auto* frame = *chosen;
+	// A temporary overflow image can have exactly the requested format and an
+    // earlier tick. Reuse an available display image before attempting another allocation.
+    if (m_display && (*chosen)->display == 0 && m_display->Takes(extent, format) && !m_display->HasRoom(extent)) {
+        const auto reusable = std::ranges::find_if(m_free, [&](const auto* f) {
+            return f->display && f->image.extent.width == extent.width &&
+                   f->image.extent.height == extent.height && f->image.format == format;
+        });
+        if (reusable != m_free.end()) chosen = reusable;
+    }
+    auto* frame = *chosen;
 	*chosen     = m_free.back();
 	m_free.pop_back();
 	frame->busy         = true;
@@ -246,7 +255,8 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	// While frame generation is on every frame can be its output (a storage image); real frames keep the
 	// usage too, so the pool does not reallocate between the two.
 	const bool storage    = FrameGen::Enabled() && static_cast<bool>(features & vk::FormatFeatureFlagBits::eStorageImage);
-	const bool as_it_is   = storage && screen != nullptr && screen->Takes(extent, format);
+	const bool as_it_is   = storage && screen != nullptr && screen->Takes(extent, format) &&
+	                          (display != 0 || dst.image == nullptr || screen->HasRoom(extent));
 	const bool compatible = dst.image != nullptr && dst.extent.width == extent.width &&
 	                        dst.extent.height == extent.height && dst.format == format &&
 	                        (!storage || static_cast<bool>(dst.usage & vk::ImageUsageFlagBits::eStorage)) && (display != 0) == as_it_is;

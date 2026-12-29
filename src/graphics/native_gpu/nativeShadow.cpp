@@ -14880,6 +14880,15 @@ void ShadowSetTessellationRings(uint64_t tf_ring_base, uint32_t tf_ring_bytes, u
 	SetTessellationRings(tf_ring_base, tf_ring_bytes, param);
 }
 
+bool ShadowFlushKfdMappings() {
+#if KYTY_GEM_BACKING_SUPPORTED
+    auto& hw = LodStatsHw::Instance();
+    return (hw.On() || hw.Connect()) && hw.InvalidateKfdTlb() == 0;
+#else
+    return false;
+#endif
+}
+
 void ShadowYieldGfxRing() {
 	g_gfx_yield_seq.fetch_add(1, std::memory_order_release);
 }

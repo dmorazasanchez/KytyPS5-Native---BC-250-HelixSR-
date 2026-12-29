@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x=64) in;
+layout(binding=0) buffer Words { uint words[]; };
+layout(binding=1) uniform Info { uint count; uint value; };
+void main(){uint i=gl_GlobalInvocationID.x;if(i<count) words[i]=value;}

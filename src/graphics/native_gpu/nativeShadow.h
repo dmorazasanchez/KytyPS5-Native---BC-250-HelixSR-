@@ -289,6 +289,8 @@ void ShadowRewindSet(const uint32_t* cmd);
 // present CS is about to be queued on gfx_0.0.0: lets an open native stream end cleanly at the
 // next chunk boundary instead of trapping the present copy behind the rest of the frame.
 void ShadowYieldGfxRing();
+// Flush the KFD VMIDs before a new compute queue or imported display buffer is used.
+bool ShadowFlushKfdMappings();
 
 // Stops the title's native GPU work where it stands before the process goes (the game menu's exit,
 // exec, a fatal error; SIGTERM, SIGINT and SIGHUP do it themselves), as the PS5 kernel stops a title's

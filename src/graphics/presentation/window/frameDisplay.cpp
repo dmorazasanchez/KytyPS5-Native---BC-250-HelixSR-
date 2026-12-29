@@ -84,10 +84,10 @@ bool FrameDisplay::Make(Presenter::Frame& frame, vk::Extent2D extent, vk::Format
 		Common::LockGuard lock(m_mutex);
 		used = m_bytes;
 		if (m_bytes + need > m_budget) {
-			if (!m_failed.exchange(true)) {
+			if (!std::exchange(m_reported_budget, true)) {
 				std::fprintf(stderr,
 				             "direct present: frame generation scan-out VRAM budget (%llu MiB) reached (%llu MiB in use, needs %llu MiB more), "
-				             "frame generation's pictures go through Vulkan\n",
+				             "reusing scan-out buffers as they return\n",
 				             static_cast<unsigned long long>(m_budget >> 20u), static_cast<unsigned long long>(used >> 20u),
 				             static_cast<unsigned long long>((need + (1ull << 20u) - 1u) >> 20u));
 			}
