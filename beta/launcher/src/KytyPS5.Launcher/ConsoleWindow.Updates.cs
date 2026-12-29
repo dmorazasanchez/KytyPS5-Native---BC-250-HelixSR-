@@ -373,6 +373,25 @@ internal sealed partial class ConsoleWindow
             content.Children.Add(hRbRow);
         }
 
+        // ---- Section: QSSR (Native ML — User-Supplied PRX) ----
+        AddUpdatesSectionHeading(content, "QSSR (NATIVE ML — USER-SUPPLIED PRX)");
+
+        var qssrInstalled = st?.Qssr.Installed == true;
+        var qssrValue = st is null
+            ? "Checking…"
+            : qssrInstalled
+                ? (st.Qssr.DefaultWeightSet is { Length: > 0 } ws
+                    ? $"Ready ({UpdateService.FormatSize(st.Qssr.Size)} · {ws})"
+                    : $"Ready ({UpdateService.FormatSize(st.Qssr.Size)})")
+                : "Not installed · Add PRX…";
+        var qssrDesc = qssrInstalled
+            ? $"Installed at {st!.Qssr.Path}. Runs Sony QSSR natively on BC-250 compute (~164 MiB at 4K, zero staging copies). Select QSSR (Native ML) in Upscaling."
+            : "QSSR (libScePsmlMfsr2b.prx) is not bundled for licensing reasons. Add your own libScePsmlMfsr2b.prx file, or extract it from your Control Resonant .zar/.lz4.zar archive or folder.";
+        var qssrRow = Setting(qssrInstalled ? "Manage / Replace QSSR PRX" : "Add QSSR PRX (libScePsmlMfsr2b.prx)", qssrValue, qssrDesc);
+        qssrRow.Name = "UpdatesQssrImport";
+        qssrRow.Click += (_, _) => ShowQssrImportModal();
+        content.Children.Add(qssrRow);
+
         // ---- Section: Auto-Update Preferences ----
         AddUpdatesSectionHeading(content, "AUTO-UPDATE PREFERENCES");
 
@@ -470,6 +489,11 @@ internal sealed partial class ConsoleWindow
                     : "";
             box.Children.Add(Text(fsrSummary + helixUpdateNote, 16, st.Helix.Fsr4Installed ? "#C9E6FF" : "#FFD27D"));
             box.Children.Add(Text(dlssSummary, 16, st.Helix.DlssInstalled && st.Helix.DlssVulkan ? "#8AF0B8" : "#FFD27D"));
+
+            var qssrSummary = st.Qssr.Installed
+                ? $"QSSR (Native ML): Ready ({UpdateService.FormatSize(st.Qssr.Size)}{(st.Qssr.DefaultWeightSet is { Length: > 0 } qws ? $" · {qws}" : "")})"
+                : "QSSR (Native ML): Not installed (add your own libScePsmlMfsr2b.prx below)";
+            box.Children.Add(Text(qssrSummary, 16, st.Qssr.Installed ? "#8AF0B8" : "#FFD27D"));
 
             var protonLine = st.Proton.Registered
                 ? $"Proton 11: {st.Proton.Version}   ·   DXC: {(st.Tools.DxcWin is not null ? "cached" : "auto-download")}   ·   Build cache: {(st.Helix.BuildCachePresent ? "present" : "empty")}"
@@ -1092,6 +1116,111 @@ internal sealed partial class ConsoleWindow
             RefreshUpdatesPage("UpdatesHelixDlssRollback");
             if (!res.Ok) Message("HLX DLSS rollback failed", res.Error ?? "Unknown error.");
             else _saveStatus.Text = "✓  Restored previous HLX DLSS DLL backup.";
+        }
+        finally { _updaterBusy = false; }
+    }
+
+    private void ShowQssrImportModal()
+    {
+        if (_updaterBusy) return;
+        var q = _updaterStatus?.Qssr;
+        var desc = q?.Installed == true
+            ? $"Current PRX: {q.Path} ({UpdateService.FormatSize(q.Size)})\n" +
+              (q.Sha256 is { Length: >= 16 } sha ? $"SHA-256: {sha[..16]}…\n\n" : "\n") +
+              "Choose a replacement libScePsmlMfsr2b.prx file, a Control Resonant .zar/.lz4.zar archive, or an unpacked folder."
+            : "KytyPS5 does not bundle Sony's libScePsmlMfsr2b.prx for licensing reasons.\n\n" +
+              "Select your own libScePsmlMfsr2b.prx file directly, or point to your Control Resonant .zar/.lz4.zar archive or unpacked folder so KytyPS5 can extract and verify it locally.";
+        var stack = BeginModal("QSSR (Native ML) — Add PRX", desc);
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        ModalButtons(stack,
+            ("Select .prx or .zar file…", () =>
+                BrowseFolder(home, path =>
+                {
+                    if (!File.Exists(path) && !Directory.Exists(path))
+                    {
+                        Message("Invalid path", "Please choose an existing libScePsmlMfsr2b.prx or Control Resonant .zar/.lz4.zar file.");
+                        return;
+                    }
+                    RunImportQssrInteractive(path);
+                }, files: true, back: ShowQssrImportModal)),
+            ("Select game folder…", () =>
+                BrowseFolder(home, path =>
+                {
+                    if (!Directory.Exists(path))
+                    {
+                        Message("Invalid folder", "Please choose an unpacked Control Resonant directory.");
+                        return;
+                    }
+                    RunImportQssrInteractive(path);
+                }, files: false, back: ShowQssrImportModal)));
+        if (q?.Installed == true)
+        {
+            ModalButtons(stack,
+                ("Remove installed PRX", () => Confirm(
+                    "Remove QSSR PRX?",
+                    "Deletes your local copy of libScePsmlMfsr2b.prx from KytyPS5-Beta/qssr. You can re-add it anytime.",
+                    "Remove",
+                    RunRemoveQssrInteractive)),
+                ("Cancel", CloseModal));
+        }
+        else
+        {
+            ModalButtons(stack, ("Cancel", CloseModal));
+        }
+        Focus(_modalRows[0][0]);
+    }
+
+    private async void RunImportQssrInteractive(string sourcePath)
+    {
+        if (_updaterBusy) return;
+        _updaterBusy = true;
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource();
+        var cts = _updateCts;
+        var modal = BeginProgressModal("Importing QSSR PRX", $"Verifying/extracting libScePsmlMfsr2b.prx from {Path.GetFileName(sourcePath)}…", cts);
+        try
+        {
+            var progress = new Progress<UpdateProgressEvent>(modal.Apply);
+            var res = await UpdateService.ImportQssrAsync(sourcePath, progress, cts.Token);
+            if (_closing) return;
+            _updaterStatus = await UpdateService.GetStatusAsync();
+            CloseModal();
+            RefreshUpdatesPage("UpdatesQssrImport");
+            if (!res.Ok)
+            {
+                Message("QSSR import failed", res.Error ?? "Could not verify or extract libScePsmlMfsr2b.prx.");
+                return;
+            }
+            _saveStatus.Text = "✓  QSSR (libScePsmlMfsr2b.prx) installed and verified.";
+            Message("QSSR ready",
+                "Verified libScePsmlMfsr2b.prx has been installed locally.\nSelect QSSR (Native ML) under Upscaling & Frame Generation or in the PS button menu.");
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_closing) CloseModal();
+        }
+        catch (Exception ex)
+        {
+            if (!_closing) { CloseModal(); Message("QSSR import failed", ex.Message); }
+        }
+        finally
+        {
+            _updaterBusy = false;
+        }
+    }
+
+    private async void RunRemoveQssrInteractive()
+    {
+        if (_updaterBusy) return;
+        _updaterBusy = true;
+        try
+        {
+            var res = await UpdateService.RemoveQssrAsync();
+            if (_closing) return;
+            _updaterStatus = await UpdateService.GetStatusAsync();
+            RefreshUpdatesPage("UpdatesQssrImport");
+            if (!res.Ok) Message("Could not remove QSSR PRX", res.Error ?? "Unknown error.");
+            else _saveStatus.Text = "✓  Removed local QSSR PRX.";
         }
         finally { _updaterBusy = false; }
     }

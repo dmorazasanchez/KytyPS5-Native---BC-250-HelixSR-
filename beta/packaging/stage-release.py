@@ -29,6 +29,7 @@ WHOLE = {
 ALWAYS = {
     'runtime/run-elf': 'beta/packaging/run-elf',
     'main-core-env.py': 'beta/packaging/main-core-env.py',
+    'tools/qssr/extract-qssr.py': 'tools/qssr/extract-qssr.py',
     'RELEASE-NOTES.md': 'RELEASE-NOTES.md',
     'SOURCE-PROVENANCE.md': 'SOURCE-PROVENANCE.md',
     'RELEASE-BUILD.md': 'RELEASE-BUILD.md',

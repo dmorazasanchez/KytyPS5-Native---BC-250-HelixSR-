@@ -248,7 +248,35 @@ with tempfile.TemporaryDirectory(prefix='kyty-beta-package-') as temp:
     subprocess.run([str(bundle/'bin/python3'),str(bundle/'prepare-runtime.py'),'--init'],env=env,check=True)
     check(assetlink.exists() and (assetlink.resolve() == (bundle/'assets').resolve() or (assetlink.is_dir() and not assetlink.is_symlink())),
           'Asset files refresh after AppImage remount/update')
+    # User-supplied QSSR PRX workflow: missing PRX falls back cleanly; --setup-qssr verifies & installs valid PRX and rejects invalid files.
+    route(dict(extra, KYTY_UPSCALER='qssr', KYTY_FRAMEGEN='off'), 'QSSR without user PRX falls back cleanly to game upscaler',
+          'kyty_emulator_native', ['KYTY_UPSCALER=game'])
+    bad_prx = temp/'bad.prx'
+    bad_prx.write_bytes(b'NOT_A_SELF_FILE')
+    r_bad = subprocess.run([str(bundle/'AppRun'), '--setup-qssr', str(bad_prx)], env=env, capture_output=True, text=True)
+    check(r_bad.returncode != 0 and not (temp/'data/qssr/libScePsmlMfsr2b.prx').exists(),
+          'AppRun --setup-qssr rejects invalid non-SELF files')
+    good_prx = temp/'libScePsmlMfsr2b.prx'
+    good_prx.write_bytes(b'\x54\x14\xf5\xee' + b'\x00' * 64 + b'libScePsmlMfsr2b\x00sce::Psml::Mfsr2b::dispatch: \x00sce::Psml::Mfsr2b::createContext: \x00r44_eoie_3d_2p_171\x00')
+    r_good = subprocess.run([str(bundle/'AppRun'), '--setup-qssr', str(good_prx)], env=env, capture_output=True, text=True)
+    check(r_good.returncode == 0 and (temp/'data/qssr/libScePsmlMfsr2b.prx').is_file() and (temp/'data/qssr/qssr.json').is_file(),
+          'AppRun --setup-qssr verifies and installs user-supplied libScePsmlMfsr2b.prx')
+    r_doc = subprocess.run([str(bundle/'bin/python3'), '-I', str(bundle/'doctor.py'), '--json'], env=env, capture_output=True, text=True)
+    check(json.loads(r_doc.stdout)['optional']['qssr'] is True, 'doctor.py reports optional.qssr=true after --setup-qssr')
+    r_upd = subprocess.run([str(bundle/'bin/python3'), '-I', str(bundle/'updater.py'), '--json', 'status'], env=env, capture_output=True, text=True)
+    upd_payload = json.loads(r_upd.stdout.strip().splitlines()[-1])
+    check(upd_payload['ok'] and upd_payload['data']['qssr']['installed'] is True and upd_payload['data']['qssr']['default_weight_set'] == 'r44_eoie_3d_2p_171',
+          'updater.py status reports installed user-supplied QSSR PRX')
+    route(dict(extra, KYTY_UPSCALER='qssr', KYTY_FRAMEGEN='fsr3', KYTY_BC250_TITLE_ID='PPSA26344'),
+          'QSSR with user PRX stays on main core (never TAA core)', 'kyty_emulator_native',
+          ['KYTY_UPSCALER=qssr', 'KYTY_NATIVE_PSSR=hlx-hdr', 'KYTY_PSSR_UNLOCK=1'])
 check(not (bundle/'upscalers/dlls').exists(), 'No generated Helix network/shader DLLs bundled')
+prx_leaks = [str(f.relative_to(bundle)) for f in bundle.rglob('*')
+             if f.is_file() and (f.suffix.lower() == '.prx' or 'mfsr2b' in f.name.lower())]
+check(not prx_leaks, 'No proprietary PS5 PRX / libScePsmlMfsr2b bundled' + (': ' + ', '.join(prx_leaks[:5]) if prx_leaks else ''))
+check((bundle/'tools/qssr/extract-qssr.py').is_file() and
+      (bundle/'tools/qssr/extract-qssr.py').read_bytes() == (repo/'tools/qssr/extract-qssr.py').read_bytes(),
+      'Clean-room QSSR extractor bundled and matches source')
 
 # ---- The real scanner on the packaged Python (Beta 4 shipped a scanner that needed numpy, which the package lacks;
 # the routing checks above use a stand-in scanner and could not notice). ------------------------------------------

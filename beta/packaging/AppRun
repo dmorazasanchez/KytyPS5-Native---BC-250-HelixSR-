@@ -35,6 +35,7 @@ KytyPS5 Native for AMD BC-250 Linux
   --install-gaming-mode      Install PS5 Gaming Mode (Gamescope DRM session; sudo)
   --setup-lossless DLL       Use your Lossless.dll for Lossless Scaling frame generation (only needed when
                              Lossless Scaling is not installed through Steam)
+  --setup-qssr PATH          Add your own libScePsmlMfsr2b.prx (or extract from Control Resonant .zar/folder) for QSSR
   --setup-helix-dlss [ZIP]   Optional: build HLX DLSS (Vulkan + DX12) from official HelixSR (auto-download or ZIP)
   --check-updates            Check GitHub for KytyPS5 Native BC-250 and HelixSR updates
   --update                   Download, verify (SHA-256), and install the latest KytyPS5 AppImage
@@ -49,7 +50,7 @@ KytyPS5 Native for AMD BC-250 Linux
   --runtime [emulator args]  Run the packaged runtime selector
                              KYTYPS5_SAFE_LAUNCH=1 disables optional upscaling/FG and uses serial archive reader
                              KYTYPS5_UNMAP_BATCH=0 disables unmap batching for troubleshooting
-  --import-upscalers ...     Import optional HelixSR 3.4.1 files, Proton, or frame generation components
+  --import-upscalers ...     Import optional HelixSR 3.4.1 files, QSSR PRX, Proton, or frame generation components
   --collect-report [path]    Save a local diagnostic report
   --version                  Print the release version
 Open the launcher and add your game folder or archive. Use --doctor to investigate host requirements.
@@ -105,6 +106,9 @@ HELP
     --setup-lossless)
         shift; [[ $# == 1 ]] || { echo "Usage: --setup-lossless /path/to/Lossless.dll" >&2; exit 2; }
         exec "$bundle_root/bin/python3" "$bundle_root/prepare-runtime.py" --setup-lossless "$1" ;;
+    --setup-qssr)
+        shift; [[ $# == 1 ]] || { echo "Usage: --setup-qssr /path/to/libScePsmlMfsr2b.prx (or Control Resonant .zar/folder)" >&2; exit 2; }
+        exec "$bundle_root/bin/python3" "$bundle_root/prepare-runtime.py" --setup-qssr "$1" ;;
     --setup-helix-dlss)
         shift
         export KYTY_HLX_PROTON="${KYTY_HLX_PROTON:-$KYTYPS5_DATA_ROOT/upscalers/proton}"

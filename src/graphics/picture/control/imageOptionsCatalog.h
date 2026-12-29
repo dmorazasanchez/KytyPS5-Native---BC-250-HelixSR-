@@ -72,7 +72,7 @@ inline constexpr Option kOptions_render[] = {
 inline constexpr Option kOptions_upscaler[] = {
     {"game", "game", "Game's own", "As on a PS5.", ""},
     {"fsr31", "fsr3", "FSR 3.1.4 (Kyty)", "AMD FSR 3.1.4, run by Kyty itself.", ""},
-    {"qssr", "qssr", "QSSR (Native ML)", "Sony QSSR (Control Resonant), run natively on BC-250 compute with zero staging copies.", "missing:qssr"},
+    {"qssr", "qssr", "QSSR (Native ML)", "Sony QSSR (user-supplied libScePsmlMfsr2b.prx), run natively on BC-250 compute with zero staging copies.", "missing:qssr"},
     {"fsr4_lite", "hlx_fsr4", "HLX FSR 4.1.2 Lite", "AMD FSR 4, the faster version.", ""},
     {"fsr4_full", "hlx_fsr4_full", "HLX FSR 4.1.2 Full", "AMD FSR 4, the full version: sharper and slower than Lite.", "missing:hlx_full"},
     {"dlss", "hlx_dlss_e", "HLX DLSS (Model E)", "NVIDIA DLSS, Model E.", "missing:hlx_dlss"},
@@ -182,7 +182,7 @@ inline constexpr Text kReasons[] = {
     {"not_with_mako_program", "Doesn't work with MAKO FG variant: Original MAKO FG program"},
     {"missing:mako_dynamic", "Not part of this version of Kyty"},
     {"missing:hlx_full", "Not part of the upscaler files on this PC"},
-    {"missing:qssr", "Extract libScePsmlMfsr2b.prx from Control Resonant using tools/qssr/extract-qssr.py"},
+    {"missing:qssr", "Not installed. Add your own libScePsmlMfsr2b.prx via Settings > Updates or --setup-qssr"},
     {"missing:hlx_dlss", "Not set up yet. Kyty does it at the next game start: about 5 minutes, needs internet"},
     {"missing:hlx_helper", "Its files are missing on this PC"},
     {"missing:helixsr", "Its files are missing on this PC"},

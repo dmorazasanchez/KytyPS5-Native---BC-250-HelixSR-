@@ -84,7 +84,7 @@
           "key": "qssr",
           "value": "qssr",
           "label": "QSSR (Native ML)",
-          "description": "Sony QSSR (Control Resonant), run natively on BC-250 compute with zero staging copies.",
+          "description": "Sony QSSR (user-supplied libScePsmlMfsr2b.prx), run natively on BC-250 compute with zero staging copies.",
           "missing": "missing:qssr"
         },
         {
@@ -562,7 +562,7 @@
     },
     {
       "code": "missing:qssr",
-      "text": "Extract libScePsmlMfsr2b.prx from Control Resonant using tools/qssr/extract-qssr.py"
+      "text": "Not installed. Add your own libScePsmlMfsr2b.prx via Settings > Updates or --setup-qssr"
     },
     {
       "code": "missing:hlx_dlss",

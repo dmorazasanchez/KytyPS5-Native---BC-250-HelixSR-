@@ -158,8 +158,23 @@ internal static class UpdaterVerification
                   st.Helix.Fsr4Installed && st.Helix.DlssInstalled && st.Helix.DlssVulkan && st.Helix.DlssShaders == 398 &&
                   st.Proton.Registered && st.Proton.Candidates.Count == 1 &&
                   st.Tools.LocalReleases.Count == 1 &&
+                  !st.Qssr.Installed &&
                   st.LastCheck is { Kyty.UpdateAvailable: true, Helix.UpdateAvailable: true, Helix.DlssUpdateAvailable: true },
                 "Updater status and release check JSON schemas deserialize completely");
+        }
+        using (var qdoc = JsonDocument.Parse("""
+        {
+          "kyty": {"version": "0.2.0", "mode": "directory", "writable": false, "rollback_available": false, "repo": "test/repo"},
+          "helix": {"repo": "lonewolf0622/HelixSR", "fsr4_installed": false, "dlss_installed": false, "dlss_shaders": 0, "dlss_vulkan": false, "dlss_rollback_available": false, "build_cache_present": false},
+          "proton": {"registered": false, "candidates": []},
+          "helix_tools": {"local_releases": []},
+          "qssr": {"installed": true, "path": "/tmp/qssr/libScePsmlMfsr2b.prx", "size": 6500000, "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "default_weight_set": "r44_eoie_3d_2p_171", "source_game": "Control Resonant (PPSA34547)"}
+        }
+        """))
+        {
+            var qst = UpdateService.ParseStatus(qdoc.RootElement);
+            check(qst.Qssr.Installed && qst.Qssr.Size == 6500000 && qst.Qssr.DefaultWeightSet == "r44_eoie_3d_2p_171",
+                "Updater status schema deserializes user-supplied QSSR PRX state");
         }
 
         // 6. Live C# -> Python updater.py --json status round-trip in isolated config dir

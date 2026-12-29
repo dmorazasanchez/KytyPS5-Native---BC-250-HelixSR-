@@ -7,13 +7,17 @@ p.add_argument('--helix-zip', type=Path, help='Your official HelixSR 3.4.1 ZIP (
 p.add_argument('--helix-release', type=Path, help='Your locally prepared HelixSR 3.4.1 release directory')
 p.add_argument('--proton', type=Path, help='The files directory of your Proton 11 Wine installation')
 p.add_argument('--lossless-dll', type=Path, help='Your own Lossless Scaling 3.2.2 DLL')
+p.add_argument('--qssr', type=Path, help='Your own libScePsmlMfsr2b.prx file, or Control Resonant .zar/.lz4.zar/folder')
 p.add_argument('--mako', type=Path, help='Your MAKO Renderer 4.6.0 installation/archive directory')
 a = p.parse_args()
-if not any((a.helix_zip, a.proton, a.helix_release, a.lossless_dll, a.mako)): p.error('Choose an import option; see --help')
+if not any((a.helix_zip, a.proton, a.helix_release, a.lossless_dll, a.qssr, a.mako)): p.error('Choose an import option; see --help')
 data = Path(os.environ['KYTYPS5_DATA_ROOT'])
 if a.helix_zip:
     subprocess.run([sys.executable, '-I', str(Path(__file__).with_name('prepare-runtime.py')),
                     '--import-helix-zip', str(a.helix_zip.expanduser())], check=True)
+if a.qssr:
+    subprocess.run([sys.executable, '-I', str(Path(__file__).with_name('prepare-runtime.py')),
+                    '--setup-qssr', str(a.qssr.expanduser())], check=True)
 if a.proton:
     proton = a.proton.expanduser().resolve()
     try:

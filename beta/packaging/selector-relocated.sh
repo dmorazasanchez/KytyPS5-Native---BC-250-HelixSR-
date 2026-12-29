@@ -924,6 +924,30 @@ if [[ -n "$hlx_unavailable" ]]; then
         export KYTY_FRAMEGEN=off
     fi
 fi
+# QSSR (Native ML) uses a user-supplied libScePsmlMfsr2b.prx (never bundled for licensing reasons).
+# If missing, fall back cleanly to game-native reconstruction with clear setup instructions.
+if [[ "${KYTY_UPSCALER:-}" == qssr ]]; then
+    qssr_prx="${candidate_overrides[KYTY_QSSR_PRX]:-${KYTY_QSSR_PRX:-}}"
+    if [[ -z "$qssr_prx" || ! -r "$qssr_prx" ]]; then
+        if [[ -r "$beta_data/qssr/libScePsmlMfsr2b.prx" ]]; then
+            qssr_prx="$beta_data/qssr/libScePsmlMfsr2b.prx"
+        elif [[ "$beta_data" == "${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Beta" &&
+                -r "${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Native/qssr/libScePsmlMfsr2b.prx" ]]; then
+            qssr_prx="${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Native/qssr/libScePsmlMfsr2b.prx"
+        else
+            qssr_prx=
+        fi
+    fi
+    if [[ -z "$qssr_prx" ]]; then
+        echo '[Kyty launcher] Reconstruction requested: qssr. Effective: game-native. QSSR (libScePsmlMfsr2b.prx) is not bundled; add your own with --setup-qssr <prx or Control Resonant> or Settings > Updates.' >&2
+        export KYTY_UPSCALER=game
+        unset KYTY_RENDER_PRESET_PATCH
+        if [[ -n "$gta_profile" ]]; then
+            unset KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT KYTY_FRAMEGEN_LIVE_LINES KYTY_NATIVE_PSSR KYTY_GTA_PSSR_BASE KYTY_PSSR_FRAMEGEN KYTY_PSSR_LIVE KYTY_FRAMEGEN_LIVE
+            export KYTY_FRAMEGEN=off
+        fi
+    fi
+fi
 # Ghost of Yotei (PPSA26344) and Marvel's Wolverine (PPSA03671): HelixSR on the game's base-mode PSSR (libScePsml_mfsr2)
 # inputs, with the frame generation options and live PS-menu switching of GTA VI's route (FSR 3 2x, Native-motion 2x, MAKO
 # Flow/Game/Dynamic/Program, LSFG 2x, 1440p/2160p FG resolution, edge reconstruction, memory guard).

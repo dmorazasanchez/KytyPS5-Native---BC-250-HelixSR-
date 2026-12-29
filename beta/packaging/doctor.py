@@ -215,6 +215,7 @@ def report():
     data['optional'] = {'gpu_helper': Path('/run/kyty-lodhw.sock').is_socket(),
                         'zswap_helper': zswap_helper,
                         'proton': (data_root / 'upscalers/proton/bin/wine').is_file(),
+                        'qssr': (data_root / 'qssr/libScePsmlMfsr2b.prx').is_file(),
                         'hlx_fsr4': (data_root / 'upscalers/dlls/hlx/amd_fidelityfx_upscaler_vk.dll').is_file(),
                         'hlx_fsr4_full': (data_root / 'upscalers/dlls/hlx-full/amd_fidelityfx_upscaler_dx12.dll').is_file(),
                         'hlx_dlss': (data_root / 'upscalers/dlls/hlx-dlss/helixsr.dll').is_file(),

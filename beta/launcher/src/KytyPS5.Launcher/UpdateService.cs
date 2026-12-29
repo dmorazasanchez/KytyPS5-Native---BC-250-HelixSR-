@@ -39,6 +39,14 @@ internal sealed record HelixToolsStatus(
     string? DxcVk,
     List<LocalHelixRelease> LocalReleases);
 
+internal sealed record QssrLocalStatus(
+    bool Installed,
+    string? Path,
+    long Size,
+    string? Sha256,
+    string? DefaultWeightSet,
+    string? SourceGame);
+
 internal sealed record KytyCheckInfo(
     string CurrentVersion,
     string? LatestVersion,
@@ -82,7 +90,8 @@ internal sealed record UpdaterStatus(
     HelixLocalStatus Helix,
     ProtonStatus Proton,
     HelixToolsStatus Tools,
-    UpdateCheckResult? LastCheck);
+    UpdateCheckResult? LastCheck,
+    QssrLocalStatus Qssr);
 
 internal sealed record UpdateProgressEvent(
     string Event,
@@ -215,6 +224,17 @@ internal static class UpdateService
         IProgress<UpdateProgressEvent>? progress = null,
         CancellationToken ct = default) =>
         RunCommandAsync(["rollback-helix-dlss"], progress, ct);
+
+    public static Task<UpdaterOperationResult> ImportQssrAsync(
+        string sourcePath,
+        IProgress<UpdateProgressEvent>? progress = null,
+        CancellationToken ct = default) =>
+        RunCommandAsync(["import-qssr", "--source", sourcePath], progress, ct);
+
+    public static Task<UpdaterOperationResult> RemoveQssrAsync(
+        IProgress<UpdateProgressEvent>? progress = null,
+        CancellationToken ct = default) =>
+        RunCommandAsync(["remove-qssr"], progress, ct);
 
     public static async Task<UpdaterOperationResult> RunCommandAsync(
         IEnumerable<string> commandArgs,
@@ -360,7 +380,19 @@ internal static class UpdateService
         if (root.TryGetProperty("last_check", out var lc) && lc.ValueKind == JsonValueKind.Object)
             lastCheck = ParseCheck(lc);
 
-        return new UpdaterStatus(kyty, helix, proton, tools, lastCheck);
+        QssrLocalStatus qssr = new(false, null, 0, null, null, null);
+        if (root.TryGetProperty("qssr", out var q) && q.ValueKind == JsonValueKind.Object)
+        {
+            qssr = new QssrLocalStatus(
+                Bool(q, "installed"),
+                StrOrNull(q, "path"),
+                LongOrNull(q, "size") ?? 0,
+                StrOrNull(q, "sha256"),
+                StrOrNull(q, "default_weight_set"),
+                StrOrNull(q, "source_game"));
+        }
+
+        return new UpdaterStatus(kyty, helix, proton, tools, lastCheck, qssr);
     }
 
     public static UpdateCheckResult ParseCheck(JsonElement root)

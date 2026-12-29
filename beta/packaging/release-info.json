@@ -1,30 +1,28 @@
 {
-  "version": "0.2.0",
-  "validation_status": "18 core test programs, 8 start-script and tool test files, launcher self-tests on CachyOS, Ubuntu 24.04 and Fedora 43, package, ABI, hash and privacy checks passed; games as listed in VALIDATION-0.2.0.md",
+  "version": "0.2.0-qssr-kfd-20261230",
+  "validation_status": "Core unit tests (picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests), packaging tests, launcher --verify, package/ABI/hash/anti-PRX checks, BC-250 hardware bench (8-bit + bit-exact 10-bit PQ), and live BC-250 gameplay (GTA VI 4K QSSR+KFD FG 60 FPS, ASTRO BOT 10-bit KFD FG, Ghost of Yotei 4K zero-copy QSSR) passed",
   "changes": [
-    "Main core: Superkeka's direct GPU backend, merged with MastaG bc250 b902c6b7c, Etisare dev 9a73f127a, Superkeka dev bb7f645c3 and Cralant's LSFG backend (PR 68)",
+    "Native inline QSSR upscaler (KYTY_UPSCALER=qssr, live-switchable in PS menu): runs user-supplied libScePsmlMfsr2b.prx directly on BC-250 KFD compute with zero staging copies (~164 MiB at 4K, ~2.9 ms/frame; ~395 MiB lighter than HLX DLSS)",
+    "User-supplied QSSR PRX import (clean-room, zero proprietary PRX bundled): Settings > Updates GUI modal, AppRun --setup-qssr <prx | .zar | folder>, --import-upscalers --qssr, and pure-Python LZ4/Zstd fallback in tools/qssr/extract-qssr.py",
+    "Native KFD FSR 3.1.4 Frame Generation (no Vulkan bridge on Direct Present): supports 8-bit BGRA8, 10-bit A2B10G10R10 SDR/HDR PQ, fixed 2x and dynamic-phase generation, accurate KFD memory budgeting (Fsr3::KfdBytesFor), stale scan-out frame reaping, and automatic async Vulkan FSR 3 handoff on FIFO swapchain fallback",
+    "Main core: Superkeka's direct GPU backend merged with MastaG bc250 #96, AMPR EBUSY/EPERM fix, Direct Present, and Cralant's LSFG backend",
     "Second core (kyty_emulator_taa): v0.1.9 with its GPU lock-up fixed, for HelixSR and FSR 3 frame generation on a game's own TAA / FSR 3 inputs, and for PPSA38500",
-    "HelixSR on the game's own PSSR inputs in PPSA01547 01.003.001, Ghost of Yotei 02.002.000 and Marvel's Wolverine 01.001.005, with upscaler, render size, frame generation, cheats and graphics settings live in the PS menu",
-    "Frame generation methods on the PSSR route: Native-motion, MAKO, LSFG and FSR 3",
-    "Default routes need glibc 2.38 and no particular libstdc++; tested on Ubuntu 24.04 and Fedora 43",
-    "Net for unmapped sparse pages on by itself on kernels without the BC-250 page-table patches (PR 20)",
-    "GPU lock-up after 61 empty stream closes fixed; Marvel's Wolverine frame pacing restored; Demon's Souls keeps the console's full memory",
-    "Zswap shrinker Auto on only for Ghost of Yotei, Demon's Souls and Marvel's Wolverine",
-    "Games isolated from the network by default (PR 69)"
+    "Default routes need glibc 2.38 and no particular libstdc++; Zswap shrinker Auto on only for Ghost of Yotei, Demon's Souls and Marvel's Wolverine"
   ],
   "limitations": [
-    "PPSA38500 01.002.001 was not tested with this version; it stays on v0.1.9's core and settings.",
-    "HelixSR and frame generation on TAA / FSR 3 inputs run on the second core; Native-motion, MAKO and LSFG need the PSSR route.",
+    "QSSR (libScePsmlMfsr2b.prx) is not included for licensing reasons; add your own via Settings > Updates or --setup-qssr <prx or Control Resonant .zar/folder>.",
+    "PPSA38500 01.002.001 stays on v0.1.9's core and settings unless Native-motion, MAKO, LSFG, or QSSR is selected.",
+    "HelixSR and frame generation on TAA / FSR 3 inputs run on the second core; Native-motion, MAKO, LSFG and QSSR run on the main core.",
     "The 0.1.0 fallback routes and the MastaG reference engine need glibc 2.44.",
-    "HelixSR, DLSS, MAKO and Lossless Scaling files are not included.",
+    "HelixSR, DLSS, QSSR PRX, MAKO and Lossless Scaling files are not included.",
     "The per-game zswap shrinker needs the optional helper (--install-zswap-helper)."
   ],
   "validation": {
-    "core_tests": "18/18 programs passed",
-    "packaging_tests": "8/8 selector, pacing, WinMap, MastaG defaults, updater, doctor, skip-guard and protected-fix test files passed",
-    "launcher_verify": "299 checks passed on each of CachyOS, Ubuntu 24.04 and Fedora 43; 145 settings",
-    "package_audit": "237 checks in check-package.py, check-native-abi.py, file hashes, and the scan of new or changed files for local paths and private data passed",
-    "games": "see VALIDATION-0.2.0.md",
+    "core_tests": "picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests passed",
+    "packaging_tests": "all beta/packaging unit test files (selector, main-core-env, updater+QSSR, doctor, pacing, WinMap, MastaG defaults, skip-guard) passed",
+    "launcher_verify": "launcher --verify passed with QSSR UI and updater status checks",
+    "package_audit": "check-package.py (including zero bundled PRX enforcement and --setup-qssr test), check-native-abi.py, file hashes, and path-leak scan passed",
+    "games": "GTA VI PPSA01547 4K QSSR+KFD FG (locked 60.00 FPS, 316 MiB), ASTRO BOT 10-bit KFD FG (50.5 MiB), Ghost of Yotei TAA 4K zero-copy QSSR (163 MiB)",
     "trainer": "integrated offline trainer unchanged from v0.1.9 (local in-memory guard derivation)",
     "external_weapon_patch": "not bundled"
   }

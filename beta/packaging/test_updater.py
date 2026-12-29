@@ -432,6 +432,35 @@ class UpdaterTests(unittest.TestCase):
         self.assertFalse(rb['dlss']['vulkan'])
         self.assertEqual((dlss_dir / 'helixsr.dll').read_bytes(), old_dlss)
 
+    def test_qssr_import_status_and_remove(self):
+        self.assertFalse(updater.build_status()['qssr']['installed'])
+
+        bad = self.root / 'not_a_prx.prx'
+        bad.write_bytes(b'garbage')
+        with self.assertRaises(updater.UpdaterError):
+            updater.import_qssr(bad)
+
+        good = self.root / 'libScePsmlMfsr2b.prx'
+        payload = (
+            b'\x54\x14\xf5\xee'
+            + b'\x00' * 128
+            + b'libScePsmlMfsr2b\x00sce::Psml::Mfsr2b::dispatch: \x00sce::Psml::Mfsr2b::createContext: \x00r44_eoie_3d_2p_171\x00'
+        )
+        good.write_bytes(payload)
+
+        res = updater.import_qssr(good)
+        self.assertTrue(res['imported'])
+        self.assertTrue(res['qssr']['installed'])
+        self.assertEqual(res['qssr']['default_weight_set'], 'r44_eoie_3d_2p_171')
+
+        st = updater.build_status()
+        self.assertTrue(st['qssr']['installed'])
+        self.assertEqual(st['qssr']['size'], len(payload))
+
+        rem = updater.remove_qssr()
+        self.assertTrue(rem['removed'])
+        self.assertFalse(updater.build_status()['qssr']['installed'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

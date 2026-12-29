@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Extract Sony's QSSR (libScePsmlMfsr2b.prx) from Control Resonant (KYL4/ZArchive or unpacked directory).
+"""Import or extract Sony's QSSR (libScePsmlMfsr2b.prx) from a user-supplied PRX or Control Resonant dump.
 
 Usage:
-  extract-qssr.py <source.lz4.zar | game_dir> [--out DIR]
+  extract-qssr.py <libScePsmlMfsr2b.prx | source.lz4.zar | source.zar | game_dir> [--out DIR]
 
-Default output directory: ~/.local/share/KytyPS5-Beta/qssr
+Default output directory: $KYTYPS5_DATA_ROOT/qssr (or ~/.local/share/KytyPS5-Beta/qssr)
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 import pathlib
-import shutil
 import struct
 import sys
 
@@ -26,6 +25,85 @@ KYL4_VERSION = 0x4B594C34
 ZSTD_VERSION = 0x61BF3A01
 SELF_MAGIC = b"\x54\x14\xf5\xee"
 TARGET_BASENAME = "libScePsmlMfsr2b.prx"
+
+
+def _lz4_block_py(src: bytes, out_size: int) -> bytes:
+    """Pure-Python raw LZ4 block decoder fallback when liblz4.so.1 is unavailable."""
+    out = bytearray()
+    i, n = 0, len(src)
+    while i < n:
+        token = src[i]
+        i += 1
+        lit = token >> 4
+        if lit == 15:
+            while True:
+                b = src[i]
+                i += 1
+                lit += b
+                if b != 255:
+                    break
+        out += src[i : i + lit]
+        i += lit
+        if i >= n:
+            break
+        off = src[i] | (src[i + 1] << 8)
+        i += 2
+        if off == 0 or off > len(out):
+            raise ValueError("bad LZ4 match offset")
+        mlen = token & 15
+        if mlen == 15:
+            while True:
+                b = src[i]
+                i += 1
+                mlen += b
+                if b != 255:
+                    break
+        mlen += 4
+        start = len(out) - off
+        if off >= mlen:
+            out += out[start : start + mlen]
+        else:
+            for k in range(mlen):
+                out.append(out[start + k])
+    if len(out) != out_size:
+        raise ValueError(f"LZ4 block decoded to {len(out)} bytes, expected {out_size}")
+    return bytes(out)
+
+
+def _try_load_lz4():
+    for cand in (os.environ.get("KYL4_LZ4_LIB"), ctypes.util.find_library("lz4"), "liblz4.so.1"):
+        if not cand:
+            continue
+        try:
+            lib = ctypes.CDLL(cand)
+            lib.LZ4_decompress_safe.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib.LZ4_decompress_safe.restype = ctypes.c_int
+            return lib
+        except OSError:
+            continue
+    return None
+
+
+def _try_load_zstd():
+    for cand in (os.environ.get("KYL4_ZSTD_LIB"), ctypes.util.find_library("zstd"), "libzstd.so.1"):
+        if not cand:
+            continue
+        try:
+            lib = ctypes.CDLL(cand)
+            lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+            lib.ZSTD_decompress.restype = ctypes.c_size_t
+            return lib
+        except OSError:
+            continue
+    return None
+
+
+def _zstd_decompress_py(raw: bytes) -> bytes:
+    try:
+        from compression import zstd  # Python 3.14+ stdlib (bundled in KytyPS5 AppImage)
+        return zstd.decompress(raw)
+    except ImportError as exc:
+        raise RuntimeError("Neither libzstd.so.1 nor Python 3.14 compression.zstd is available") from exc
 
 
 class ZarArchive:
@@ -54,16 +132,10 @@ class ZarArchive:
         self.entries = list(struct.iter_unpack(">4I", self.tree))
 
         if self.version == KYL4_VERSION:
-            lib = ctypes.CDLL(os.environ.get("KYL4_LZ4_LIB") or ctypes.util.find_library("lz4") or "liblz4.so.1")
-            lib.LZ4_decompress_safe.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-            lib.LZ4_decompress_safe.restype = ctypes.c_int
-            self._lz4 = lib
+            self._lz4 = _try_load_lz4()
             self._zstd = None
         else:
-            lib = ctypes.CDLL(os.environ.get("KYL4_ZSTD_LIB") or ctypes.util.find_library("zstd") or "libzstd.so.1")
-            lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
-            lib.ZSTD_decompress.restype = ctypes.c_size_t
-            self._zstd = lib
+            self._zstd = _try_load_zstd()
             self._lz4 = None
 
     def close(self) -> None:
@@ -107,16 +179,24 @@ class ZarArchive:
         raw = self.fp.read(comp_size)
         if comp_size == BLOCK_SIZE:
             return raw
-        out = ctypes.create_string_buffer(BLOCK_SIZE)
-        if self._lz4 is not None:
-            got = self._lz4.LZ4_decompress_safe(raw, out, comp_size, BLOCK_SIZE)
-            if got != BLOCK_SIZE:
-                raise RuntimeError(f"LZ4 decompress failed at block {block_idx}: {got}")
-        else:
+        if self.version == KYL4_VERSION:
+            if self._lz4 is not None:
+                out = ctypes.create_string_buffer(BLOCK_SIZE)
+                got = self._lz4.LZ4_decompress_safe(raw, out, comp_size, BLOCK_SIZE)
+                if got != BLOCK_SIZE:
+                    raise RuntimeError(f"LZ4 decompress failed at block {block_idx}: {got}")
+                return out.raw
+            return _lz4_block_py(raw, BLOCK_SIZE)
+        if self._zstd is not None:
+            out = ctypes.create_string_buffer(BLOCK_SIZE)
             got = self._zstd.ZSTD_decompress(out, BLOCK_SIZE, raw, comp_size)
             if got != BLOCK_SIZE:
                 raise RuntimeError(f"ZSTD decompress failed at block {block_idx}: {got}")
-        return out.raw
+            return out.raw
+        dec = _zstd_decompress_py(raw)
+        if len(dec) != BLOCK_SIZE:
+            raise RuntimeError(f"ZSTD decompress failed at block {block_idx}: {len(dec)}")
+        return dec
 
     def read_file(self, off: int, size: int) -> bytes:
         chunks = []
@@ -169,6 +249,8 @@ def verify_mfsr2b_prx(data: bytes) -> dict:
 
 def extract_from_source(source: pathlib.Path) -> tuple[bytes, dict]:
     param_info = {}
+    if not source.exists():
+        raise FileNotFoundError(f"Source not found: {source}")
     if source.is_dir():
         hits = list(source.rglob(TARGET_BASENAME))
         if not hits:
@@ -186,6 +268,11 @@ def extract_from_source(source: pathlib.Path) -> tuple[bytes, dict]:
             except Exception:
                 pass
         return prx_bytes, param_info
+
+    with source.open("rb") as fh:
+        head = fh.read(4)
+    if head == SELF_MAGIC:
+        return source.read_bytes(), param_info
 
     zar = ZarArchive(source)
     try:
@@ -211,20 +298,36 @@ def extract_from_source(source: pathlib.Path) -> tuple[bytes, dict]:
         zar.close()
 
 
+def _default_out_dir() -> pathlib.Path:
+    data_root = os.environ.get("KYTYPS5_DATA_ROOT")
+    if data_root:
+        return pathlib.Path(data_root) / "qssr"
+    xdg = os.environ.get("XDG_DATA_HOME") or str(pathlib.Path.home() / ".local/share")
+    return pathlib.Path(xdg) / "KytyPS5-Beta/qssr"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("source", type=pathlib.Path, help="Control Resonant .lz4.zar/.zar archive or unpacked directory")
+    ap.add_argument(
+        "source",
+        type=pathlib.Path,
+        help="User-supplied libScePsmlMfsr2b.prx, Control Resonant .lz4.zar/.zar archive, or unpacked directory",
+    )
     ap.add_argument(
         "--out",
         type=pathlib.Path,
-        default=pathlib.Path.home() / ".local/share/KytyPS5-Beta/qssr",
-        help="Destination directory for extracted QSSR PRX and manifest",
+        default=_default_out_dir(),
+        help="Destination directory for QSSR PRX and manifest",
     )
     args = ap.parse_args()
 
-    prx_bytes, param_info = extract_from_source(args.source)
-    meta = verify_mfsr2b_prx(prx_bytes)
-    meta["source"] = str(args.source)
+    try:
+        prx_bytes, param_info = extract_from_source(args.source.expanduser().resolve())
+        meta = verify_mfsr2b_prx(prx_bytes)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    meta["source_name"] = args.source.name
     if param_info:
         meta["game"] = param_info
 
@@ -235,9 +338,11 @@ def main() -> int:
     os.replace(tmp_path, prx_path)
 
     manifest_path = args.out / "qssr.json"
-    manifest_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    tmp_manifest = args.out / "qssr.json.tmp"
+    tmp_manifest.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_manifest, manifest_path)
 
-    print(f"Extracted QSSR -> {prx_path}")
+    print(f"Installed QSSR -> {prx_path}")
     print(f"  Size:       {meta['size']} bytes")
     print(f"  SHA-256:    {meta['sha256']}")
     if param_info:

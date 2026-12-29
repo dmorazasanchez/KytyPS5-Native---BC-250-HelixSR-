@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Create only beta-owned writable state; rebind exact-SHA manual profiles on this host."""
-import fcntl, hashlib, json, os, re, shutil, struct, sys, tempfile, time, zipfile
+import fcntl, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
 
 bundle = Path(os.environ['KYTYPS5_BUNDLE_ROOT'])
@@ -350,6 +350,32 @@ def setup_lossless(source):
     shutil.copy2(src, dest)
     print('Imported your Lossless.dll for Lossless Scaling frame generation: ' + str(dest))
 
+
+def qssr_prx():
+    """The user-supplied QSSR PRX (libScePsmlMfsr2b.prx), if present."""
+    env = os.environ.get('KYTY_QSSR_PRX')
+    if env and Path(env).is_file():
+        return Path(env)
+    installed = data / 'qssr/libScePsmlMfsr2b.prx'
+    if installed.is_file():
+        return installed
+    return None
+
+
+def setup_qssr(source):
+    """Import or extract a user-supplied libScePsmlMfsr2b.prx (direct PRX, Control Resonant .zar/.lz4.zar, or folder)."""
+    src = Path(source).expanduser().resolve()
+    if not src.exists():
+        raise SystemExit(f'QSSR source not found: {src}')
+    extractor = bundle / 'tools/qssr/extract-qssr.py'
+    if not extractor.is_file():
+        extractor = Path(__file__).resolve().parents[2] / 'tools/qssr/extract-qssr.py'
+    if not extractor.is_file():
+        raise SystemExit('QSSR extractor script (tools/qssr/extract-qssr.py) is missing from this package.')
+    res = subprocess.run([sys.executable, '-I', str(extractor), str(src), '--out', str(data / 'qssr')], check=False)
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+
 def astro(game_arg):
     sys.path.insert(0, str(bundle / 'tools/upscaler-scan'))
     from kyty_upscaler_scan import game
@@ -638,4 +664,6 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['--mako-config']: mako_config()
     elif sys.argv[1:] == ['--lossless']: print(lossless_dll() or '')
     elif len(sys.argv) == 3 and sys.argv[1] == '--setup-lossless': setup_lossless(sys.argv[2])
-    else: raise SystemExit('Usage: prepare-runtime.py --init | --astro GAME | --title GAME | --gta-profile SCAN | --mako-config | --lossless | --setup-lossless DLL | --hlx-skip-guard HLX_HOME | --hlx-vk-skip-retry HLX_HOME')
+    elif sys.argv[1:] == ['--qssr']: print(qssr_prx() or '')
+    elif len(sys.argv) == 3 and sys.argv[1] == '--setup-qssr': setup_qssr(sys.argv[2])
+    else: raise SystemExit('Usage: prepare-runtime.py --init | --astro GAME | --title GAME | --gta-profile SCAN | --mako-config | --lossless | --setup-lossless DLL | --qssr | --setup-qssr PATH | --hlx-skip-guard HLX_HOME | --hlx-vk-skip-retry HLX_HOME')

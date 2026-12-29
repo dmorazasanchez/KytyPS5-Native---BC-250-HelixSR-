@@ -899,7 +899,7 @@ internal sealed partial class ConsoleWindow
 
     private static string Describe(string id) => id switch
     {
-        "upscaler" => "Automatic: HLX / FSR 4 replaces the game's upscaler once Kyty has verified its inputs (games whose interface was identified); other games keep theirs. Or force the game's reconstruction or an HLX path. Games on PSSR inputs can switch between HLX FSR 4 and DLSS live in the PS menu; in other games a change applies at the next launch.",
+        "upscaler" => "Automatic: HLX / FSR 4 replaces the game's upscaler once Kyty has verified its inputs; other games keep theirs. QSSR (Native ML) runs Sony's QSSR inline on BC-250 compute (~164 MiB at 4K, zero staging copies) using your own libScePsmlMfsr2b.prx (add it in Settings → Updates or via --setup-qssr). Games on PSSR inputs can switch between QSSR, HLX FSR 4 and DLSS live in the PS menu.",
         "KYTY_NATIVE_PSSR" => "Select the game inputs HelixSR uses on the next launch. Auto uses the game's PSSR inputs where they are available, with live changes in the PS menu and every frame generation method. TAA is the older route, with FSR 3 frame generation only.",
         "KYTY_FRAMEGEN_RECONSTRUCT" => "Use motion and depth visibility to recover edges on generated 1440p frames at 4K. Auto enables this for the optimized PPSA38500 profile.",
         "KYTY_PRESENT_TILED_IMPORT" => "Import compatible display buffers directly. Auto enables this for the optimized PPSA38500 profile.",

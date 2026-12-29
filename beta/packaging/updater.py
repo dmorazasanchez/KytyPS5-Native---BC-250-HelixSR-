@@ -637,6 +637,105 @@ def appimage_status() -> dict[str, Any]:
     }
 
 
+def inspect_qssr_prx(prx_path: Path) -> dict[str, Any]:
+    """Inspect a user-supplied libScePsmlMfsr2b.prx (never bundled)."""
+    info: dict[str, Any] = {
+        'installed': False,
+        'path': str(prx_path),
+        'size': 0,
+        'sha256': None,
+        'default_weight_set': None,
+        'source_game': None,
+    }
+    if not prx_path.is_file():
+        return info
+    try:
+        st = prx_path.stat()
+        info['size'] = st.st_size
+        if st.st_size < 64:
+            return info
+        raw = prx_path.read_bytes()
+        if raw[:4] != b'\x54\x14\xf5\xee':
+            return info
+        if b'libScePsmlMfsr2b' not in raw or b'sce::Psml::Mfsr2b::dispatch: ' not in raw:
+            return info
+        info['installed'] = True
+        info['sha256'] = hashlib.sha256(raw).hexdigest()
+        for cand in (b'r44_eoie_3d_2p_171', b'r44_eoie_02'):
+            if cand in raw:
+                info['default_weight_set'] = cand.decode('ascii')
+                break
+        manifest_path = prx_path.with_name('qssr.json')
+        if manifest_path.is_file():
+            try:
+                m = json.loads(manifest_path.read_text(encoding='utf-8'))
+                if isinstance(m, dict):
+                    if m.get('default_weight_set'):
+                        info['default_weight_set'] = str(m['default_weight_set'])
+                    game = m.get('game')
+                    if isinstance(game, dict) and game.get('title_name'):
+                        tid = game.get('title_id') or ''
+                        info['source_game'] = f"{game['title_name']} ({tid})" if tid else str(game['title_name'])
+            except (OSError, ValueError):
+                pass
+        return info
+    except OSError:
+        return info
+
+
+def import_qssr(source: Path, emit: Emitter | None = None) -> dict[str, Any]:
+    emit = emit or Emitter(False)
+    lock = _updater_lock()
+    try:
+        src = source.expanduser().resolve()
+        if not src.exists():
+            raise UpdaterError(f'QSSR source not found: {src}')
+        extractor = bundle_root() / 'tools/qssr/extract-qssr.py'
+        if not extractor.is_file():
+            extractor = Path(__file__).resolve().parents[2] / 'tools/qssr/extract-qssr.py'
+        if not extractor.is_file():
+            raise UpdaterError('QSSR extractor script (tools/qssr/extract-qssr.py) was not found in this package.')
+        dest_dir = data_root() / 'qssr'
+        emit.stage('installing', f'Verifying and installing QSSR PRX from {src.name}…')
+        proc = subprocess.run(
+            [sys.executable, '-I', str(extractor), str(src), '--out', str(dest_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in (proc.stdout or '').splitlines():
+            if line.strip():
+                emit.log(line)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or '').strip()
+            raise UpdaterError(err or f'QSSR import failed (exit {proc.returncode}).')
+        info = inspect_qssr_prx(dest_dir / 'libScePsmlMfsr2b.prx')
+        if not info['installed']:
+            raise UpdaterError('Imported file failed libScePsmlMfsr2b.prx verification.')
+        emit.stage('done', f"QSSR (libScePsmlMfsr2b.prx) installed to {info['path']}.")
+        return {'imported': True, 'qssr': info}
+    finally:
+        lock.close()
+
+
+def remove_qssr(emit: Emitter | None = None) -> dict[str, Any]:
+    emit = emit or Emitter(False)
+    lock = _updater_lock()
+    try:
+        qssr_dir = data_root() / 'qssr'
+        prx = qssr_dir / 'libScePsmlMfsr2b.prx'
+        manifest = qssr_dir / 'qssr.json'
+        removed = False
+        for p in (prx, manifest):
+            if p.is_file():
+                p.unlink()
+                removed = True
+        emit.stage('done', 'Removed user-supplied QSSR PRX.' if removed else 'No QSSR PRX was installed.')
+        return {'removed': removed, 'qssr': inspect_qssr_prx(prx)}
+    finally:
+        lock.close()
+
+
 def build_status() -> dict[str, Any]:
     up = data_root() / 'upscalers'
     fsr_dx12 = up / 'dlls/hlx/amd_fidelityfx_upscaler_dx12.dll'
@@ -703,6 +802,7 @@ def build_status() -> dict[str, Any]:
             'dxc_vk': str(dxc_vk) if dxc_vk.is_file() else None,
             'local_releases': find_local_helix_desktop_releases(),
         },
+        'qssr': inspect_qssr_prx(data_root() / 'qssr/libScePsmlMfsr2b.prx'),
         'last_check': cached_check,
     }
 
@@ -1658,6 +1758,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument('--dir', dest='release_dir', type=Path, required=True)
 
     sub.add_parser('rollback-helix-dlss', help='Restore the previous HLX DLSS DLL backup')
+
+    p_qssr = sub.add_parser('import-qssr', help='Import or extract a user-supplied libScePsmlMfsr2b.prx for QSSR')
+    p_qssr.add_argument('--source', type=Path, required=True)
+
+    sub.add_parser('remove-qssr', help='Remove the installed user-supplied QSSR PRX')
     return p
 
 
@@ -1717,6 +1822,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == 'rollback-helix-dlss':
             data = rollback_helix_dlss(emit=emit)
+            emit.result(True, data)
+            return 0
+        if args.command == 'import-qssr':
+            data = import_qssr(args.source, emit=emit)
+            emit.result(True, data)
+            return 0
+        if args.command == 'remove-qssr':
+            data = remove_qssr(emit=emit)
             emit.result(True, data)
             return 0
         raise UpdaterError(f'Unknown command: {args.command}')

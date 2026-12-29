@@ -286,7 +286,7 @@ bool EnsureLoaded() {
 
 	const std::string path = PrxPath();
 	if (path.empty()) {
-		std::fprintf(stderr, "[native QSSR] libScePsmlMfsr2b.prx not found (run tools/qssr/extract-qssr.py)\n");
+		std::fprintf(stderr, "[native QSSR] libScePsmlMfsr2b.prx not found (add your own via --setup-qssr or Settings > Updates)\n");
 		return false;
 	}
 	if (Mem::GetGemBacking() == nullptr) {
