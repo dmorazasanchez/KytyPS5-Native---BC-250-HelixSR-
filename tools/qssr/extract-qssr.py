@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Extract Sony's QSSR (libScePsmlMfsr2b.prx) from Control Resonant (KYL4/ZArchive or unpacked directory).
+
+Usage:
+  extract-qssr.py <source.lz4.zar | game_dir> [--out DIR]
+
+Default output directory: ~/.local/share/KytyPS5-Beta/qssr
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import struct
+import sys
+
+BLOCK_SIZE = 64 * 1024
+ZARCHIVE_MAGIC = 0x169F52D6
+KYL4_VERSION = 0x4B594C34
+ZSTD_VERSION = 0x61BF3A01
+SELF_MAGIC = b"\x54\x14\xf5\xee"
+TARGET_BASENAME = "libScePsmlMfsr2b.prx"
+
+
+class ZarArchive:
+    def __init__(self, path: pathlib.Path):
+        self.path = path
+        self.fp = open(path, "rb")
+        self.fp.seek(0, os.SEEK_END)
+        size = self.fp.tell()
+        if size < 144:
+            raise ValueError(f"{path}: file too small to be a ZArchive/KYL4")
+        self.fp.seek(size - 144)
+        footer = self.fp.read(144)
+        vals = struct.unpack(">12Q32sQ2I", footer)
+        self.sections = [(vals[i], vals[i + 1]) for i in range(0, 12, 2)]
+        self.version = vals[14]
+        magic = vals[15]
+        if magic != ZARCHIVE_MAGIC or self.version not in (KYL4_VERSION, ZSTD_VERSION):
+            raise ValueError(f"{path}: invalid ZArchive/KYL4 magic/version ({magic:#x}, {self.version:#x})")
+
+        self.fp.seek(self.sections[1][0])
+        self.records = self.fp.read(self.sections[1][1])
+        self.fp.seek(self.sections[2][0])
+        self.names = self.fp.read(self.sections[2][1])
+        self.fp.seek(self.sections[3][0])
+        self.tree = self.fp.read(self.sections[3][1])
+        self.entries = list(struct.iter_unpack(">4I", self.tree))
+
+        if self.version == KYL4_VERSION:
+            lib = ctypes.CDLL(os.environ.get("KYL4_LZ4_LIB") or ctypes.util.find_library("lz4") or "liblz4.so.1")
+            lib.LZ4_decompress_safe.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib.LZ4_decompress_safe.restype = ctypes.c_int
+            self._lz4 = lib
+            self._zstd = None
+        else:
+            lib = ctypes.CDLL(os.environ.get("KYL4_ZSTD_LIB") or ctypes.util.find_library("zstd") or "libzstd.so.1")
+            lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+            lib.ZSTD_decompress.restype = ctypes.c_size_t
+            self._zstd = lib
+            self._lz4 = None
+
+    def close(self) -> None:
+        self.fp.close()
+
+    def _name_at(self, off: int) -> str:
+        if off == 0x7FFFFFFF or off >= len(self.names):
+            return ""
+        n = self.names[off]
+        if n & 0x80:
+            n = (n & 0x7F) | (self.names[off + 1] << 7)
+            return self.names[off + 2 : off + 2 + n].decode("utf-8", "replace")
+        return self.names[off + 1 : off + 1 + n].decode("utf-8", "replace")
+
+    def list_files(self) -> list[tuple[str, int, int]]:
+        out: list[tuple[str, int, int]] = []
+
+        def walk(idx: int, prefix: str) -> None:
+            flag, a, b, c = self.entries[idx]
+            name = self._name_at(flag & 0x7FFFFFFF)
+            path = f"{prefix}/{name}" if prefix else name
+            if flag & 0x80000000:
+                off = a | ((c & 0xFFFF) << 32)
+                sz = b | ((c >> 16) << 32)
+                out.append((path, off, sz))
+            else:
+                for child in range(a, a + b):
+                    walk(child, path)
+
+        walk(0, "")
+        return out
+
+    def _read_block(self, block_idx: int) -> bytes:
+        rec_off = (block_idx // 16) * 40
+        base = struct.unpack_from(">Q", self.records, rec_off)[0]
+        sub = block_idx % 16
+        for i in range(sub):
+            base += struct.unpack_from(">H", self.records, rec_off + 8 + i * 2)[0] + 1
+        comp_size = struct.unpack_from(">H", self.records, rec_off + 8 + sub * 2)[0] + 1
+        self.fp.seek(self.sections[0][0] + base)
+        raw = self.fp.read(comp_size)
+        if comp_size == BLOCK_SIZE:
+            return raw
+        out = ctypes.create_string_buffer(BLOCK_SIZE)
+        if self._lz4 is not None:
+            got = self._lz4.LZ4_decompress_safe(raw, out, comp_size, BLOCK_SIZE)
+            if got != BLOCK_SIZE:
+                raise RuntimeError(f"LZ4 decompress failed at block {block_idx}: {got}")
+        else:
+            got = self._zstd.ZSTD_decompress(out, BLOCK_SIZE, raw, comp_size)
+            if got != BLOCK_SIZE:
+                raise RuntimeError(f"ZSTD decompress failed at block {block_idx}: {got}")
+        return out.raw
+
+    def read_file(self, off: int, size: int) -> bytes:
+        chunks = []
+        pos = off
+        left = size
+        while left > 0:
+            blk = self._read_block(pos // BLOCK_SIZE)
+            in_blk = pos % BLOCK_SIZE
+            take = min(BLOCK_SIZE - in_blk, left)
+            chunks.append(blk[in_blk : in_blk + take])
+            pos += take
+            left -= take
+        return b"".join(chunks)
+
+
+def verify_mfsr2b_prx(data: bytes) -> dict:
+    if len(data) < 64 or data[:4] != SELF_MAGIC:
+        raise ValueError("Extracted file does not have a valid PS5 SELF header")
+    required_strings = [
+        b"libScePsmlMfsr2b",
+        b"sce::Psml::Mfsr2b::dispatch: ",
+        b"sce::Psml::Mfsr2b::createContext: ",
+    ]
+    for s in required_strings:
+        if s not in data:
+            raise ValueError(f"Missing expected MFSR2b marker {s!r}")
+    weight_sets = []
+    for cand in (b"r44_eoie_3d_2p_171", b"r44_eoie_02"):
+        if cand in data:
+            weight_sets.append(cand.decode("ascii"))
+    return {
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size": len(data),
+        "weight_sets": weight_sets,
+        "default_weight_set": "r44_eoie_3d_2p_171" if "r44_eoie_3d_2p_171" in weight_sets else (weight_sets[0] if weight_sets else ""),
+        "exports": {
+            "init": "qK6Ll0jePDs",
+            "getSharedResourcesInitRequirement": "P8Nv6GNg6Ik",
+            "createSharedResources": "xzuzGRZyEtc",
+            "releaseSharedResources": "gSu+8EdfrVI",
+            "getContextInitRequirement": "+f2lu7RLR8w",
+            "createContext": "TYJO30eBgDU",
+            "releaseContext": "SRRwSchoJ8Q",
+            "dispatch": "PZazHznDmRk",
+            "dispatchEx": "CnQ0Rc59TBY",
+            "dispatchAsync": "YunkoDVGHH4",
+        },
+    }
+
+
+def extract_from_source(source: pathlib.Path) -> tuple[bytes, dict]:
+    param_info = {}
+    if source.is_dir():
+        hits = list(source.rglob(TARGET_BASENAME))
+        if not hits:
+            raise FileNotFoundError(f"{TARGET_BASENAME} not found under {source}")
+        prx_bytes = hits[0].read_bytes()
+        param_hits = list(source.rglob("param.json"))
+        if param_hits:
+            try:
+                p = json.loads(param_hits[0].read_text(encoding="utf-8", errors="ignore"))
+                param_info = {
+                    "title_id": p.get("titleId", ""),
+                    "content_version": p.get("contentVersion", ""),
+                    "title_name": p.get("localizedParameters", {}).get("en-US", {}).get("titleName", ""),
+                }
+            except Exception:
+                pass
+        return prx_bytes, param_info
+
+    zar = ZarArchive(source)
+    try:
+        files = zar.list_files()
+        prx_match = [f for f in files if f[0].lower().endswith("/" + TARGET_BASENAME.lower()) or f[0].lower() == TARGET_BASENAME.lower()]
+        if not prx_match:
+            raise FileNotFoundError(f"{TARGET_BASENAME} not found inside {source}")
+        path, off, sz = prx_match[0]
+        prx_bytes = zar.read_file(off, sz)
+        param_match = [f for f in files if f[0].lower().endswith("/sce_sys/param.json") or f[0].lower() == "sce_sys/param.json"]
+        if param_match:
+            try:
+                p = json.loads(zar.read_file(param_match[0][1], param_match[0][2]).decode("utf-8", "ignore"))
+                param_info = {
+                    "title_id": p.get("titleId", ""),
+                    "content_version": p.get("contentVersion", ""),
+                    "title_name": p.get("localizedParameters", {}).get("en-US", {}).get("titleName", ""),
+                }
+            except Exception:
+                pass
+        return prx_bytes, param_info
+    finally:
+        zar.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("source", type=pathlib.Path, help="Control Resonant .lz4.zar/.zar archive or unpacked directory")
+    ap.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=pathlib.Path.home() / ".local/share/KytyPS5-Beta/qssr",
+        help="Destination directory for extracted QSSR PRX and manifest",
+    )
+    args = ap.parse_args()
+
+    prx_bytes, param_info = extract_from_source(args.source)
+    meta = verify_mfsr2b_prx(prx_bytes)
+    meta["source"] = str(args.source)
+    if param_info:
+        meta["game"] = param_info
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    prx_path = args.out / TARGET_BASENAME
+    tmp_path = args.out / (TARGET_BASENAME + ".tmp")
+    tmp_path.write_bytes(prx_bytes)
+    os.replace(tmp_path, prx_path)
+
+    manifest_path = args.out / "qssr.json"
+    manifest_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    print(f"Extracted QSSR -> {prx_path}")
+    print(f"  Size:       {meta['size']} bytes")
+    print(f"  SHA-256:    {meta['sha256']}")
+    if param_info:
+        print(f"  Source:     {param_info.get('title_name')} ({param_info.get('title_id')} {param_info.get('content_version')})")
+    print(f"  Weights:    {', '.join(meta['weight_sets'])} (default: {meta['default_weight_set']})")
+    print(f"  Manifest:   {manifest_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

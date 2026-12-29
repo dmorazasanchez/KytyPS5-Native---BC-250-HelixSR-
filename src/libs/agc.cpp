@@ -78,6 +78,8 @@ namespace Gen5Driver {
 static constexpr uint64_t DriverDmemBase = 0x0fe0000000ull;
 static constexpr uint32_t DriverDmemSize = 0x200000;
 static constexpr uint32_t AgcDmemOffset  = 0x40000;
+// Clean-room 16-byte fill compute shader for AgcCbFillMemory (6nths4DHNrs), 256-byte aligned.
+static constexpr uint32_t Fill16ShaderOffset = AgcDmemOffset + 0x200;
 // The active-workload masks, one u64 per workload stream (32): libSceAgcDriver's sub-region 2 of
 // this region (offset 0x3a000, 0x200 bytes, in the 2 MiB layout), zeroed with the region.
 static constexpr uint32_t WorkloadDmemOffset = 0x3a000;
@@ -2413,6 +2415,41 @@ uint32_t* KYTY_SYSV_ABI AgcCbSetUcRegistersDirect(CommandBuffer*                
 	         reinterpret_cast<uint64_t>(regs), num_regs);
 
 	return set_registers_direct(buf, regs, num_regs, Pm4::IT_SET_UCONFIG_REG);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcCbFillMemory(CommandBuffer* buf, uint64_t dst_address,
+                                        const uint64_t* pattern, uint64_t size_bytes) {
+	PRINT_NAME();
+
+	if (buf == nullptr || pattern == nullptr || size_bytes < 16u) {
+		return nullptr;
+	}
+
+	const uint64_t shader_va = Gen5Driver::DriverDmemBase + Gen5Driver::Fill16ShaderOffset;
+	const uint32_t pgm[2]    = {static_cast<uint32_t>(shader_va >> 8u), static_cast<uint32_t>(shader_va >> 40u)};
+	// Wave64, 8 VGPRs (granularity 4 -> 1), 16 SGPRs (1), denormals 0xc0, DX10_CLAMP, MEM_ORDERED.
+	const uint32_t rsrc12[2] = {1u | (1u << 6u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u),
+	                            (9u << 1u) | (1u << 7u)}; // 9 user SGPRs, TGID_X_EN
+	const uint32_t rsrc3     = 0u;
+	const uint32_t start_num[6] = {0u, 0u, 0u, 256u, 1u, 1u};
+	uint32_t       user[9];
+	user[0] = static_cast<uint32_t>(dst_address);
+	user[1] = static_cast<uint32_t>((dst_address >> 32u) & 0xffffu) | 0x00100000u; // STRIDE=16
+	user[2] = static_cast<uint32_t>(size_bytes >> 4u);                             // NUM_RECORDS
+	user[3] = 0x0004bfacu; // OOB_SELECT=0 (NUM_RECORDS), TYPE=BUF, DST_SEL=XYZW, FORMAT=32x4
+	std::memcpy(&user[4], pattern, 16u);
+	user[8] = static_cast<uint32_t>((size_bytes + 0xffffu) >> 16u); // 64 KiB blocks
+
+	auto* first = AgcCbSetShRegisterRangeDirect(buf, 0x20Cu, pgm, 2);
+	if (first == nullptr) {
+		return nullptr;
+	}
+	AgcCbSetShRegisterRangeDirect(buf, 0x212u, rsrc12, 2);
+	AgcCbSetShRegisterRangeDirect(buf, 0x228u, &rsrc3, 1);
+	AgcCbSetShRegisterRangeDirect(buf, 0x204u, start_num, 6);
+	AgcCbSetShRegisterRangeDirect(buf, 0x240u, user, 9);
+	AgcCbDispatch(buf, 16u, 1u, 1u, 0u);
+	return first;
 }
 
 int KYTY_SYSV_ABI AgcDebugRaiseException(uint32_t exception_id) {
@@ -6220,6 +6257,15 @@ int Initialize() {
 	std::memcpy(reinterpret_cast<void*>(function_table), functions.data(), sizeof(functions));
 	std::memcpy(reinterpret_cast<void*>(code_address), validator.data(), sizeof(validator));
 	std::memcpy(reinterpret_cast<void*>(base), descriptor.data(), sizeof(descriptor));
+	// gfx1013 wave64 16-byte pattern fill compute shader for AgcCbFillMemory (6nths4DHNrs):
+	// s[0:3]=V#, s[4:7]=16B pattern, s8=64KiB blocks, s9=tgid.x, v0=tid.x (256 threads x 16 groups).
+	static constexpr std::array<uint32_t, 17> fill16_shader {
+	    0xbf068008u, 0xbf85000eu, 0x8f0a8809u, 0x4a02000au, 0x7e040204u, 0x7e060205u,
+	    0x7e080206u, 0x7e0a0207u, 0xbe8b0308u, 0xe0782000u, 0x80000201u, 0x4a0202ffu,
+	    0x00001000u, 0x808b810bu, 0xbf07800bu, 0xbf85fff9u, 0xbf810000u,
+	};
+	std::memcpy(reinterpret_cast<void*>(DriverDmemBase + Fill16ShaderOffset), fill16_shader.data(),
+	            sizeof(fill16_shader));
 	// The active-workload masks (WorkloadDmemOffset) start zeroed with the region.
 	Gen5::workload_streams_init();
 	AgcWords::Gen5::workload_streams_init(); // KYTY_AGC_WORDS's copy keeps its own table

@@ -53,6 +53,7 @@
 	AGC_WORDS_FUNC("bxGoVxpdSPQ", GenW::AgcCbSetShRegisterRangeDirectGetSize);
 	AGC_WORDS_FUNC("UZbQjYAwwXM", GenW::AgcCbSetShRegistersDirect);
 	AGC_WORDS_FUNC("03RZmELWWzw", GenW::AgcCbSetUcRegistersDirect);
+	AGC_WORDS_FUNC("6nths4DHNrs", GenW::AgcCbFillMemory);
 	AGC_WORDS_FUNC("wr23dPKyWc0", GenW::AgcCbReleaseMem);
 	AGC_WORDS_FUNC("hL7C0IRpWZI", GenW::AgcCbQueueEndOfPipeActionGetSize);
 	AGC_WORDS_FUNC("T6xuVw0KUJo", GenW::AgcDebugRaiseException);

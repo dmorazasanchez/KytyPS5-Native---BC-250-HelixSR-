@@ -60,8 +60,9 @@ static RenderContext*& g_renderer = AgcRendererSlot();
 
 // libSceAgcDriver's DMEM layout, which the builders address (libs/agc.cpp owns the region).
 namespace Gen5Driver {
-static constexpr uint64_t DriverDmemBase = 0x0fe0000000ull;
+static constexpr uint64_t DriverDmemBase     = 0x0fe0000000ull;
 static constexpr uint32_t WorkloadDmemOffset = 0x3a000;
+static constexpr uint32_t Fill16ShaderOffset = 0x40200;
 } // namespace Gen5Driver
 
 // Logs each call's arguments when true.
@@ -2506,6 +2507,40 @@ uint32_t* KYTY_SYSV_ABI AgcCbSetUcRegistersDirect(CommandBuffer*                
 	         reinterpret_cast<uint64_t>(regs), num_regs);
 
 	return set_registers_direct(buf, regs, num_regs, Pm4::IT_SET_UCONFIG_REG);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcCbFillMemory(CommandBuffer* buf, uint64_t dst_address,
+                                        const uint64_t* pattern, uint64_t size_bytes) {
+	PRINT_NAME();
+
+	if (buf == nullptr || pattern == nullptr || size_bytes < 16u) {
+		return nullptr;
+	}
+
+	const uint64_t shader_va    = Gen5Driver::DriverDmemBase + Gen5Driver::Fill16ShaderOffset;
+	const uint32_t pgm[2]       = {static_cast<uint32_t>(shader_va >> 8u), static_cast<uint32_t>(shader_va >> 40u)};
+	const uint32_t rsrc12[2]    = {1u | (1u << 6u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u),
+	                               (9u << 1u) | (1u << 7u)};
+	const uint32_t rsrc3        = 0u;
+	const uint32_t start_num[6] = {0u, 0u, 0u, 256u, 1u, 1u};
+	uint32_t       user[9];
+	user[0] = static_cast<uint32_t>(dst_address);
+	user[1] = static_cast<uint32_t>((dst_address >> 32u) & 0xffffu) | 0x00100000u;
+	user[2] = static_cast<uint32_t>(size_bytes >> 4u);
+	user[3] = 0x0004bfacu;
+	std::memcpy(&user[4], pattern, 16u);
+	user[8] = static_cast<uint32_t>((size_bytes + 0xffffu) >> 16u);
+
+	auto* first = AgcCbSetShRegisterRangeDirect(buf, 0x20Cu, pgm, 2);
+	if (first == nullptr) {
+		return nullptr;
+	}
+	AgcCbSetShRegisterRangeDirect(buf, 0x212u, rsrc12, 2);
+	AgcCbSetShRegisterRangeDirect(buf, 0x228u, &rsrc3, 1);
+	AgcCbSetShRegisterRangeDirect(buf, 0x204u, start_num, 6);
+	AgcCbSetShRegisterRangeDirect(buf, 0x240u, user, 9);
+	AgcCbDispatch(buf, 16u, 1u, 1u, 0u);
+	return first;
 }
 
 int KYTY_SYSV_ABI AgcDebugRaiseException(uint32_t exception_id) {

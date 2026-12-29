@@ -964,6 +964,47 @@ void KYTY_SYSV_ABI sincos(double x, double* sinp, double* cosp) {
 	}
 }
 
+float KYTY_SYSV_ABI exp2f(float x) {
+	return std::exp2(x);
+}
+
+int KYTY_SYSV_ABI isfinitef(float x) {
+	return std::isfinite(x) ? 1 : 0;
+}
+
+int KYTY_SYSV_ABI isinff(float x) {
+	return std::isinf(x) ? 1 : 0;
+}
+
+uint32_t KYTY_SYSV_ABI std_max_4u(const uint32_t* first, const uint32_t* last) {
+	if (first == nullptr || first >= last) {
+		return 0;
+	}
+	uint32_t best = *first++;
+	while (first < last) {
+		if (*first > best) {
+			best = *first;
+		}
+		++first;
+	}
+	return best;
+}
+
+const uint64_t* KYTY_SYSV_ABI std_find_trivial_8(const uint64_t* first, const uint64_t* last,
+                                                 uint64_t value) {
+	if (first == nullptr) {
+		return last;
+	}
+	while (first < last && *first != value) {
+		++first;
+	}
+	return first;
+}
+
+void KYTY_SYSV_ABI operator_delete_sized(void* ptr, size_t /*size*/) {
+	std::free(ptr);
+}
+
 int KYTY_SYSV_ABI LibcHeapErrorReportForGame(uint64_t msp, uint64_t ptr, uint64_t error,
                                              uint64_t arg3, uint64_t arg4, uint64_t arg5) {
 	PRINT_NAME();
@@ -1006,7 +1047,14 @@ LIB_DEFINE(InitLibcInternal_1) {
 	LIB_FUNC("H8ya2H00jbI", LibcInternal::sin);
 	LIB_FUNC("2WE3BTYVwKM", LibcInternal::cos);
 	LIB_FUNC("jMB7EFyu30Y", LibcInternal::sincos);
+	LIB_FUNC("wuAQt-j+p4o", LibcInternal::exp2f);
+	LIB_FUNC("Q8pvJimUWis", LibcInternal::isfinitef);
+	LIB_FUNC("rDMyAf1Jhug", LibcInternal::isinff);
+	LIB_FUNC("fxmF53LHALE", LibcInternal::std_max_4u);
+	LIB_FUNC("3sssb+7Wn9M", LibcInternal::std_find_trivial_8);
+	LIB_FUNC("lYDzBVE5mZs", LibcInternal::operator_delete_sized);
 	LIB_FUNC("eLdDw6l0-bU", LibcInternal::snprintf);
+	LIB_FUNC("3BytPOQgVKc", LibcInternal::snprintf);
 
 	LIB_FUNC("L1SBTkC+Cvw", LibC::abort);
 	LIB_FUNC("tsvEmnenz48", LibC::cxa_atexit);

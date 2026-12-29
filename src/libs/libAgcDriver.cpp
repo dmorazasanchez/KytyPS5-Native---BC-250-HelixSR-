@@ -116,6 +116,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	AGC_FUNC("bxGoVxpdSPQ", Gen5::AgcCbSetShRegisterRangeDirectGetSize);
 	AGC_FUNC("UZbQjYAwwXM", Gen5::AgcCbSetShRegistersDirect);
 	AGC_FUNC("03RZmELWWzw", Gen5::AgcCbSetUcRegistersDirect);
+	AGC_FUNC("6nths4DHNrs", Gen5::AgcCbFillMemory);
 	AGC_FUNC("wr23dPKyWc0", Gen5::AgcCbReleaseMem);
 	AGC_FUNC("hL7C0IRpWZI", Gen5::AgcCbQueueEndOfPipeActionGetSize);
 	AGC_FUNC("T6xuVw0KUJo", Gen5::AgcDebugRaiseException);

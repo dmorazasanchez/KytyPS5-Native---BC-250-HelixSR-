@@ -124,6 +124,8 @@ uint32_t* KYTY_SYSV_ABI AgcCbSetShRegistersDirect(CommandBuffer*                
 uint32_t* KYTY_SYSV_ABI AgcCbSetUcRegistersDirect(CommandBuffer*                 buf,
                                                   const volatile ShaderRegister* regs,
                                                   uint32_t                       num_regs);
+uint32_t* KYTY_SYSV_ABI AgcCbFillMemory(CommandBuffer* buf, uint64_t dst_address,
+                                        const uint64_t* pattern, uint64_t size_bytes);
 uint32_t* KYTY_SYSV_ABI AgcCbReleaseMem(CommandBuffer* buf, uint8_t action, uint16_t gcr_cntl,
                                         uint8_t dst, uint8_t cache_policy,
                                         const volatile Label* address, uint8_t data_sel,
