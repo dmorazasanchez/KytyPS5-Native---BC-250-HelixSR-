@@ -1,27 +1,44 @@
-// FSR 3 frame generation (picture/framegen/fsr3) as the presenter drives it.
+// FSR 3 frame generation (picture/framegen/fsr3, with native KFD compute backend on BC-250) as the presenter drives it.
 #include "graphics/presentation/window/frameGenDriver.h"
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 
-#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/commandBuffer.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/picture/control/fsr3Settings.h"
 #include "graphics/picture/framegen/fsr3/generator.h"
+#include "graphics/picture/framegen/fsr3/generatorRules.h"
+#include "graphics/picture/framegen/kfd/engine.h"
+#include "graphics/presentation/window/directPresent.h"
 #include "graphics/presentation/window/frameGenGuides.h"
 #include "graphics/presentation/window/presentGpuTimes.h"
+#include "graphics/presentation/window/scanOutImage.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
+#include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics::FrameGen {
 namespace {
 
 namespace Fsr3 = Picture::FrameGen::Fsr3;
+namespace Kfd  = Picture::FrameGen::Kfd;
 
 const std::chrono::steady_clock::time_point g_started = std::chrono::steady_clock::now(); // set as the emulator is loaded
+
+bool KfdFrameGenWanted() {
+	if (const char* v = std::getenv("KYTY_FRAMEGEN_KFD"); v != nullptr && v[0] != '\0') {
+		return v[0] != '0';
+	}
+	return true;
+}
 
 // What outlives a generator: they come and go with the player's choice, the mode and the free memory.
 struct Kept {
@@ -47,9 +64,14 @@ Fsr3::Target Output(const Presenter::Frame& f) {
 
 class Fsr3Driver final: public Driver {
 public:
-	explicit Fsr3Driver(const DriverParts& parts): parts_(parts), generator_(parts.graphics, NewSetup(parts)) {}
+	explicit Fsr3Driver(const DriverParts& parts)
+	    : parts_(parts), generator_(parts.graphics, NewSetup(parts)),
+	      kfd_enabled_(KfdFrameGenWanted() && TheKept().settings.dump.dir.empty() && Kfd::Engine::Available()) {}
 
-	void Reset() override { generator_.Reset(); }
+	void Reset() override {
+		kfd_reset_ = true;
+		generator_.Reset();
+	}
 	void Retire() override {
 		generator_.Retire([this](uint64_t tick) { return parts_.scheduler.IsFree(tick); });
 	}
@@ -61,10 +83,203 @@ public:
 	void Submitted(uint64_t tick) override;
 
 private:
+	std::optional<Kfd::Surface> ImportFrame(Frame& frame, bool for_write);
+	bool                        TryKfdGenerate(Frame& real, Between* out);
+
 	const DriverParts parts_;
 	Fsr3::Generator   generator_;
 	bool              dumping_ = false; // the commands that are being recorded copy a dump
+
+	// Native BC-250 KFD compute FSR 3.1.4 path (zero Vulkan submissions for fixed 2x SDR scan-out frames).
+	bool                         kfd_enabled_       = false;
+	bool                         kfd_failed_        = false;
+	bool                         kfd_reset_         = true;
+	uint64_t                     kfd_last_boundary_ = 0;
+	uint64_t                     kfd_guide_gen_     = 0;
+	uint64_t                     kfd_frame_id_      = 0;
+	uint32_t                     kfd_w_ = 0, kfd_h_ = 0, kfd_gw_ = 0, kfd_gh_ = 0, kfd_flags_ = 0;
+	Fsr3::DepthConvention        kfd_depth_;
+	std::unique_ptr<Kfd::Engine> kfd_engine_;
+	Kfd::SurfaceCache            kfd_surfaces_;
 };
+
+std::optional<Kfd::Surface> Fsr3Driver::ImportFrame(Frame& frame, bool for_write) {
+	if (frame.display == 0 || frame.scan_out.image == nullptr) return std::nullopt;
+	if (frame.present_tick != 0) parts_.scheduler.Wait(frame.present_tick);
+	const uint32_t w   = frame.image.extent.width;
+	const uint32_t h   = frame.image.extent.height;
+	const uint64_t key = (static_cast<uint64_t>(frame.display) << 32u) ^
+	                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkDeviceMemory>(frame.scan_out.memory)));
+	const bool wait_writer = !for_write && frame.lender == nullptr;
+	if (auto hit = kfd_surfaces_.Find(key, w, h, wait_writer, for_write)) return hit;
+
+	if (frame.lender != nullptr) {
+		std::vector<NativeGpu::NativeDmabufPiece> pieces;
+		if (frame.loan_address == 0 || frame.loan_size == 0 ||
+		    !NativeGpu::ShadowDmabufPieces(frame.loan_address, frame.loan_size, pieces) ||
+		    pieces.size() != 1 || pieces[0].len < frame.loan_size) {
+			return std::nullopt;
+		}
+		return kfd_surfaces_.Add(key, pieces[0].fd, pieces[0].bo_offset, w, h, false, false);
+	}
+
+	const DirectSurface surface = SurfaceOf(parts_.graphics, frame.scan_out, ExtentOf(frame));
+	if (surface.dmabuf_fd < 0) return std::nullopt;
+	auto imported = kfd_surfaces_.Add(key, surface.dmabuf_fd, surface.offset, w, h, wait_writer, for_write);
+	::close(surface.dmabuf_fd);
+	return imported;
+}
+
+bool Fsr3Driver::TryKfdGenerate(Frame& real, Between* out) {
+	if (!kfd_enabled_ || kfd_failed_) return false;
+	if (real.IsHdr() || real.image.format != vk::Format::eR8G8B8A8Unorm) {
+		if (kfd_engine_ != nullptr) {
+			kfd_engine_.reset();
+			kfd_surfaces_.Clear();
+			kfd_reset_ = true;
+		}
+		return false;
+	}
+	if (real.display == 0 || real.scan_out.image == nullptr) {
+		if (kfd_engine_ != nullptr) {
+			// A single overflow frame when direct scan-out budget is full: skip instead of creating a Vulkan FSR 3 context.
+			kfd_reset_ = true;
+			*out       = {};
+			return true;
+		}
+		return false;
+	}
+	const Picture::Size frame_size {real.image.extent.width, real.image.extent.height};
+	if (!Fsr3::LargeEnough(frame_size)) {
+		if (kfd_engine_ != nullptr) {
+			kfd_reset_ = true;
+			*out       = {};
+			return true;
+		}
+		return false;
+	}
+
+	Picture::FrameGen::GuideFrame f {};
+	if (!kGuides.take(kfd_last_boundary_, &f, real.fg_boundary)) {
+		kfd_reset_ = true;
+		*out       = {};
+		return true;
+	}
+	auto release_guides = [&] { kGuides.release(f.set); };
+
+	if (f.seq != kfd_last_boundary_ + 1 || f.reset) kfd_reset_ = true;
+	kfd_last_boundary_ = f.seq;
+
+	if (!Fsr3::GuidesUsable(f)) {
+		release_guides();
+		kfd_reset_ = true;
+		*out       = {};
+		return true;
+	}
+	uint64_t       guide_gen = 0;
+	const uint64_t guide_va  = NativeUpscaler::FgBufferVa(&guide_gen);
+	if (guide_va == 0) {
+		release_guides();
+		kfd_reset_ = true;
+		*out       = {};
+		return true;
+	}
+	if (guide_gen != kfd_guide_gen_) {
+		kfd_guide_gen_ = guide_gen;
+		kfd_reset_     = true;
+	}
+
+	const auto&         settings = TheKept().settings;
+	const Picture::Size work     = Fsr3::IsShrunk(frame_size, settings.working_height) ? Fsr3::ShrunkSize(frame_size, settings.working_height) : frame_size;
+	const uint32_t      depth_flags = kfd_depth_.Settled(kGuides.depth_flags(), kfd_engine_ != nullptr);
+	const uint32_t      gw          = std::max(f.capacity_w, f.depth.width);
+	const uint32_t      gh          = std::max(f.capacity_h, f.depth.height);
+
+	if (kfd_engine_ == nullptr || kfd_w_ != work.w || kfd_h_ != work.h || kfd_gw_ != gw || kfd_gh_ != gh || kfd_flags_ != depth_flags) {
+		kfd_engine_.reset();
+		kfd_surfaces_.Clear();
+		auto engine = std::make_unique<Kfd::Engine>();
+		if (!engine->Start(work.w, work.h, gw, gh, depth_flags, Fsr3::Fallbacks(settings))) {
+			release_guides();
+			kfd_failed_ = true;
+			std::fprintf(stderr, "[KFD FG] init failed (%ux%u, guides %ux%u, flags %u), falling back to Vulkan FSR 3\n",
+			             work.w, work.h, gw, gh, depth_flags);
+			*out = {};
+			return true;
+		}
+		kfd_engine_   = std::move(engine);
+		kfd_w_        = work.w;
+		kfd_h_        = work.h;
+		kfd_gw_       = gw;
+		kfd_gh_       = gh;
+		kfd_flags_    = depth_flags;
+		kfd_reset_    = true;
+		kfd_frame_id_ = 0;
+		NativeUpscaler::FgWorks();
+	}
+
+	const auto in_surf = ImportFrame(real, false);
+	if (!in_surf) {
+		release_guides();
+		kfd_engine_.reset();
+		kfd_surfaces_.Clear();
+		kfd_failed_ = true;
+		std::fprintf(stderr, "[KFD FG] failed to import input scan-out surface, falling back to Vulkan FSR 3\n");
+		*out = {};
+		return true;
+	}
+
+	Frame*                      generated = nullptr;
+	std::optional<Kfd::Surface> out_surf;
+	if (!kfd_reset_) {
+		generated = &NewGenerated(parts_.graphics, parts_.frames, real);
+		if (generated->display != 0 && generated->scan_out.image != nullptr) {
+			out_surf = ImportFrame(*generated, true);
+			if (!out_surf) {
+				parts_.frames.Release(generated);
+				generated = nullptr;
+			}
+		} else {
+			parts_.frames.Release(generated);
+			generated = nullptr;
+		}
+	}
+
+	const auto t0 = std::chrono::steady_clock::now();
+	const bool ok = kfd_engine_->Run(*in_surf, out_surf.value_or(Kfd::Surface {}), f, guide_va, kfd_reset_, real.IsLinear());
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	release_guides();
+
+	if (!ok) {
+		if (generated != nullptr) parts_.frames.Release(generated);
+		kfd_engine_.reset();
+		kfd_surfaces_.Clear();
+		kfd_failed_ = true;
+		std::fprintf(stderr, "[KFD FG] dispatch failed, falling back to Vulkan FSR 3\n");
+		*out = {};
+		return true;
+	}
+
+	if (TheKept().frames_told++ < 4 || kfd_frame_id_ % 1800 == 0) {
+		std::fprintf(stderr,
+		             "[KFD FG] frame %llu (boundary %llu): %ux%u -> %ux%u, guides %ux%u (1/%u), hudless=%u, %.2f ms%s\n",
+		             static_cast<unsigned long long>(kfd_frame_id_), static_cast<unsigned long long>(f.seq),
+		             frame_size.w, frame_size.h, work.w, work.h, f.depth.width, f.depth.height, f.factor,
+		             f.hudless_ok ? 1u : 0u, ms, kfd_reset_ ? " (history reset)" : "");
+	}
+
+	const bool shown = !kfd_reset_ && generated != nullptr;
+	kfd_frame_id_++;
+	kfd_reset_ = false;
+	if (shown) {
+		generated->present_tick = 0; // KFD submission already completed
+		*out                    = {.picture = generated, .given = true};
+		return true;
+	}
+	if (generated != nullptr) parts_.frames.Release(generated);
+	*out = {.picture = nullptr, .given = true};
+	return true;
+}
 
 Driver::Between Fsr3Driver::Generate(Frame& real) {
 	if (uint64_t& flips = TheKept().flips; ++flips <= 3 || flips % 600 == 0) {
@@ -74,8 +289,11 @@ Driver::Between Fsr3Driver::Generate(Frame& real) {
 		             static_cast<long long>(real.fg_boundary)); // (-1: it has none)
 	}
 	if (!CanBeInput(real)) {
-		generator_.Reset();
+		Reset();
 		return {};
+	}
+	if (Between kfd_out {}; TryKfdGenerate(real, &kfd_out)) {
+		return kfd_out;
 	}
 	generator_.SetHdr(real.IsHdr());
 	const vk::CommandBuffer command = parts_.scheduler.BeginCommand().Handle();

@@ -206,6 +206,13 @@ int RoleImages::File(uint64_t* bytes, uint64_t* number) const {
 	return Buffer().DupFd();
 }
 
+uint64_t RoleImages::Va(uint64_t* number) const {
+	const auto use = Enter();
+	if (!use) return 0;
+	if (number != nullptr) *number = buffer_.Number();
+	return Buffer().Va();
+}
+
 bool RoleImages::Take(uint64_t after, uint64_t want, GuideFrame* out) {
 	if (!sets.Take(after, want, out)) return false;
 	const auto picture = pictures.Of(out->seq);

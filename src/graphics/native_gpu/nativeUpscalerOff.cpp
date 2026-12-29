@@ -87,6 +87,7 @@ void FgFramesAre(Size) {}
 bool FgHasHudless() { return false; }
 uint32_t FgDepthFlags() { return 0; }
 int FgBufferFd(uint64_t*, uint64_t*) { return -1; }
+uint64_t FgBufferVa(uint64_t*) { return 0; }
 bool FgTake(uint64_t, FgFrame*, uint64_t) { return false; }
 void FgRelease(int) {}
 void FgAddDisplayBuffer(uint64_t, uint64_t) {}

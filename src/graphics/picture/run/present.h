@@ -37,6 +37,8 @@ bool     FgHasHudless();
 uint32_t FgDepthFlags();
 // The guide buffer while there is one (a new DMA-BUF fd the caller owns), else -1. `generation`: which one; they come and go.
 int      FgBufferFd(uint64_t* size, uint64_t* generation);
+// The guide buffer's KFD GPU virtual address while there is one, else 0.
+uint64_t FgBufferVa(uint64_t* generation = nullptr);
 // At a flip: the set of boundary `want` (whose picture that flip shows, FgFlipGuides), held until
 // FgRelease; older ones are dropped. `want` 0 (unknown): the newest complete set newer than `after`; kNoGuides: none.
 bool     FgTake(uint64_t after, FgFrame* out, uint64_t want = 0);

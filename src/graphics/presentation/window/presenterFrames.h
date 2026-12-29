@@ -36,6 +36,8 @@ struct Presenter::Frame {
 	uint32_t      display = 0;       // the display's buffer of it; 0: none
 	uint32_t      shown   = 0;       // flips that the display has not given back (FramePool's lock)
 	LentFrames*   lender  = nullptr; // it is a display buffer of the title's (lentFrames.h) and none of the pool's; `image` and `display` are that one
+	uint64_t      loan_address = 0;  // when `lender != nullptr`: guest VA of the title's display buffer
+	uint64_t      loan_size    = 0;  // when `lender != nullptr`: byte size of the title's display buffer
 
 	[[nodiscard]] bool IsHdr() const { return (source_flags & 4u) != 0; }
 	[[nodiscard]] bool IsLinear() const { return (source_flags & 8u) != 0; }

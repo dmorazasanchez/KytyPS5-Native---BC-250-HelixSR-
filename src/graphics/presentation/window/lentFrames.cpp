@@ -24,6 +24,8 @@ bool LentFrames::Import(Lent& lent, const Loan& loan) {
 	if (whole && ImportScanOutImage(m_graphics, pieces[0].fd, pieces[0].bo_offset, pieces[0].bo_size, loan.extent, loan.format, usage, &lent.frame.scan_out, &error)) {
 		auto& frame        = lent.frame;
 		frame.lender       = this;
+		frame.loan_address = loan.address;
+		frame.loan_size    = loan.size;
 		frame.display      = loan.buffer;
 		frame.image.image  = frame.scan_out.image;
 		frame.image.format = loan.format;
@@ -44,7 +46,9 @@ bool LentFrames::Import(Lent& lent, const Loan& loan) {
 }
 
 void LentFrames::Free(Lent& lent) {
-	lent.frame.display = 0; // (the display's buffer is the title's)
+	lent.frame.display      = 0; // (the display's buffer is the title's)
+	lent.frame.loan_address = 0;
+	lent.frame.loan_size    = 0;
 	lent.frame.FreeImage(m_graphics);
 	lent.buffer = 0;
 	lent.gone   = false;

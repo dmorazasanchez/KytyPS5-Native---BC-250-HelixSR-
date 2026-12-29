@@ -322,6 +322,7 @@ void FgFramesAre(Size size) { g_run.guides.Stage().FramesAre(size); }
 bool FgHasHudless() { return Adapters::Hud::HasWay(g_run.title.Profile()); }
 uint32_t FgDepthFlags() { return g_run.guides.DepthFlags(); }
 int FgBufferFd(uint64_t* size, uint64_t* generation) { return g_run.guides.Images().File(size, generation); }
+uint64_t FgBufferVa(uint64_t* generation) { return g_run.guides.Images().Va(generation); }
 bool FgTake(uint64_t after, FgFrame* out, uint64_t want) { return g_run.guides.Take(after, want, out, g_run.flips.Passed()); }
 void FgRelease(int set) { g_run.guides.Release(set); }
 void FgAddDisplayBuffer(uint64_t addr, uint64_t size) { g_run.flips.AddBuffer(addr, size); }

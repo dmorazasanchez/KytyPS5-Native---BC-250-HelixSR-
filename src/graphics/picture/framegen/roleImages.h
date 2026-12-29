@@ -128,7 +128,9 @@ public:
 	[[nodiscard]] const GuideLayout&      Layout() const { return layout_; }
 	[[nodiscard]] const Gpu::OwnedBuffer& Buffer() const { return buffer_.Buffer(); }
 	// PRESENT: a new DMA-BUF file of it, the caller's; -1: there is none. `number`: which buffer it is.
-	int File(uint64_t* bytes, uint64_t* number) const;
+	int      File(uint64_t* bytes, uint64_t* number) const;
+	// PRESENT (KFD): the buffer's KFD GPU virtual address while there is one; 0: none.
+	uint64_t Va(uint64_t* number = nullptr) const;
 
 	// GuideSets::Take, with the frame's picture without HUD if there is one.
 	bool Take(uint64_t after, uint64_t want, GuideFrame* out);

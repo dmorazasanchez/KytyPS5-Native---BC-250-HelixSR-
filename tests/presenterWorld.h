@@ -4,9 +4,11 @@
 #pragma once
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/commandBuffer.h"
+#include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/picture/base/base.h"
 #include "graphics/picture/framegen/errands.h"
 #include "graphics/picture/framegen/fsr3/generator.h"
+#include "graphics/picture/framegen/kfd/engine.h"
 #include "graphics/picture/framegen/mako/generator.h"
 #include "graphics/picture/framegen/native/generator.h"
 #include "graphics/picture/run/present.h"
@@ -15,8 +17,10 @@
 #include "graphics/presentation/makoModel.h"
 #include "graphics/presentation/presentLoop.h"
 #include "graphics/presentation/vrr.h"
+#include "graphics/presentation/window/directPresent.h"
 #include "graphics/presentation/window/frameGenPresenter.h"
 #include "graphics/presentation/window/handedQueue.h"
+#include "graphics/presentation/window/scanOutImage.h"
 
 #include <algorithm>
 #include <array>
@@ -227,6 +231,7 @@ void     FgFramesAre(Picture::Size size) {
 bool     FgHasHudless() { return false; }
 uint32_t FgDepthFlags() { return 0; }
 int      FgBufferFd(uint64_t*, uint64_t*) { return -1; }
+uint64_t FgBufferVa(uint64_t*) { return 0; }
 bool     FgTake(uint64_t, FgFrame*, uint64_t) { return false; }
 void     FgRelease(int set) { CHECK(g.sets.erase(set) == 1); }
 } // namespace Picture::Run
@@ -234,6 +239,26 @@ namespace Libs::Graphics::MakoModel {
 std::string HostPath() { return "/host"; }
 std::string HostPackage() { return "/package"; }
 } // namespace Libs::Graphics::MakoModel
+namespace Picture::FrameGen::Kfd {
+struct SurfaceCache::State {};
+SurfaceCache::SurfaceCache()  = default;
+SurfaceCache::~SurfaceCache() = default;
+void                   SurfaceCache::Clear() {}
+std::optional<Surface> SurfaceCache::Find(uint64_t, uint32_t, uint32_t, bool, bool) { return std::nullopt; }
+std::optional<Surface> SurfaceCache::Add(uint64_t, int, uint64_t, uint32_t, uint32_t, bool, bool) { return std::nullopt; }
+struct Engine::State {};
+Engine::Engine()  = default;
+Engine::~Engine() = default;
+bool Engine::Available() { return false; }
+bool Engine::Start(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, std::array<float, 3>) { return false; }
+bool Engine::Run(Surface, Surface, const GuideFrame&, uint64_t, bool, bool) { return false; }
+} // namespace Picture::FrameGen::Kfd
+namespace Libs::Graphics {
+DirectSurface SurfaceOf(GraphicContext&, const ScanOutImage&, vk::Extent2D) { return {}; }
+namespace NativeGpu {
+bool ShadowDmabufPieces(uint64_t, uint64_t, std::vector<NativeDmabufPiece>&) { return false; }
+} // namespace NativeGpu
+} // namespace Libs::Graphics
 
 // ---- The pool: an object goes round and comes back as another frame ----
 Frame* FramePool::Acquire(vk::Extent2D, vk::Format) {
