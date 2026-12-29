@@ -16,6 +16,7 @@
 #include "graphics/native_gpu/nativeOnly.h"
 #include "graphics/native_gpu/nativePm4.h"
 #include "graphics/native_gpu/nativePs5Regs.h"
+#include "graphics/native_gpu/nativeShaderPatches.h"
 #include "graphics/native_gpu/nativeRecord.h"
 #include "graphics/native_gpu/nativeScanShadow.h" // KYTY_NATIVE_GPU_SCAN_SHADOW (superkeka's scan beside the translator)
 #include "graphics/native_gpu/nativeStreamFlush.h"
@@ -2086,6 +2087,16 @@ public:
 		m_acb_stream.clear();
 		if (const char* bad = m_acb_pt_layout.Lay(scan.plan, 0, g, &m_acb_stream, true); bad != nullptr) {
 			return refuse(bad);
+		}
+		// KYTY_NATIVE_GPU_EMIT_STOP: the translator writes what the entry of the counting program reads in front of its dispatch, so a
+		// buffer with that program goes whole.
+		if (const uint64_t count = MeshEmit().count.load(std::memory_order_relaxed); count != 0) {
+			for (const DirectSpan& sp: m_acb_pt_layout.spans) {
+				const auto* w = reinterpret_cast<const uint32_t*>(sp.va);
+				if (std::find(w, w + sp.guest_dw, static_cast<uint32_t>(count >> 8u)) != w + sp.guest_dw) {
+					return refuse("the program KYTY_NATIVE_GPU_EMIT_STOP feeds");
+				}
+			}
 		}
 		for (const DirectSpan& sp: m_acb_pt_layout.spans) {
 			uint32_t bad_dw = 0;
