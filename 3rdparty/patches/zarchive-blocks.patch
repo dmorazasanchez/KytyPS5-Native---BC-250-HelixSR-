@@ -1,5 +1,5 @@
 diff --git a/include/zarchive/zarchivereader.h b/include/zarchive/zarchivereader.h
-index f64e4e2..c430f32 100644
+index f64e4e2..0374ce4 100644
 --- a/include/zarchive/zarchivereader.h
 +++ b/include/zarchive/zarchivereader.h
 @@ -45,6 +45,13 @@ public:
@@ -16,16 +16,17 @@ index f64e4e2..c430f32 100644
  
  private:
  	struct CacheBlock
-@@ -72,6 +79,7 @@ private:
+@@ -72,6 +79,8 @@ private:
  
  	ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
  
 +	void InitCache(); // Kyty
++	std::once_flag m_cacheOnce; // Kyty
  	CacheBlock* GetCachedBlock(uint64_t blockIndex);
  	CacheBlock* RecycleLRUBlock(uint64_t newBlockIndex);
  	void MarkBlockAsMRU(CacheBlock* block);
 diff --git a/src/zarchivereader.cpp b/src/zarchivereader.cpp
-index 788d587..a20d750 100644
+index 788d587..226ceec 100644
 --- a/src/zarchivereader.cpp
 +++ b/src/zarchivereader.cpp
 @@ -140,6 +140,11 @@ ZArchiveReader::ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::Comp
@@ -40,7 +41,15 @@ index 788d587..a20d750 100644
  	// init cache
  	uint64_t cacheSize = 1024 * 1024 * 16; // 16MiB (Kyty: several readers share it)
  	if ((cacheSize % _ZARCHIVE::COMPRESSED_BLOCK_SIZE) != 0)
-@@ -329,6 +334,8 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
+@@ -277,6 +282,7 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
+ 	if (offset >= fileSize)
+ 		return 0;
+ 	uint64_t bytesToRead = std::min(length, (fileSize - offset));
++	std::call_once(m_cacheOnce, &ZArchiveReader::InitCache, this); // Kyty
+ 
+ 	uint64_t rawReadOffset = fileOffset + offset;
+ 	uint64_t remainingBytes = bytesToRead;
+@@ -329,6 +335,8 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
  
  ZArchiveReader::CacheBlock* ZArchiveReader::GetCachedBlock(uint64_t blockIndex)
  {
@@ -49,7 +58,7 @@ index 788d587..a20d750 100644
  	auto it = m_blockLookup.find(blockIndex);
  	if (it != m_blockLookup.end())
  	{
-@@ -755,6 +762,8 @@ ZArchiveReader::CacheBlock* ZArchiveReader::AcquireBlock(uint64_t blockIndex)
+@@ -755,6 +763,8 @@ ZArchiveReader::CacheBlock* ZArchiveReader::AcquireBlock(uint64_t blockIndex)
  	if (blockIndex >= m_blockCount)
  		return nullptr;
  	std::unique_lock<std::mutex> _lock(m_accessMutex);
@@ -58,7 +67,7 @@ index 788d587..a20d750 100644
  	for (;;)
  	{
  		auto it = m_blockLookup.find(blockIndex);
-@@ -826,4 +835,37 @@ std::string_view ZArchiveReader::GetName(const std::vector<uint8_t>& nameTable,
+@@ -826,4 +836,37 @@ std::string_view ZArchiveReader::GetName(const std::vector<uint8_t>& nameTable,
  	if ((nameOffset + (uint32_t)nameLength) > nameTable.size())
  		return "";
  	return std::basic_string_view<char>((char*)nameTable.data() + nameOffset, nameLength);
