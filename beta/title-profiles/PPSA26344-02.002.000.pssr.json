@@ -5,7 +5,8 @@
  "note": [
   "eboot.bin sha256 0c5377bb... The game keeps \"this is a PS5 Pro\" in one byte (0x464a5e4) and compares it wherever it chooses; the reported console stays the base one.",
   "0xddead4 loads the PSSR library and makes its context; 0xc155a7 and 0xc3313b keep PSSR among the upscalers it may pick, with the base console's memory budgets and presets; 0xde065b lets a change of the display mode release PSSR and make it again.",
-  "The images are DCC compressed and the packets have no exposure image, only a pre-exposure. Played with FSR 4 and DLSS E on 2026-12-22 (1080, 1296 and 1440 lines) on this fork's former core."
+  "The images are DCC compressed and the packets have no exposure image, only a pre-exposure. Played with FSR 4 and DLSS E on 2026-12-22 (1080, 1296 and 1440 lines) on this fork's former core.",
+  "No blocks for the library: it never reads them, and the game keeps them in a table of 67 entries, which 123 overran at the start (0xdddf88)."
  ],
  "without_profile": false,
  "code_bytes": "0x17e8d0c",
@@ -22,7 +23,7 @@
   {"at": "0xc3313b", "bytes": 7},
   {"at": "0xde065b", "bytes": 7}
  ],
- "blocks": {"shared": 123, "context": 32, "apart": true},
+ "blocks": {"shared": 0, "context": 0, "apart": true},
  "output": [3840, 2160],
  "render_lines": {"min": 720, "max": 2160, "default": 1440},
  "render_size": "game",

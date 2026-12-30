@@ -414,7 +414,7 @@ void TestPssrUnlock() {
 	blocks[1].offset = 12000 * U::kMiB;
 	Check(!U::Contiguous(blocks, 2, 2, 12000 * U::kMiB), "past the direct memory");
 	Check(U::Contiguous(blocks, 2, 2, 12800 * U::kMiB), "inside a larger direct memory");
-	Check(!U::Enabled() && U::SharedBlocks() == 0 && !U::OutputIs(3840, 2160), "nothing active without the installer");
+	Check(!U::Enabled() && U::SharedBlocks() == 0 && !U::AcceptsOutput(3840, 2160), "nothing active without the installer");
 }
 
 // loader/pssrUnlock.h's second kind of entry (PPSA07631 01.005.002, 2026-12-20): one byte patch at the PSSR plugin's
@@ -511,6 +511,7 @@ void TestPssrUnlockSaros() {
 	SetTexture(p.r.output, 3840, 2160, kRgba16f, 0x100000000ull, 27);
 	static const U::Session ppsa38500 {0, U::Find("PPSA38500", "01.002.001"), 1920, 1080, 12800 * U::kMiB, nullptr};
 	U::g_active.store(&ppsa38500);
+	Check(U::AcceptsOutput(3840, 2160) && !U::AcceptsOutput(2560, 1440), "fixed contexts require the exact output");
 	Check(!U::DynamicInputs() && U::OwnsScale() && !BaseConsoleViews(p.r, p.e, Session()), "the other kind of entry keeps exact sizes");
 	U::g_active.store(nullptr);
 	// The packet as Saros sends it (run ip-sp-pf4-192540): libPsml's standard output (11_11_10, standard tiling), an
@@ -731,6 +732,17 @@ void TestYoteiAndWolverine() {
 		const auto entry = Loader::PssrUnlock::ReadEntry(folder / name);
 		Check(entry.title != nullptr && entry.title->auto_exposure && entry.title->title_render_size, name);
 	}
+	namespace U = Loader::PssrUnlock;
+	const U::Session loading {0, U::Find("PPSA03671", "01.001.005"), 0, 0, 12000 * U::kMiB, nullptr};
+	U::g_active.store(&loading);
+	Check(U::AcceptsOutput(2560, 1440) && U::AcceptsOutput(3840, 2160), "Wolverine requests 1440p during startup");
+	Check(!U::AcceptsOutput(2560, 1600) && !U::AcceptsOutput(7680, 4320) && !U::AcceptsOutput(640, 360),
+	      "dynamic contexts respect the output aspect and size limits");
+	U::g_active.store(nullptr);
+	// 123 overran the game's own table of 67 entries at the start.
+	const auto no_blocks = Loader::PssrUnlock::ReadEntry(folder / "PPSA26344-02.002.000.pssr.json");
+	Check(no_blocks.title != nullptr && no_blocks.title->shared_blocks == 0 && no_blocks.title->context_blocks == 0,
+	      "Ghost of Yotei is asked for no library memory");
 	const auto gta = Loader::PssrUnlock::ReadEntry(folder / "PPSA38500-01.003.001.pssr.json");
 	Check(gta.title != nullptr && !gta.title->auto_exposure && !gta.title->title_render_size, "GTA VI's route is as it was");
 }

@@ -263,9 +263,15 @@ inline uint64_t DirectTotal() {
 	const auto* s = Active();
 	return s != nullptr ? s->direct_total : 0;
 }
-inline bool OutputIs(uint32_t w, uint32_t h) {
+// PPSA03671 requests 1440p shared resources and a context before switching to 4K.
+// Keep the same minimum and aspect ratio as Pssr::OutputSize for dynamic titles.
+inline bool AcceptsOutput(uint32_t w, uint32_t h) {
 	const auto* s = Active();
-	return s != nullptr && w == s->title->output_w && h == s->title->output_h;
+	if (s == nullptr) return false;
+	const auto& t = *s->title;
+	if (w == t.output_w && h == t.output_h) return true;
+	return t.title_render_size && w >= 960 && h >= 540 && w < t.output_w && h < t.output_h &&
+	       uint64_t {w} * t.output_h == uint64_t {h} * t.output_w;
 }
 inline uint32_t WantedRenderHeight() {
 	const auto*    s = Active();

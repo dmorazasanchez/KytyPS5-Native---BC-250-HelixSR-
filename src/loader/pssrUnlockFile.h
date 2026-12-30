@@ -120,8 +120,9 @@ inline Entry ReadEntry(const std::filesystem::path& file) {
 		t.intact.push_back({f.Number(span, 0, code, "at"), f.Number(span, 1, 64, "bytes")});
 	}
 	const Json& blocks = f.Of(root, "blocks");
-	t.shared_blocks    = f.Number(blocks, 1, 1024, "shared");
-	t.context_blocks   = f.Number(blocks, 1, 1024, "context");
+	// (0: the game is asked for no memory at all. PPSA26344 keeps the blocks in a table of 67 entries.)
+	t.shared_blocks    = f.Number(blocks, 0, 1024, "shared");
+	t.context_blocks   = f.Number(blocks, 0, 1024, "context");
 	t.blocks_apart     = f.Flag(blocks, "apart");
 	if (root.contains("auto_exposure")) t.auto_exposure = f.Flag(root, "auto_exposure");
 	f.Pair(root, "output", 1, 16384, &t.output_w, &t.output_h);

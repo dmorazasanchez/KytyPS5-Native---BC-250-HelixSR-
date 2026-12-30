@@ -700,7 +700,7 @@ int CheckSharedParameters(const void* out, const SharedParameters* params) {
 	if (params->memory.profile != 0) {
 		return INVALID_PROFILE;
 	}
-	if (Base::Enabled() && !Base::OutputIs(params->max_width, params->max_height)) return INVALID_PARAMETER;
+	if (Base::Enabled() && !Base::AcceptsOutput(params->max_width, params->max_height)) return INVALID_PARAMETER;
 	return params->max_width < 960 || params->max_width > 7680 || params->max_height < 540 ||
 	               params->max_height > 4320
 	           ? INVALID_PARAMETER
@@ -714,7 +714,7 @@ int CheckContextParameters(const void* out, const ContextParameters* params) {
 	if (params->profile != 0) {
 		return INVALID_PROFILE;
 	}
-	if (Base::Enabled() && !Base::OutputIs(params->width, params->height)) return INVALID_PARAMETER;
+	if (Base::Enabled() && !Base::AcceptsOutput(params->width, params->height)) return INVALID_PARAMETER;
 	if (params->shared == nullptr || (Base::Enabled() && (!g_shared || params->shared != &g_shared))) {
 		return INVALID_SHARED_RESOURCES;
 	}
@@ -823,7 +823,13 @@ int KYTY_SYSV_ABI CreateSharedResources(void** out, const SharedParameters* para
 	if (params->reserved != 0 || params->memory.block_count != SharedBlockCount()) {
 		return INVALID_PARAMETER;
 	}
-	if (Base::Enabled() && Base::BlocksApart()) {
+	if (Base::Enabled() && SharedBlockCount() == 0) {
+		// (nothing was asked for, so there is nothing to check but the stage)
+		if (!Base::Check(Base::Stage::Shared)) {
+			std::fprintf(stderr, "[pssr-base] refused shared resources\n");
+			return INVALID_SHARED_RESOURCES;
+		}
+	} else if (Base::Enabled() && Base::BlocksApart()) {
 		const auto& mem = params->memory;
 		const bool  apart = Base::Apart(mem.blocks, mem.block_count, Base::SharedBlocks(), Base::DirectTotal());
 		std::vector<uint64_t> offsets(apart ? mem.block_count : 0);
@@ -888,7 +894,9 @@ int KYTY_SYSV_ABI CreateContext(Context** out, const ContextParameters* params) 
 	if (params->block_count != ContextBlockCount(*params)) {
 		return INVALID_PARAMETER;
 	}
-	if (Base::Enabled() && Base::BlocksApart()) {
+	if (Base::Enabled() && ContextBlockCount(*params) == 0) {
+		if (std::ranges::any_of(g_contexts, &Context::used) || !Base::Check(Base::Stage::Context)) return INVALID_PARAMETER;
+	} else if (Base::Enabled() && Base::BlocksApart()) {
 		if (!Base::Apart(params->blocks, params->block_count, Base::ContextBlocks(), Base::DirectTotal(),
 		                 g_shared_offsets.data(), g_shared_offsets.size()) ||
 		    std::ranges::any_of(g_contexts, &Context::used)) return INVALID_PARAMETER;
