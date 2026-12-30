@@ -1248,11 +1248,13 @@ if(KYTY_NATIVE_UPSCALER AND LINUX)
 		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/dumpNumber.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/fidelityFxBytes.cpp")
 	target_include_directories(picture_generator_tests PRIVATE ${inc_headers} "${KYTY_TESTS_DIR}")
-	target_compile_definitions(picture_generator_tests PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
+	# No emulator memory manager or KFD device in the fake Vulkan test harness.
+	target_compile_definitions(picture_generator_tests PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1 KYTY_FG_RECORD_TEST=1)
 	target_link_libraries(picture_generator_tests PRIVATE kyty_fidelityfx fmt::fmt Vulkan::Headers Threads::Threads ${CMAKE_DL_LIBS})
 	if(BUILD_TESTING)
 		add_test(NAME picture_generator COMMAND $<TARGET_FILE:picture_generator_tests>)
-		add_dependencies(kyty_tests picture_generator_tests)
+		add_test(NAME fg_kfd_record COMMAND $<TARGET_FILE:fg_kfd_record_tests>)
+		add_dependencies(kyty_tests picture_generator_tests fg_kfd_record_tests)
 	endif()
 endif()
 # BC-250 fork, release packages: link against the libm of an older distribution (a directory holding its libm.so,

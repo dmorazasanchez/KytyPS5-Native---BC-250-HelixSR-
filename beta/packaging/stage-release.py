@@ -206,6 +206,8 @@ def main():
 
     m = json.loads((a.out / 'BUILD-MANIFEST.json').read_text())
     core = sha256(a.out / 'emulator/elf' / MAIN_CORES[0])
+    runtime = os.environ.get('KYTY_APPIMAGE_RUNTIME')
+    m['appimage_runtime_sha256'] = sha256(Path(runtime)) if runtime else None
     m['previous_release'] = m['version']
     m['version'] = a.version
     m['status'] = 'release'
