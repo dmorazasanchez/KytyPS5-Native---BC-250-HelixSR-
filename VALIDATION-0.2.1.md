@@ -21,6 +21,8 @@ What was checked, on what, and what was not. Test machine: one BC-250 (16 GB, 40
 
 ## Automated checks
 
+The full native test run passed all 140 CTest cases outside the two picture suites. The two suites ran separately and passed 741 picture tests and 49 playback tests.
+
 - **Core C++ test suites:** `native_gpu_pssr_bridge_tests` (507 checks), `image_pipeline_tests`, `picture_tests` (49/49 run tests + all picture tests), `fg_kfd_record_tests`, `frame_display_tests`, `presenter_framegen_tests`, and `video_out_direct_tests` all passed.
 - **Start script & packaging tools:** `65/65` tests passed across all `beta/packaging/test_*.py` suites (selector, `main-core-env`, updater + QSSR import/status/remove, `doctor`, pacing, WinMap, MastaG defaults, HelixSR skip guard, protected fixes).
 - **Launcher self-tests (`--verify`):** `300/300` checks passed inside the mounted AppImage; `145` native settings retained.

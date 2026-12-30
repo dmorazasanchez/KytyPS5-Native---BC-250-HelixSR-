@@ -18,7 +18,11 @@ import argparse, collections, hashlib, json, os, re, shutil, subprocess
 SOURCE = Path(__file__).resolve().parents[2]
 # package folder: (source folder, file types)
 WHOLE = {
-    'patches': ('beta/patches', ('.json', '.md')),
+    'patches': ('beta/patches', ('.json', '.md', '.xml', '.enabled')),
+    'assets/end-screen': ('assets/end-screen', ('.png', '.svg', '.md')),
+    'assets/pad-glyphs': ('assets/pad-glyphs', ('.md',)),
+    'assets/pad-glyphs/PPSA38500': ('assets/pad-glyphs/PPSA38500', ('.bc7',)),
+    'tools/upscaler-scan/kyty_upscaler_scan/discovered': ('tools/upscaler-scan/kyty_upscaler_scan/discovered', ('.json',)),
     'title-defaults': ('beta/title-defaults', ('.json', '.md')),
     # (each core reads its own: the TAA core's keep what 0.1.9 took from them, taa-core/README.md)
     'upscalers/title-profiles': ('beta/packaging/taa-core/title-profiles', ('.json', '.py', '.md', '.patch', '.xml')),
@@ -27,6 +31,8 @@ WHOLE = {
 }
 # files the package gets although the previous one had none, or a generated one, under that name
 ALWAYS = {
+    'patches/LICENSE-GT7Patcher': 'beta/patches/LICENSE-GT7Patcher',
+    'licenses/pyrowave/LICENSE': '3rdparty/pyrowave/LICENSE',
     'runtime/run-elf': 'beta/packaging/run-elf',
     'main-core-env.py': 'beta/packaging/main-core-env.py',
     'tools/qssr/extract-qssr.py': 'tools/qssr/extract-qssr.py',
@@ -149,6 +155,9 @@ def main():
                 f.unlink()
         for path in new:
             if os.path.dirname(path) == source and path.endswith(types):
+                # This is input to patches/merge.py, not a runtime cheat file.
+                if path == 'beta/patches/PPSA38500-01.003.001.json':
+                    continue
                 take[f'{folder}/{os.path.basename(path)}'] = path
     changed = gone = 0
     for rel, path in sorted(take.items()):
