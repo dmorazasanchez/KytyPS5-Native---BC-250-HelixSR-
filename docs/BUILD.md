@@ -1,4 +1,4 @@
-# Building 0.2.0
+# Building 0.2.1
 
 [← Project README](../README.md) · [Documentation index](../README.md#documentation)
 
@@ -17,7 +17,7 @@ You need CMake, Ninja, Clang with lld, Rust (cargo, for the `.pkg` reader), .NET
 
 ```bash
 git clone https://github.com/dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-.git KytyPS5-Native
-cd KytyPS5-Native && git checkout v0.2.0
+cd KytyPS5-Native && git checkout v0.2.1
 git submodule update --init --recursive
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
   -DKYTY_NATIVE_UPSCALER=ON -DKYTY_ZARCHIVE_FAST=ON -DKYTY_ZARCHIVE_LZ4=ON -DKYTY_PORTABLE_LIBM=ON \
@@ -36,4 +36,4 @@ The launcher uses .NET SDK 10. The optional HLX helper lives under `beta/hlx-hel
 
 ### Validation
 
-See [VALIDATION-0.2.0.md](../VALIDATION-0.2.0.md).
+See [VALIDATION-0.2.1.md](../VALIDATION-0.2.1.md).

@@ -1,9 +1,9 @@
 {
   "version": "0.2.1",
-  "validation_status": "Core unit tests (picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests), 65 packaging tests, 300 launcher self-tests, 250 package/ABI/hash/anti-PRX checks, BC-250 hardware bench (8-bit + bit-exact 10-bit PQ), and live BC-250 gameplay (PPSA01547 4K QSSR+KFD FG 60 FPS, ASTRO BOT 10-bit KFD FG, Ghost of Yotei 4K zero-copy QSSR) passed; see VALIDATION-0.2.1.md",
+  "validation_status": "Core unit tests (picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests), 65 packaging tests, 300 launcher self-tests, 252 package/ABI/hash/anti-PRX checks, BC-250 hardware bench (8-bit + bit-exact 10-bit PQ), and live BC-250 gameplay (PPSA01547 4K QSSR+KFD FG 60 FPS, ASTRO BOT 10-bit KFD FG, Ghost of Yotei 4K zero-copy QSSR) passed; see VALIDATION-0.2.1.md",
   "changes": [
     "Native inline QSSR upscaler (KYTY_UPSCALER=qssr, live-switchable in PS menu): runs user-supplied libScePsmlMfsr2b.prx directly on BC-250 KFD compute with zero staging copies (~164 MiB at 4K, ~2.9 ms/frame; ~395 MiB lighter than HLX DLSS)",
-    "Clean-room user-supplied QSSR PRX import (zero proprietary PRX bundled): Settings > Updates GUI modal, AppRun --setup-qssr <prx | .zar | folder>, --import-upscalers --qssr, and pure-Python LZ4/Zstd fallback in tools/qssr/extract-qssr.py",
+    "User-supplied QSSR PRX import (zero proprietary PRX bundled): Settings > Updates GUI modal, AppRun --setup-qssr <prx | .zar | folder>, --import-upscalers --qssr, and pure-Python LZ4/Zstd fallback in tools/qssr/extract-qssr.py",
     "Native KFD FSR 3.1.4 Frame Generation (no Vulkan bridge on Direct Present): supports 8-bit BGRA8, 10-bit A2B10G10R10 SDR/HDR PQ, fixed 2x and dynamic-phase generation, accurate KFD memory budgeting (Fsr3::KfdBytesFor), stale scan-out frame reaping, and automatic async Vulkan FSR 3 handoff on FIFO swapchain fallback",
     "Direct presentation through Gamescope with WaitUntilSafeForRendering hold, HUD plane, zero-copy frame generation, and scan-out VRAM budget guard (rebased on mastag/bc250 through #91/#92/#93/#94/#95/#96)",
     "AMPR EBUSY/EPERM fixes, compute-buffer KYTY_NATIVE_GPU_EMIT_STOP (#96), DualSense multi-pad & 3.5 mm headphone fixes (#92/#94), lazy ZArchive cache init, AJM sound memory live switch, and APR/AMM worker wakeup fixes",
@@ -22,7 +22,7 @@
     "core_tests": "6/6 core test suites (picture_tests, image_pipeline_tests, fg_kfd_record_tests, frame_display_tests, presenter_framegen_tests, video_out_direct_tests) passed",
     "packaging_tests": "65/65 tests across all beta/packaging test files passed",
     "launcher_verify": "300 checks passed; 145 native settings retained",
-    "package_audit": "250/250 checks in check-package.py (including zero bundled PRX enforcement and --setup-qssr test), check-native-abi.py, file hashes, and path-leak scan passed",
+    "package_audit": "252/252 checks in check-package.py (including zero bundled PRX enforcement and --setup-qssr test), check-native-abi.py, file hashes, and path-leak scan passed",
     "games": "see VALIDATION-0.2.1.md",
     "trainer": "integrated offline trainer unchanged from v0.1.9 (local in-memory guard derivation)",
     "external_weapon_patch": "not bundled"

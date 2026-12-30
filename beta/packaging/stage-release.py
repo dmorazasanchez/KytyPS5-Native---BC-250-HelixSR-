@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Stage a release AppDir from the previous release's AppDir and a clean source tree.
 
-    stage-release.py --previous AppDir --previous-ref v0.1.9 --core kyty_emulator --taa-core kyty_emulator \
+    stage-release.py --previous AppDir --previous-ref v0.2.0 --core kyty_emulator --taa-core kyty_emulator \
                      --taa-ref release/v0.2.0-taa-core --launcher launcher-publish \
-                     --zswap-lease kyty-zswap-lease --libstdcxx libstdc++.so.6 --version 0.2.0 --out AppDir
+                     --zswap-lease kyty-zswap-lease --libstdcxx libstdc++.so.6 --version 0.2.1 --out AppDir
 
 Every file of the previous package that is a file of the previous release's source is replaced by the same file of this
 source (compared by content, so nothing is forgotten and nothing is guessed). The folders in WHOLE are taken as they are
@@ -30,6 +30,9 @@ ALWAYS = {
     'runtime/run-elf': 'beta/packaging/run-elf',
     'main-core-env.py': 'beta/packaging/main-core-env.py',
     'tools/qssr/extract-qssr.py': 'tools/qssr/extract-qssr.py',
+    'README.md': 'README.md',
+    'CHANGELOG.md': 'CHANGELOG.md',
+    'docs/BUILD.md': 'docs/BUILD.md',
     'RELEASE-NOTES.md': 'RELEASE-NOTES.md',
     'SOURCE-PROVENANCE.md': 'SOURCE-PROVENANCE.md',
     'RELEASE-BUILD.md': 'RELEASE-BUILD.md',
@@ -94,7 +97,11 @@ def main():
     build = f'v{a.version}-{head[:8]}'
     glibc = built_from(a.core, build)
     taa_commit = git('rev-parse', a.taa_ref + '^{commit}').strip()
-    taa_build = f'v{a.version}-taa-{taa_commit[:8]}'
+    previous = json.loads((a.previous / 'BUILD-MANIFEST.json').read_text())
+    old_taa = previous['backends'].get(TAA_CORE, {})
+    reused = old_taa.get('source_commit') == taa_commit and old_taa.get('sha256') == sha256(a.taa_core)
+    taa_version = old_taa.get('build_version', previous['version']) if reused else a.version
+    taa_build = f'v{taa_version}-taa-{taa_commit[:8]}'
     built_from(a.taa_core, taa_build)
     info = json.loads(git('show', f'{head}:beta/packaging/release-info.json'))
     if info['version'] != a.version:
@@ -212,11 +219,15 @@ def main():
                          f'runtimes unchanged from {m["previous_release"]}.')
     for name in MAIN_CORES:
         m['backends'][name].update({'sha256': core, 'archive_reader': 'fast', 'origin': f'Rebuilt for v{a.version}',
-                                    'provenance': f'rebuilt_for_v{a.version}', 'source_commit': head, 'zarchive_fast': True})
-    m['backends'][TAA_CORE] = {
+                                    'provenance': f'rebuilt_for_v{a.version}', 'source_commit': head, 'public_source_commit': head,
+                                    'zarchive_fast': True})
+    m['backends'][TAA_CORE] = dict(old_taa) if reused else {
         **m['backends'][MAIN_CORES[0]], 'sha256': sha256(a.out / 'emulator/elf' / TAA_CORE), 'source_commit': taa_commit,
         'origin': f"{m['previous_release']}'s core, rebuilt with its GPU lock-up fixed and the portable build options",
         'used': 'HelixSR and native frame generation on a game\'s own TAA / FSR 3 inputs (every route but PSSR)'}
+    m['backends'][TAA_CORE].update(public_source_commit=taa_commit, build_version=taa_version)
+    m['optional_qssr_prx'] = {'filename': 'libScePsmlMfsr2b.prx', 'bundled': False,
+                              'setup': '--setup-qssr PATH or Settings > Updates'}
     m['launcher_sha256'] = sha256(a.out / 'launcher/KytyPS5')
     m['launcher_dll_sha256'] = sha256(a.out / 'launcher/KytyPS5.dll')
     m['zswap_lease_sha256'] = sha256(a.out / 'bin/kyty-zswap-lease')

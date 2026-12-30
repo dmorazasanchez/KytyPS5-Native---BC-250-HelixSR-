@@ -16,6 +16,12 @@ def check(ok, name):
     print('PASS ' + name, flush=True)
 
 manifest = json.loads((bundle / 'BUILD-MANIFEST.json').read_text())
+def pssr_profiles(folder):
+    return {f.name: f.read_bytes() for f in folder.glob('*.pssr.json')}
+
+profiles = pssr_profiles(repo / 'beta/title-profiles')
+check(bool(profiles) and pssr_profiles(bundle / 'title-profiles') == profiles, 'PSSR profiles match the release source')
+check((bundle / 'README.md').read_bytes() == (repo / 'README.md').read_bytes(), 'Packaged README matches the release source')
 for name, info in manifest['backends'].items():
     check(hashlib.file_digest((bundle / 'emulator/elf' / name).open('rb'),'sha256').hexdigest() == info['sha256'], 'Unchanged backend: ' + name)
 for f in bundle.rglob('*'):
