@@ -8,8 +8,12 @@
 #include "kernel/memory.h"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
+namespace Picture::FrameGen::Kfd {
+bool StepRequested() { return std::getenv("KYTY_FG_STEP") != nullptr; }
+} // namespace Picture::FrameGen::Kfd
 namespace Mem=Libs::LibKernel::Memory;
 using namespace Picture::FrameGen;
 int main(int argc,char** argv){

@@ -1201,7 +1201,9 @@ if(KYTY_NATIVE_UPSCALER AND LINUX)
 	add_subdirectory("${KYTY_THIRD_PARTY_DIR}/fidelityfx" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty/fidelityfx")
 	target_compile_definitions(kyty_emulator PRIVATE KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER=1)
 	target_link_libraries(kyty_emulator kyty_fidelityfx)
-	set(kfd_fg_src "${KYTY_SOURCE_DIR}/graphics/picture/framegen/kfd/engine.cpp")
+	set(kfd_fg_src
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/kfd/engine.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/picture/framegen/kfd/surfaceCache.cpp")
 	target_sources(kyty_emulator PRIVATE ${kfd_fg_src})
 	add_kyty_full_emulator_test(native_fg_kfd_bench "${KYTY_TESTS_DIR}/NativeFgKfdBench.cpp")
 	target_sources(native_fg_kfd_bench PRIVATE ${kfd_fg_src})

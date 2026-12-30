@@ -21,7 +21,6 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <optional>
 #include <unistd.h>
 #include <utility>
@@ -34,13 +33,6 @@ namespace Fsr3 = Picture::FrameGen::Fsr3;
 namespace Kfd  = Picture::FrameGen::Kfd;
 
 const std::chrono::steady_clock::time_point g_started = std::chrono::steady_clock::now(); // set as the emulator is loaded
-
-bool KfdFrameGenWanted() {
-	if (const char* v = std::getenv("KYTY_FRAMEGEN_KFD"); v != nullptr && v[0] != '\0') {
-		return v[0] != '0';
-	}
-	return true;
-}
 
 // What outlives a generator: they come and go with the player's choice, the mode and the free memory.
 struct Kept {
@@ -73,7 +65,7 @@ class Fsr3Driver final: public Driver {
 public:
 	explicit Fsr3Driver(const DriverParts& parts)
 	    : parts_(parts), generator_(parts.graphics, NewSetup(parts)),
-	      kfd_wanted_(KfdFrameGenWanted() && TheKept().settings.dump.dir.empty()) {}
+	      kfd_wanted_(Picture::Control::KfdFrameGenWanted()) {}
 	~Fsr3Driver() override { ResetKfd(); }
 
 	void Reset() override {

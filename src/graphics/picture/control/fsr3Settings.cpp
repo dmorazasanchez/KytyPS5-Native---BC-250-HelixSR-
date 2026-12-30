@@ -70,6 +70,10 @@ Settings ParseFsr3Settings(Variable variable) {
 	return s;
 }
 
+bool KfdFrameGenWanted() {
+	return OnUnlessZero(std::getenv("KYTY_FRAMEGEN_KFD")) && ReadFsr3Settings().dump.dir.empty();
+}
+
 const Settings& ReadFsr3Settings() {
 	// (never freed: threads that run on while the process ends still ask)
 	static const Settings& settings = *new Settings(ParseFsr3Settings([](const char* name) -> const char* { return std::getenv(name); }));

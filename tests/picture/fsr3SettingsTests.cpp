@@ -28,6 +28,12 @@ PICTURE_TEST(Fsr3SettingsReadOnce) { // the plan for its memory and the generato
 	setenv("KYTY_FRAMEGEN_WORKING_HEIGHT", "720", 1);
 	CHECK(first.working_height == 1080 && Picture::Control::ReadFsr3Settings().working_height == 1080);
 	unsetenv("KYTY_FRAMEGEN_WORKING_HEIGHT");
+	setenv("KYTY_FRAMEGEN_KFD", "0", 1);
+	CHECK(!Picture::Control::KfdFrameGenWanted());
+	setenv("KYTY_FRAMEGEN_KFD", "1", 1);
+	CHECK(Picture::Control::KfdFrameGenWanted() == first.dump.dir.empty());
+	unsetenv("KYTY_FRAMEGEN_KFD");
+	CHECK(Picture::Control::KfdFrameGenWanted() == first.dump.dir.empty());
 }
 
 PICTURE_TEST(Fsr3SettingsNothingSet) {

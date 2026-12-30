@@ -50,6 +50,13 @@ constexpr struct {
     {"upscale/fsr31/", "FidelityFX/"},
     {"framegen/fsr3/", "graphics/host_gpu/"},
     {"framegen/fsr3/", "FidelityFX/"},
+    // The native KFD backend submits FidelityFX passes to the emulator's compute queue.
+    {"framegen/kfd/", "graphics/native_gpu/nativeKfd.h"},
+    {"framegen/kfd/", "graphics/native_gpu/nativeShadow.h"},
+    {"framegen/kfd/", "kernel/memory.h"},
+    {"framegen/kfd/engine.cpp", "graphics/native_gpu/fgPrograms.inc"},
+    {"framegen/kfd/engine.cpp", "FidelityFX/host/ffx_frameinterpolation.h"},
+    {"framegen/kfd/engine.cpp", "FidelityFX/host/ffx_opticalflow.h"},
     {"framegen/mako/", "graphics/host_gpu/"},
     {"framegen/mako/", "FidelityFX/"},
     {"framegen/mako/", "common/childLauncher.h"},                   // starts MAKO FG's program
